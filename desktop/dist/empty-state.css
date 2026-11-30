@@ -1,7 +1,7 @@
-/* Shipped copy of design addendum empty-state-r1/empty-state.css (Art Bot, 2026-11-14), sha256
+/* First-launch empty-state styles, sha256
    3c55e1ebd8625c75b45983684c6678132de3c36551ac0ecab118755d1802186f. Everything below this comment is
    that file unchanged; app-only rules (the [hidden] overrides) are at the end of chrome.css. */
-/* Artificer 0.1.0 first-launch empty state — DESIGN MOCK ADDENDUM (r1).
+/* Artificer 0.1.0 first-launch empty state.
    Loaded AFTER the unchanged desktop/dist/chrome.css. Existing tokens only:
    no new colours, no new fonts. Never red: problems use --warn, like stream-notice. */
 

@@ -134,6 +134,18 @@ pub struct LayerWeights {
     pub ssm_out: Option<WeightTensor>,
 }
 
+/// Llama 3.x RoPE frequency factors (`rope_freqs.weight`): one divisor per rotary pair,
+/// applied by [`crate::ops::apply_rope_ff`] (CPU) and `ho_rope` (CUDA). Validated at load by
+/// `config::check_rope_freq_factors` (global, F32, `[n_rot / 2]`, `llama` + NORM RoPE only)
+/// and here (every value finite and > 0).
+#[derive(Debug, Clone)]
+pub struct RopeFreqFactors {
+    /// The GGUF tensor (the CUDA path uploads it once via `CudaBackend::resident_f32`).
+    pub tensor: WeightTensor,
+    /// The same values as f32 (CPU path).
+    pub factors: Vec<f32>,
+}
+
 /// Fully loaded model: GGUF storage + config + tokenizer + weight map.
 pub struct LlamaModel {
     pub gguf: GgufModel,
@@ -144,9 +156,15 @@ pub struct LlamaModel {
     pub output_norm_b: Option<WeightTensor>,
     pub output: WeightTensor,
     pub layers: Vec<LayerWeights>,
+    /// `Some` when the GGUF carries a (validated) global `rope_freqs.weight`; `None` = plain RoPE.
+    pub rope_freqs: Option<RopeFreqFactors>,
     /// Why the CUDA path must not run this model (NEOX RoPE, q/k-norm or MoE layers are
     /// CPU-only). `None` = CUDA allowed. Computed once at load.
     pub cuda_refusal: Option<String>,
+    /// Batched CPU prefill on (`true`) or forced token by token (`false`). Set at load from
+    /// `ARTIFICER_CPU_BATCHED_PREFILL` (read once per process; `0` turns it off), see
+    /// [`LlamaModel::set_cpu_batched_prefill`].
+    pub(crate) cpu_batched_prefill: bool,
 }
 
 impl LlamaModel {
@@ -346,6 +364,7 @@ impl LlamaModel {
             });
         }
 
+        let rope_freqs = load_rope_freqs(&gguf, &config)?;
         let cuda_refusal = cuda_refusal_reason(&gguf, &config, &layers);
         Ok(Self {
             gguf,
@@ -356,7 +375,9 @@ impl LlamaModel {
             output_norm_b,
             output,
             layers,
+            rope_freqs,
             cuda_refusal,
+            cpu_batched_prefill: crate::forward::cpu_batched_prefill_env(),
         })
     }
 
@@ -371,6 +392,74 @@ impl LlamaModel {
     pub fn tensor_bytes(&self, w: &WeightTensor) -> Result<&[u8]> {
         self.gguf.tensor_data(&w.name).map_err(CoreError::from)
     }
+
+    /// The address range `[start, end)` that covers every tensor's bytes in this model's GGUF
+    /// storage (mmap'd file or owned buffer); `None` with no tensors.
+    #[cfg(test)]
+    pub(crate) fn weight_range(&self) -> Option<(usize, usize)> {
+        let mut range: Option<(usize, usize)> = None;
+        for t in self.gguf.tensors() {
+            let Ok(d) = self.gguf.tensor_data(&t.name) else {
+                continue;
+            };
+            let (lo, hi) = (d.as_ptr() as usize, d.as_ptr() as usize + d.len());
+            range = Some(match range {
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+                None => (lo, hi),
+            });
+        }
+        range
+    }
+
+    /// RoPE frequency factors for the CPU path (`None` = plain RoPE).
+    pub fn rope_freq_factors(&self) -> Option<&[f32]> {
+        self.rope_freqs.as_ref().map(|r| r.factors.as_slice())
+    }
+
+    /// The `rope_freqs.weight` tensor for the device path (`None` = plain RoPE).
+    pub fn rope_freqs_tensor(&self) -> Option<&WeightTensor> {
+        self.rope_freqs.as_ref().map(|r| &r.tensor)
+    }
+}
+
+/// Read the global `rope_freqs.weight` (already shape/dtype/arch-checked by
+/// `ModelConfig::from_gguf`) as f32 and refuse non-finite or non-positive factors, which
+/// would turn every rotated angle into inf / NaN or flip its sign.
+fn load_rope_freqs(gguf: &GgufModel, config: &ModelConfig) -> Result<Option<RopeFreqFactors>> {
+    let Some(tensor) = optional_tensor(gguf, crate::config::ROPE_FREQS_TENSOR) else {
+        return Ok(None);
+    };
+    let n = tensor.n_elements();
+    let want = (config.n_rot / 2) as usize;
+    if tensor.ty != TensorType::F32 || n != want {
+        return Err(CoreError::BadTensor {
+            name: tensor.name.clone(),
+            msg: format!(
+                "expected F32 [{want}] (n_rot / 2), got {} {:?}",
+                tensor.ty, tensor.shape
+            ),
+        });
+    }
+    let bytes = gguf.tensor_data(&tensor.name).map_err(CoreError::from)?;
+    let mut factors = vec![0.0f32; n];
+    crate::quant::dequantize(bytes, tensor.ty, 0, n, &mut factors)?;
+    check_rope_freq_values(&tensor.name, &factors)?;
+    Ok(Some(RopeFreqFactors { tensor, factors }))
+}
+
+/// Refuse the first factor that is non-finite or `<= 0` (see [`load_rope_freqs`]).
+fn check_rope_freq_values(name: &str, factors: &[f32]) -> Result<()> {
+    if let Some((j, v)) = factors
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !(v.is_finite() && **v > 0.0))
+    {
+        return Err(CoreError::BadTensor {
+            name: name.to_owned(),
+            msg: format!("factor [{j}] = {v} must be finite and > 0"),
+        });
+    }
+    Ok(())
 }
 
 /// CUDA scope: NEOX RoPE, q/k-norm and MoE run on the CPU
@@ -688,6 +777,43 @@ mod shexp_shape_tests {
                 .unwrap_err()
                 .to_string();
             assert!(e.contains(needle), "{needle} not in {e}");
+        }
+    }
+}
+
+/// `rope_freqs.weight` value check. New tests only.
+#[cfg(test)]
+mod rope_freq_value_tests {
+    use super::check_rope_freq_values;
+
+    const NAME: &str = "rope_freqs.weight";
+
+    #[test]
+    fn finite_positive_factors_accepted() {
+        // Llama-3.2-style shape: 1.0 for high-frequency pairs, up to 8.0 for low ones.
+        check_rope_freq_values(NAME, &[1.0, 1.0, 2.5, 8.0]).unwrap();
+        check_rope_freq_values(NAME, &[f32::MIN_POSITIVE, 1e30]).unwrap();
+        check_rope_freq_values(NAME, &[]).unwrap();
+    }
+
+    #[test]
+    fn non_finite_or_non_positive_factors_refused_naming_index() {
+        for (v, j) in [
+            (vec![1.0, f32::NAN, 1.0], 1usize),
+            (vec![f32::INFINITY, 1.0], 0),
+            (vec![1.0, 1.0, f32::NEG_INFINITY], 2),
+            (vec![1.0, 0.0], 1),
+            (vec![1.0, 1.0, 1.0, -0.0], 3),
+            (vec![-2.0, 1.0], 0),
+            // Only the first bad factor is reported.
+            (vec![1.0, -1.0, f32::NAN], 1),
+        ] {
+            let e = check_rope_freq_values(NAME, &v)
+                .expect_err("must refuse")
+                .to_string();
+            assert!(e.contains(NAME), "{e}");
+            assert!(e.contains(&format!("factor [{j}]")), "{j} not in {e}");
+            assert!(e.contains("must be finite and > 0"), "{e}");
         }
     }
 }

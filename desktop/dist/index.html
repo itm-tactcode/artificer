@@ -6,14 +6,16 @@
   <title>Artificer</title>
   <link rel="stylesheet" href="chrome.css">
   <link rel="stylesheet" href="empty-state.css">
+  <link rel="stylesheet" href="runtime-watch.css">
 </head>
 <body>
-  <!-- Resting markup is state 1 (no model) of the empty-state-r1 design addendum. app-state.js
+  <!-- Resting markup is state 1 (no model) of the first-launch empty state. app-state.js
        holds every state's strings; app.js applies them. -->
   <div class="stage">
     <section class="window" aria-label="Artificer window chrome">
       <header class="titlebar">
         <span class="titlebar-name">Artificer</span>
+        <button type="button" class="opt-btn" aria-haspopup="dialog" aria-expanded="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5" cy="4" r="1.6"/><circle cx="11" cy="8" r="1.6"/><circle cx="7" cy="12" r="1.6"/></svg>Options</button>
       </header>
 
       <div class="health" role="status" aria-label="Runtime health">
@@ -23,6 +25,7 @@
         <span data-health-runtime>runtime: not started</span>
         <span data-health-endpoint hidden></span>
         <span class="health-note" data-health-note hidden></span>
+        <span class="health-hint" role="status" data-health-hint hidden></span>
       </div>
 
       <div class="weights" aria-label="Model weights">
@@ -58,6 +61,7 @@
   <script src="metrics.js"></script>
   <script src="thinking.js"></script>
   <script src="app-state.js"></script>
+  <script src="runtime-watch.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

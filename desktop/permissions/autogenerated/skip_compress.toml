@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skip-compress"
+description = "Enables the skip_compress command without any pre-configured scope."
+commands.allow = ["skip_compress"]
+
+[[permission]]
+identifier = "deny-skip-compress"
+description = "Denies the skip_compress command without any pre-configured scope."
+commands.deny = ["skip_compress"]

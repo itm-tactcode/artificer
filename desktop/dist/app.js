@@ -28,6 +28,13 @@
   var emptySub = document.querySelector("[data-empty-sub]");
   var emptyDetail = document.querySelector("[data-empty-detail]");
   var retry = document.querySelector("[data-empty-retry]");
+  /* 0.1.2 (runtime-watch.js): Option B, watchdog, keyed-server notice. Absent → as 0.1.1. */
+  var RW = window.ArtificerRuntimeWatch || null;
+  var healthHint = document.querySelector("[data-health-hint]");
+  var switchingTo = ""; // the file a CHANGE during a start switched to (P2)
+  var watchState = null; // the watchdog's copy while state 4 shows it (P3, P4)
+  var keyedHint = null; // C8 / C9 for the model loaded last (P5, P6)
+  var loadToken = 0; // the newest loadChosen; older results are ignored (Option B)
 
   var tauri = window.__TAURI__;
   var invoke = tauri && tauri.core && tauri.core.invoke;
@@ -54,6 +61,39 @@
   var pickerOpen = false; // CHANGE and LOAD stay disabled while the native dialog is open
   var lastView = null; // the view setAppState applied last
   var history = []; // turns sent with each message (app-state.js historyAdd/historyFinish)
+  /* 0.1.2. historyNodes: the transcript article of each history entry, so the divider can sit
+     above the first turn the model still sees. summary: the text from the last
+     artificer_compressed, sent as history_summary; in memory only, cleared on a model load, a
+     real reset and quit. */
+  var historyNodes = [];
+  var summary = null;
+  var settings = S.defaultSettings();
+  /* 0.1.2: the saved "Compress at" / "Summary size" percentages (overflow-settings.json
+     kept apart from `settings`); null follows the server. */
+  var overflowPrefs = S.defaultOverflowSettings();
+  var modelInfo = emptyModelInfo();
+  /* The context meter: used = the last turn's usage.total_tokens (null = unknown, held when a
+     turn has no count); state = the word kept until the next send. */
+  var meter = { used: null, state: null, summaryCut: false, summaryOmitted: false };
+  /* F6: counts the meter's resets (a model load, a new conversation). A turn remembers the epoch it
+     started in; if the meter was reset since, its count and states belong to the old model and are
+     dropped. */
+  var meterEpoch = 0;
+  var meterEls = null;
+  var ctxStripEl = null;
+  var nav = window.navigator || {};
+  var isMac = /Mac|iPhone|iPad/.test(String(nav.platform || nav.userAgent || ""));
+  var options = null; // the Options popover, once built (needs the title bar)
+  var pctEdit = false; // a % box holds an edit that was rejected (its own marks and line show)
+  var kbdHintEl = null;
+
+  function emptyModelInfo() {
+    return { nCtx: null, modes: null, backend: null, maxReply: null, compressAt: null, compressAtTokens: null, summaryTarget: null };
+  }
+
+  function posNum(v) {
+    return typeof v === "number" && v > 0 ? v : null;
+  }
 
   /* Weights-row badge from /health `backend`. Missing → "Backend unknown", never CPU. */
   function showBackend(backend) {
@@ -113,11 +153,14 @@
     el.textContent = el.hidden ? "" : text;
   }
 
-  /* One view state from app-state.js onto the DOM (states 1-7 of the empty-state-r1 addendum). */
+  /* One view state from app-state.js onto the DOM (states 1-7 of the first-launch empty state). */
   function setAppState(state, ctx) {
     appState = state;
     appCtx = ctx || {};
     var v = S.viewFor(state, { server: server, model: appCtx.model, path: appCtx.path, error: appCtx.error, runtimeUp: appCtx.runtimeUp });
+    if (state !== "starting") switchingTo = "";
+    if (state !== "runtime-failed") watchState = null;
+    if (RW) v = RW.adjustView(v, state, appCtx, { server: server, switchingTo: switchingTo, watch: watchState, hasTurns: hasTurns(), hint: keyedHint });
     if (healthPip) healthPip.setAttribute("data-tone", v.pipTone);
     healthModel.textContent = v.model;
     healthRuntime.textContent = v.runtime;
@@ -125,6 +168,7 @@
     else healthRuntime.removeAttribute("data-tone");
     showText(healthEndpoint, v.endpoint);
     showText(healthNote, v.note);
+    showText(healthHint, v.hint);
     if (v.weightsEmpty) weightsPath.setAttribute("data-empty", "");
     else weightsPath.removeAttribute("data-empty");
     setWeightsPath(v.weightsValue);
@@ -160,7 +204,8 @@
     }
     // The empty-state block shows only while the transcript has no turns.
     var empty = !hasTurns();
-    if (emptyState) emptyState.hidden = !empty;
+    if (emptyState) emptyState.hidden = !empty && !v.retryCard;
+    placeRetryCard(!!v.retryCard);
     if (empty) transcript.setAttribute("data-empty", "");
     else transcript.removeAttribute("data-empty");
     if (emptyLine) setEmptyLine(v.line);
@@ -168,10 +213,24 @@
     showText(emptyDetail, v.detail);
     if (retry) retry.hidden = !v.retry;
     chatEnabled = !v.composerDisabled;
-    draft.disabled = v.composerDisabled;
+    // While compressing, the composer stays dimmed and disabled until the waiting message
+    // has sent (endCompressing); a state repaint (health, runtime) must not re-enable it.
+    draft.disabled = v.composerDisabled || !!(activeStream && activeStream.compressing);
     if (v.composerDisabled || !hasTurns()) draft.placeholder = v.placeholder;
     if (!busy) send.disabled = v.sendDisabled;
     if (v.focusComposer && draft.focus) draft.focus();
+  }
+
+  /* P3: with turns in the transcript, state 4's line/detail/RETRY block shows as a dashed card
+     at the end of the transcript (the same element, so RETRY keeps its handler). */
+  function placeRetryCard(card) {
+    if (!emptyState) return;
+    if (card) {
+      emptyState.classList.add("retry-card");
+      if (transcript.lastChild !== emptyState) transcript.appendChild(emptyState);
+    } else if (emptyState.classList.contains("retry-card")) {
+      emptyState.classList.remove("retry-card");
+    }
   }
 
   function leaveEmptyState() {
@@ -214,17 +273,34 @@
     leaveEmptyState();
     transcript.appendChild(article);
     scrollTurn(article);
+    return article;
   }
 
-  function appendFinished(text) {
+  /* A whole reply at once (no stream). reply: {implicitOpen, elapsedMs} for a model reply,
+     which gets the same Thinking split and fold as a streamed one; omitted for a notice. */
+  function appendFinished(text, reply) {
     var article = document.createElement("article");
     article.className = "turn turn-assistant";
     var role = document.createElement("span");
     role.className = "turn-role";
     role.textContent = "Assistant";
-    var p = document.createElement("p");
-    p.textContent = text;
     article.appendChild(role);
+    var answer = text;
+    if (reply && T) {
+      var id = "m" + ++messageSeq;
+      article.setAttribute("data-message-id", id);
+      var parse = T.finalSplit(text, { implicitOpen: reply.implicitOpen }, null);
+      if (parse.thinking) {
+        var thinking = buildThinking(id);
+        thinking.section.hidden = false;
+        thinking.body.textContent = parse.thinking;
+        thinking.label.textContent = T.headerText({ streaming: false, elapsedMs: reply.elapsedMs, state: parse.state, finishReason: null });
+        article.appendChild(thinking.section);
+      }
+      answer = parse.answer;
+    }
+    var p = document.createElement("p");
+    p.textContent = answer;
     article.appendChild(p);
     transcript.appendChild(article);
     scrollTurn(article);
@@ -261,7 +337,7 @@
     transcript.appendChild(article);
     scrollTurn(article);
     draft.value = "";
-    draft.placeholder = "Follow-up";
+    draft.placeholder = "Message Artificer";
     var view = {
       id: id, article: article, p: p, answerNode: answerNode, caret: caret, note: note, text: "",
       meter: null, tick: null, thinking: thinking, parse: null, implicitOpen: T ? T.implicitOpenFor(launchModel, templateOpensThink) : false,
@@ -529,7 +605,7 @@
     return;
   }
 
-  /* ---- Runtime hook (Eng1: in-process server) -------------------------------------------------
+  /* ---- Runtime hook (in-process server) -------------------------------------------------
      The only two places the window learns about a server:
        runtime.probe()   at launch: is a server already answering? Never starts one.
        runtime.ensure()  before a load (CHANGE, LOAD, RETRY): resolve once a server answers,
@@ -554,6 +630,16 @@
     },
     onEvent: function (ev) {
       if (!ev) return;
+      var watch = RW ? RW.watchdogFromEvent(ev) : null;
+      if (watch) {
+        // The server died or went silent: state 4 with RETRY, never a send that hangs.
+        server = null;
+        chatEnabled = false;
+        if (busy) stopStream();
+        watchState = watch;
+        setAppState("runtime-failed", { path: pendingPath, error: watch.detail });
+        return;
+      }
       if (ev.kind === "ready") {
         server = { endpoint: ev.endpoint || null, reused: !!ev.reused };
         return;
@@ -634,9 +720,28 @@
     return invoke("loaded_model_info")
       .then(function (info) {
         templateOpensThink = info && typeof info.template_opens_think === "boolean" ? info.template_opens_think : null;
+        modelInfo = {
+          nCtx: info && typeof info.n_ctx === "number" && info.n_ctx > 0 ? info.n_ctx : null,
+          modes: info && Array.isArray(info.overflow_modes) ? info.overflow_modes.slice() : null,
+          backend: info && typeof info.backend === "string" ? info.backend : null,
+          // 0.1.2: the server's reply cap and trigger settings (absent before 0.1.2).
+          maxReply: info ? posNum(info.max_reply_tokens) : null,
+          compressAt: info ? posNum(info.compress_at) : null,
+          compressAtTokens: info ? posNum(info.compress_at_tokens) : null,
+          summaryTarget: info ? posNum(info.summary_target) : null
+        };
+        // A model load starts the meter at 0.
+        meterEpoch++;
+        meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false };
+        if (typeof renderOptions === "function") renderOptions();
+        if (typeof migrateBudget === "function") migrateBudget();
       })
       .catch(function () {
         templateOpensThink = null;
+        modelInfo = emptyModelInfo();
+        meterEpoch++;
+        meter = { used: null, state: null, summaryCut: false, summaryOmitted: false };
+        if (typeof renderMeter === "function") renderMeter();
       });
   }
 
@@ -660,15 +765,22 @@
       setAppState("path-invalid", { path: path, error: problem });
       return;
     }
+    // Option B: a CHANGE while the runtime starts replaces that start (P2 "Switching to …").
+    var switching = RW && RW.changeDuringStart(appState, appCtx, server) ? path : "";
+    var token = ++loadToken;
+    keyedHint = null; // C8 / C9 show until the next model load
     pendingPath = path;
     chatEnabled = false;
-    history = []; // a new model starts a new conversation
+    resetConversation(); // a new model starts a new conversation (and drops the cached summary)
+    switchingTo = switching;
     setAppState("starting", { path: path, runtimeUp: !!server });
     runtime
       .ensure(path)
       .then(
         function (found) {
+          if (token !== loadToken) return; // a newer CHANGE owns the window
           server = { endpoint: found.endpoint, reused: !!found.reused };
+          keyedHint = RW ? RW.keyedNotice(found.notice) : null;
           if (found.loaded && found.model) {
             showLoadedId(found.model, path); // the built-in server started with this file
             return;
@@ -676,15 +788,21 @@
           setAppState("starting", { path: path, runtimeUp: true });
           return invoke("load_local_weights", { path: path }).then(
             function (id) {
+              if (token !== loadToken) return;
               showLoadedId(id, path);
             },
             function (err) {
+              if (token !== loadToken) return;
+              // Watchdog exited/unresponsive already set state 4 (RETRY). A late
+              // load_local_weights rejection must not replace that with load-failed.
+              if (appState === "runtime-failed") return;
               var text = S.errorText(err);
               setAppState(S.isPathError(text) ? "path-invalid" : "load-failed", { path: path, error: text });
             }
           );
         },
         function (err) {
+          if (token !== loadToken || (RW && RW.isSuperseded(err))) return;
           var failed = S.ensureFailure(err);
           if (failed.state === "runtime-failed") server = null;
           setAppState(failed.state, { path: path, error: failed.error });
@@ -742,6 +860,7 @@
   /* RETRY (state 4): check for / start the runtime again, then reload the last file, if any. */
   if (retry) {
     retry.addEventListener("click", function () {
+      watchState = null; // the watchdog's copy is for the server that died, not this attempt
       if (pendingPath) {
         loadChosen(pendingPath);
         return;
@@ -762,57 +881,104 @@
     if (busy || !text || !chatEnabled) return;
     if (!caps.stream || !tauri.core.Channel) return;
     busy = true;
-    appendUser(text);
+    var userNode = appendUser(text);
     history = S.historyAdd(history, text);
+    historyNodes = historyNodes.concat([userNode]);
+    var sent = history;
+    var opts = sendOptions();
+    var limits = sendLimitsNow();
+    clearMeterWord();
+    var epoch = meterEpoch;
     activeStream = beginStream();
     var view = activeStream;
-    setSendLabel("Stop");
+    view.sent = sent;
+    view.sentText = text;
+    setStopButton();
     var channel = new tauri.core.Channel();
     channel.onmessage = function (chunk) {
-      if (typeof chunk === "string") appendDelta(view, chunk);
+      if (typeof chunk === "string") {
+        endCompressing(view);
+        appendDelta(view, chunk);
+        return;
+      }
+      if (!chunk || typeof chunk !== "object") return;
+      if (chunk.artificer_status) {
+        // "done" closes the summary phase (any outcome): SKIP becomes STOP right away.
+        if (chunk.artificer_status.phase === "done") endCompressing(view);
+        else showCompressing(view, chunk.artificer_status);
+        if (epoch === meterEpoch) setMeterState(chunk.artificer_status.phase === "done" ? null : "compressing");
+      }
+      if (chunk.artificer_compressed) {
+        // Kept from here on even if the reply is stopped (r6 §11.1).
+        view.compressed = chunk.artificer_compressed;
+        endCompressing(view);
+        if (epoch === meterEpoch) setMeterState("compressed");
+      }
     };
     // Let the caret paint, then read real deltas. Leave the streaming chrome
     // up briefly after the last chunk so a frame can show it.
     setTimeout(function () {
-      invoke("chat_stream", { messages: history, onDelta: channel })
+      invoke("chat_stream", { messages: sent, onDelta: channel, options: opts, limits: limits })
         .then(function (turn) {
+          endCompressing(view);
+          meterAfterTurn(turn, view.compressed, epoch);
           setTimeout(function () {
             finishStream(view, turn && turn.content, turn && turn.timings, turn);
-            finishHistory(view);
+            finishHistory(view, turn);
             if (turn && turn.model) setModel(turn.model);
             endBusy();
           }, view.stopped ? 0 : 900);
         })
         .catch(function (err) {
+          endCompressing(view);
+          meterAfterTurn(null, view.compressed, epoch);
           if (view.stopped) {
             // The stream was cut after our Stop: finish with what we have (no server count).
             finishStream(view, null, null, { finish_reason: "user" });
-            finishHistory(view);
+            finishHistory(view, null);
             endBusy();
             return;
           }
           // The request itself failed: same error notice, the bridge's message as detail.
           finishStream(view, null, null, { finish_reason: "error", error: { message: errText(err) } });
-          finishHistory(view);
+          finishHistory(view, null);
           endBusy();
         });
     }, 80);
   }
 
-  /* The finished reply's answer joins the history; an error drops the user turn, and a context
-     overflow clears the whole history. */
-  function finishHistory(view) {
+  /* The finished reply's answer joins the history (after the server's trim or summary is
+     applied to what was sent); an error drops the user turn, and a message that can't fit on
+     its own resets the conversation with the message back in the composer. */
+  function finishHistory(view, turn) {
     var reason = view.finish ? view.finish.finishReason : null;
-    if (reason === "error" && S.isContextOverflow(view.finish.errorMessage)) {
-      history = [];
+    var kind = reason === "error" ? S.resetKind(view.finish.errorMessage, overflowServer()) : null;
+    if (kind) {
+      if (kind === "too-long") showNotice(view, S.TOO_LONG_NOTICE, "error", view.finish.errorMessage);
+      realReset(view.article, view.sentText);
       return;
     }
-    history = S.historyFinish(history, reason === "error" ? "" : S.replyAnswer(T, view.text, view.implicitOpen, reason));
+    var answer = reason === "error" ? "" : S.replyAnswer(T, view.text, view.implicitOpen, reason);
+    applyTurn(view.sent || history, turn, answer, view.article, view.compressed);
   }
 
   var sendLabel = send.textContent;
   function setSendLabel(text) {
+    send.classList.remove("stop");
+    send.removeAttribute("aria-label");
     send.textContent = text;
+  }
+
+  /* STOP while a reply streams: amber filled button with a square glyph (mock 06). */
+  function setStopButton() {
+    send.classList.add("stop");
+    send.setAttribute("aria-label", "Stop generating");
+    send.textContent = "";
+    var sq = document.createElement("span");
+    sq.className = "sq";
+    sq.setAttribute("aria-hidden", "true");
+    send.appendChild(sq);
+    send.appendChild(document.createTextNode("Stop"));
   }
 
   function endBusy() {
@@ -840,6 +1006,10 @@
   }
 
   send.addEventListener("click", function () {
+    if (busy && activeStream && activeStream.compressing) {
+      skipCompress();
+      return;
+    }
     if (busy && activeStream && !activeStream.done) {
       stopStream(); // a second click while "Stopping…" is ignored
       return;
@@ -852,24 +1022,924 @@
       return;
     }
     busy = true;
-    appendUser(text);
+    var userNode = appendUser(text);
     history = S.historyAdd(history, text);
+    historyNodes = historyNodes.concat([userNode]);
+    var sent = history;
+    var opts = sendOptions();
+    var limits = sendLimitsNow();
+    clearMeterWord();
+    var epoch = meterEpoch;
     draft.value = "";
-    draft.placeholder = "Follow-up";
-    invoke("chat_complete", { messages: history })
+    draft.placeholder = "Message Artificer";
+    var sentMs = nowMs();
+    invoke("chat_complete", { messages: sent, options: opts, limits: limits })
       .then(function (turn) {
+        meterAfterTurn(turn, null, epoch);
         var content = (turn && turn.content) || "";
-        appendFinished(content);
-        history = S.historyFinish(history, S.replyAnswer(T, content, T ? T.implicitOpenFor(launchModel, templateOpensThink) : false, null));
+        var implicitOpen = T ? T.implicitOpenFor(launchModel, templateOpensThink) : false;
+        var article = appendFinished(content, { implicitOpen: implicitOpen, elapsedMs: nowMs() - sentMs });
+        var answer = S.replyAnswer(T, content, implicitOpen, null);
+        applyTurn(sent, turn, answer, article);
         if (turn && turn.model) setModel(turn.model);
         busy = false;
       })
       .catch(function (err) {
-        // The bridge's error string; a context overflow clears the history.
-        var overflow = S.isContextOverflow(errText(err));
-        appendFinished(overflow ? S.CONTEXT_OVERFLOW_NOTICE : "The runtime did not respond.");
-        history = overflow ? [] : S.historyFinish(history, "");
+        // The bridge's error string; a context overflow (or a message over a cap) resets.
+        var kind = S.resetKind(errText(err), overflowServer());
+        meterAfterTurn(null, null, epoch);
+        var article = appendFinished(kind === "too-long" ? S.TOO_LONG_NOTICE : kind ? S.CONTEXT_OVERFLOW_NOTICE : "The runtime did not respond.");
+        if (kind) realReset(article, text);
+        else applyTurn(sent, null, "", null);
         busy = false;
       });
   });
+
+  /* ---- 0.1.2: overflow (compress / drop), Options, Enter to send -------------------------- */
+
+  /* The server takes `overflow` (it reported overflow_modes). */
+  function overflowServer() {
+    return !!(modelInfo.modes && modelInfo.modes.length);
+  }
+
+  function thinks() {
+    return T ? T.implicitOpenFor(launchModel, templateOpensThink) : templateOpensThink === true;
+  }
+
+  /* chat_stream / chat_complete `options`: the resolved overflow mode (only for a server that
+     takes it), the cached summary with it, and this model's max_tokens. */
+  function sendOptions() {
+    var o = {};
+    var mode = S.resolveOverflow(settings.overflow, modelInfo.backend, modelInfo.modes, modelInfo.nCtx);
+    if (mode) {
+      o.overflow = mode;
+      if (summary) o.history_summary = summary;
+    }
+    var m = S.replyMaxTokens(settings, modelInfo.nCtx, thinks(), modelInfo.maxReply);
+    if (m.value != null) o.max_tokens = m.value;
+    return o;
+  }
+
+  /* The overflow mode the Options panel shows (the radios' choice), for labels and checks. */
+  function shownMode() {
+    return S.shownOverflow(settings.overflow, modelInfo.backend, modelInfo.nCtx, modelInfo.modes);
+  }
+
+  /* chat_stream / chat_complete `limits` (0.1.2): the saved trigger / summary size and the
+     server's reply cap (app-state.js sendLimits). */
+  function sendLimitsNow() {
+    return S.sendLimits(overflowPrefs, modelInfo, S.resolveOverflow(settings.overflow, modelInfo.backend, modelInfo.modes, modelInfo.nCtx));
+  }
+
+  /* ---- Context meter (0.1.2) ---- */
+  function meterNarrow() {
+    try {
+      return !!(window.matchMedia && window.matchMedia("(max-width: 700px)").matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setStyleVar(node, name, value) {
+    if (node.style && node.style.setProperty) node.style.setProperty(name, value);
+    else node.setAttribute("style", name + ": " + value);
+  }
+
+  function buildMeter() {
+    var root = document.createElement("span");
+    root.className = "ctx-meter";
+    root.setAttribute("role", "meter");
+    root.setAttribute("aria-label", "Context");
+    root.setAttribute("aria-valuemin", "0");
+    var label = document.createElement("span");
+    label.className = "ctx-label";
+    label.textContent = "Context";
+    var bar = document.createElement("span");
+    bar.className = "ctx-bar";
+    var fill = document.createElement("span");
+    fill.className = "ctx-fill";
+    var tick = document.createElement("span");
+    tick.className = "ctx-tick";
+    bar.appendChild(fill);
+    bar.appendChild(tick);
+    var frac = document.createElement("span");
+    frac.className = "ctx-frac";
+    var word = document.createElement("span");
+    word.className = "ctx-word";
+    root.appendChild(label);
+    root.appendChild(bar);
+    root.appendChild(frac);
+    root.appendChild(word);
+    return { root: root, fill: fill, tick: tick, frac: frac, word: word };
+  }
+
+  function fillFrac(node, used, total) {
+    node.textContent = "";
+    node.appendChild(document.createTextNode(used));
+    var a = document.createElement("span");
+    a.className = "sp";
+    a.textContent = " ";
+    node.appendChild(a);
+    node.appendChild(document.createTextNode("/"));
+    var b = document.createElement("span");
+    b.className = "sp";
+    b.textContent = " ";
+    node.appendChild(b);
+    node.appendChild(document.createTextNode(total));
+  }
+
+  function renderMeter() {
+    if (!meterEls) return;
+    var mode = S.resolveOverflow(settings.overflow, modelInfo.backend, modelInfo.modes, modelInfo.nCtx) || shownMode();
+    var v = S.meterView({
+      used: meter.used,
+      nCtx: modelInfo.nCtx,
+      trigger: S.meterTrigger(sendLimitsNow(), modelInfo),
+      mode: mode,
+      state: meter.state,
+      summaryCut: meter.summaryCut,
+      summaryOmitted: meter.summaryOmitted,
+      narrow: meterNarrow()
+    });
+    var r = meterEls.root;
+    r.hidden = !v;
+    if (ctxStripEl) ctxStripEl.hidden = !v && (!kbdHintEl || kbdHintEl.hidden);
+    if (!v) return;
+    r.className = "ctx-meter" + (v.near ? " is-near" : "") + (v.busy ? " is-busy" : "");
+    r.setAttribute("aria-valuemax", String(v.nCtx));
+    if (v.known) r.setAttribute("aria-valuenow", String(v.used));
+    else r.removeAttribute("aria-valuenow");
+    r.setAttribute("aria-valuetext", v.text);
+    r.setAttribute("title", v.text);
+    setStyleVar(meterEls.fill, "--u", v.fill.toFixed(2) + "%");
+    meterEls.tick.hidden = v.tick == null;
+    if (v.tick != null) setStyleVar(meterEls.tick, "--t", v.tick.toFixed(2) + "%");
+    fillFrac(meterEls.frac, v.usedText, v.totalText);
+    meterEls.word.hidden = !v.word;
+    meterEls.word.textContent = v.word || "";
+  }
+
+  function setMeterState(state) {
+    if (meter.state === state) return;
+    meter.state = state;
+    renderMeter();
+  }
+
+  /* A send clears the last turn's word ("· compressed" stays until the next send). */
+  function clearMeterWord() {
+    meter.state = null;
+    meter.summaryCut = false;
+    meter.summaryOmitted = false;
+    renderMeter();
+  }
+
+  /* A reply finished: the server's total_tokens (held when the turn has none) and the word. */
+  function meterAfterTurn(turn, early, epoch) {
+    if (epoch !== meterEpoch) return; // F6: the meter was reset (another model) since this turn started
+    var t = turn || {};
+    if (typeof t.total_tokens === "number" && t.total_tokens >= 0) meter.used = t.total_tokens;
+    var fellBack = !!t.compress_fallback;
+    if ((t.compressed || early) && !fellBack) meter.state = "compressed";
+    else if (t.trimmed_messages > 0) meter.state = "dropped";
+    else meter.state = null;
+    meter.summaryCut = t.summary_cut === true;
+    meter.summaryOmitted = t.summary_omitted === true;
+    renderMeter();
+  }
+
+  function resetMeter() {
+    meterEpoch++;
+    meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false };
+    renderMeter();
+  }
+
+  /* A reply finished (any outcome). `sent` is the exact list that was sent; the server's
+     trimmed_messages / compressed apply to it before the answer joins (r5 test 18). */
+  function applyTurn(sent, turn, answer, article, early) {
+    var t = turn || {};
+    if (early && !t.compressed) t = { compressed: early, trimmed_messages: t.trimmed_messages, compress_fallback: t.compress_fallback, summary_failed: t.summary_failed };
+    var r = S.applyOverflow(sent, summary, t);
+    summary = r.summary;
+    var nodes = historyNodes.slice(0, sent.length);
+    if (r.dropped > 0) markDivider(nodes.slice(0, r.dropped), nodes[r.dropped], r.kind);
+    history = r.turns;
+    historyNodes = nodes.slice(r.dropped);
+    var before = history.length;
+    history = S.historyFinish(history, answer);
+    if (history.length > before) historyNodes.push(article);
+    else if (history.length < before) historyNodes.pop();
+    if (article && t.compress_fallback) showFallbackNote(article, t.compress_fallback);
+    else if (article && S.summaryFailedNote(t)) showCompressNote(article, S.summaryFailedNote(t), "summary_failed");
+  }
+
+  /* One divider, above the first turn the model still sees verbatim; the turns above it dim. */
+  function markDivider(gone, firstKept, kind) {
+    var old = transcript.querySelectorAll(".trim-div");
+    for (var i = 0; i < old.length; i++) old[i].remove();
+    for (var j = 0; j < gone.length; j++) if (gone[j]) gone[j].classList.add("is-trimmed");
+    if (!firstKept || !firstKept.parentNode) return;
+    var text = kind === "compressed" ? S.DIVIDER_SUMMARIZED : S.DIVIDER_TRIMMED;
+    var div = document.createElement("div");
+    div.className = "trim-div";
+    div.setAttribute("role", "separator");
+    div.setAttribute("aria-label", text);
+    div.textContent = text;
+    firstKept.parentNode.insertBefore(div, firstKept);
+  }
+
+  function showFallbackNote(article, reason) {
+    showCompressNote(article, S.fallbackNote(reason), reason);
+  }
+
+  function showCompressNote(article, text, reason) {
+    if (!text || !article) return;
+    // A muted system note on its own line above the reply (like the dividers), not
+    // part of what the model said.
+    var n = document.createElement("div");
+    n.className = "sys-note compress-note";
+    n.setAttribute("data-fallback", reason);
+    n.setAttribute("role", "status");
+    n.textContent = text;
+    if (article.parentNode) article.parentNode.insertBefore(n, article);
+    else article.appendChild(n);
+  }
+
+  /* The real reset: the latest message alone doesn't fit (or is over a cap). The earlier
+     bubbles go, the history and the summary are cleared, and the message goes back in the
+     composer. `keep` is the reply bubble that shows why. */
+  function realReset(keep, text) {
+    history = [];
+    historyNodes = [];
+    summary = null;
+    resetMeter();
+    var gone = transcript.querySelectorAll(".turn, .trim-div, .compress-row");
+    for (var i = 0; i < gone.length; i++) if (gone[i] !== keep) gone[i].remove();
+    draft.value = text;
+  }
+
+  /* Model load: a new conversation, so no summary and no divider. */
+  function resetConversation() {
+    history = [];
+    historyNodes = [];
+    summary = null;
+    resetMeter();
+    // The bubbles stay (as before 0.1.2); a divider about the old model's summary doesn't.
+    var old = transcript.querySelectorAll(".trim-div");
+    for (var i = 0; i < old.length; i++) old[i].remove();
+    var dim = transcript.querySelectorAll(".is-trimmed");
+    for (var j = 0; j < dim.length; j++) dim[j].classList.remove("is-trimmed");
+  }
+
+  /* ---- Compressing row and SKIP ---- */
+  function showCompressing(view, status) {
+    if (!view || view.done || view.frozen) return;
+    if (!view.compress) {
+      var row = document.createElement("div");
+      row.className = "compress-row";
+      row.setAttribute("role", "status");
+      row.setAttribute("aria-live", "polite");
+      var pip = document.createElement("span");
+      pip.className = "pip";
+      pip.setAttribute("aria-hidden", "true");
+      var lbl = document.createElement("span");
+      lbl.className = "lbl";
+      var bar = document.createElement("span");
+      bar.className = "bar";
+      bar.setAttribute("aria-hidden", "true");
+      var time = document.createElement("span");
+      time.className = "time";
+      row.appendChild(pip);
+      row.appendChild(lbl);
+      row.appendChild(bar);
+      row.appendChild(time);
+      if (modelInfo.backend === "cpu") {
+        var cpu = document.createElement("span");
+        cpu.className = "cpu-line";
+        cpu.textContent = S.CPU_LINE;
+        row.appendChild(cpu);
+      }
+      transcript.insertBefore(row, view.article);
+      view.article.hidden = true;
+      view.compress = { row: row, lbl: lbl, bar: bar, time: time, status: status, at: nowMs(), tick: null };
+      view.compressing = true;
+      view.composerWasDisabled = draft.disabled;
+      draft.disabled = true;
+      setSkipButton();
+      view.compress.tick = setInterval(function () { renderCompress(view); }, 1000);
+    }
+    view.compress.status = status || {};
+    view.compress.at = nowMs();
+    renderCompress(view);
+    scrollTurn(view.compress.row);
+  }
+
+  function renderCompress(view) {
+    var c = view.compress;
+    if (!c) return;
+    var r = S.compressRow(c.status, (Number(c.status.elapsed_ms) || 0) + (nowMs() - c.at));
+    c.lbl.textContent = r.label;
+    c.time.textContent = r.time;
+    c.bar.className = r.fill == null ? "bar" : "bar det";
+    if (c.bar.style && c.bar.style.setProperty) {
+      if (r.fill == null) c.bar.style.removeProperty("--p");
+      else c.bar.style.setProperty("--p", (r.fill * 100).toFixed(1) + "%");
+    }
+  }
+
+  function endCompressing(view) {
+    if (!view || !view.compress) return;
+    if (view.compress.tick) clearInterval(view.compress.tick);
+    view.compress.row.remove();
+    view.compress = null;
+    view.compressing = false;
+    view.article.hidden = false;
+    draft.disabled = !!view.composerWasDisabled || !chatEnabled;
+    if (!view.frozen && !view.done) {
+      setStopButton();
+      send.disabled = false;
+    }
+  }
+
+  function setSkipButton() {
+    send.classList.add("stop");
+    send.setAttribute("aria-label", S.SKIP_LABEL);
+    send.textContent = "";
+    if (document.createElementNS) {
+      var NS = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("class", "skip");
+      svg.setAttribute("viewBox", "0 0 11 9");
+      svg.setAttribute("aria-hidden", "true");
+      var path = document.createElementNS(NS, "path");
+      path.setAttribute("d", "M0 0l4.5 4.5L0 9zM4.5 0L9 4.5 4.5 9z");
+      path.setAttribute("fill", "currentColor");
+      var rect = document.createElementNS(NS, "rect");
+      rect.setAttribute("x", "9.4");
+      rect.setAttribute("y", "0");
+      rect.setAttribute("width", "1.6");
+      rect.setAttribute("height", "9");
+      rect.setAttribute("fill", "currentColor");
+      svg.appendChild(path);
+      svg.appendChild(rect);
+      send.appendChild(svg);
+    }
+    send.appendChild(document.createTextNode("Skip"));
+    send.disabled = false;
+  }
+
+  /* SKIP while compressing: the server drops the oldest messages instead and still answers on
+     this stream; the button shows "Skipping…" until the first reply token. */
+  function skipCompress() {
+    var view = activeStream;
+    if (!view || !view.compressing || view.skipping) return;
+    view.skipping = true;
+    send.classList.remove("stop");
+    send.removeAttribute("aria-label");
+    setSendLabel("Skipping\u2026");
+    send.disabled = true;
+    invoke("skip_compress").catch(function () {});
+  }
+
+  /* ---- Enter to send ---- */
+  draft.addEventListener("keydown", function (ev) {
+    if (!S.isSendKey(ev, settings.enter_to_send, isMac)) return;
+    if (ev.preventDefault) ev.preventDefault();
+    if (busy) return; // never a Stop or Skip from the keyboard
+    send.click();
+  });
+
+  function renderKbdHint() {
+    if (!kbdHintEl) {
+      if (!composer.parentNode) return;
+      // 0.1.2: one strip under the composer, the context meter left, the hint right.
+      ctxStripEl = document.createElement("div");
+      ctxStripEl.className = "ctx-strip";
+      meterEls = buildMeter();
+      ctxStripEl.appendChild(meterEls.root);
+      kbdHintEl = document.createElement("div");
+      kbdHintEl.className = "kbd-hint";
+      ctxStripEl.appendChild(kbdHintEl);
+      composer.parentNode.insertBefore(ctxStripEl, composer.nextSibling);
+      // The 683 short form moves the state word into the tooltip: repaint when it flips.
+      try {
+        var mq = window.matchMedia ? window.matchMedia("(max-width: 700px)") : null;
+        if (mq && mq.addEventListener) mq.addEventListener("change", renderMeter);
+      } catch (e) {}
+    }
+    kbdHintEl.textContent = "";
+    fillKeys(kbdHintEl, S.kbdHint(isMac));
+    kbdHintEl.hidden = settings.enter_to_send;
+    renderMeter();
+  }
+
+  function fillKeys(el, parts) {
+    for (var i = 0; i < parts.length; i++) {
+      if (typeof parts[i] === "string") {
+        el.appendChild(document.createTextNode(parts[i]));
+      } else {
+        var k = document.createElement("kbd");
+        k.textContent = parts[i].kbd;
+        el.appendChild(k);
+      }
+    }
+  }
+
+  /* ---- Options menu ---- */
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  function buildOptions() {
+    var titlebar = document.querySelector(".titlebar");
+    if (!titlebar) return null;
+    var btn = titlebar.querySelector(".opt-btn");
+    if (!btn) {
+      btn = el("button", "opt-btn", "Options");
+      btn.type = "button";
+      titlebar.appendChild(btn);
+    }
+    btn.setAttribute("aria-haspopup", "dialog");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", "options-pop");
+    var host = document.querySelector(".window") || titlebar.parentNode;
+    var pop = el("div", "opt-pop");
+    pop.id = "options-pop";
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Options");
+    pop.hidden = true;
+    var head = el("div", "opt-head");
+    head.appendChild(el("span", null, "Options"));
+    head.appendChild(el("span", "esc", "Esc to close"));
+    pop.appendChild(head);
+
+    // Enter to send
+    var s1 = el("div", "opt-sec");
+    var r1 = el("div", "opt-row");
+    r1.appendChild(el("span", "opt-label", "Enter to send"));
+    var sw = el("button", "switch");
+    sw.type = "button";
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-label", "Enter to send");
+    r1.appendChild(sw);
+    s1.appendChild(r1);
+    var keysHelp = el("p", "opt-help");
+    s1.appendChild(keysHelp);
+    pop.appendChild(s1);
+
+    // Reply length
+    var s2 = el("div", "opt-sec");
+    var r2 = el("div", "opt-row");
+    r2.appendChild(el("span", "opt-label", "Reply length"));
+    s2.appendChild(r2);
+    var seg = el("div", "seg");
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-label", "Reply length");
+    var segButtons = {};
+    ["short", "medium", "long"].forEach(function (k) {
+      var b = el("button", null, k.charAt(0).toUpperCase() + k.slice(1));
+      b.type = "button";
+      b.setAttribute("role", "radio");
+      b.setAttribute("data-length", k);
+      b.addEventListener("click", function () {
+        settings.reply_length = k;
+        settings.max_tokens = null;
+        saveSettings();
+      });
+      segButtons[k] = b;
+      seg.appendChild(b);
+    });
+    s2.appendChild(seg);
+    var field = el("div", "field");
+    var flabel = el("label", "flabel", "Max tokens");
+    flabel.setAttribute("for", "opt-max-tokens");
+    var input = el("input");
+    input.id = "opt-max-tokens";
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("aria-label", "Max reply tokens");
+    input.setAttribute("aria-describedby", "opt-max-help");
+    var mode = el("span", null, "preset");
+    field.appendChild(flabel);
+    field.appendChild(input);
+    field.appendChild(mode);
+    s2.appendChild(field);
+    var limit = el("p", "opt-help opt-limit");
+    limit.hidden = true;
+    s2.appendChild(limit);
+    var lengthHelp = el("p", "opt-help");
+    lengthHelp.id = "opt-max-help";
+    s2.appendChild(lengthHelp);
+    input.addEventListener("input", function () {
+      var c = S.checkMaxTokens(input.value, modelInfo.nCtx);
+      if (!c.ok) {
+        input.setAttribute("aria-invalid", "true");
+        return;
+      }
+      input.removeAttribute("aria-invalid");
+      settings.max_tokens = c.value;
+      saveSettings();
+    });
+    pop.appendChild(s2);
+
+    // When a chat gets too long
+    var s3 = el("div", "opt-sec");
+    var r3 = el("div", "opt-row");
+    r3.appendChild(el("span", "opt-label", "When a chat gets too long"));
+    s3.appendChild(r3);
+    var group = el("div");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", "When a chat gets too long");
+    var radios = {};
+    [
+      ["compress", "Compress", "Summarize earlier messages (keeps recent turns in detail). Can be slow on CPU."],
+      ["drop", "Drop", "Remove the oldest messages. Instant."]
+    ].forEach(function (o) {
+      var r = el("div", "radio");
+      r.setAttribute("role", "radio");
+      r.setAttribute("data-overflow", o[0]);
+      r.appendChild(el("span", "dot"));
+      var body = el("span");
+      var t = el("span", "t", o[1]);
+      var chip = el("span", "def", "Default");
+      chip.hidden = true;
+      t.appendChild(chip);
+      body.appendChild(t);
+      body.appendChild(el("span", "h", o[2]));
+      // Under 4,096 tokens of context Compress is off, with the reason right under it (O2).
+      var note = null;
+      if (o[0] === "compress") {
+        note = el("span", "note", S.COMPRESS_SMALL_NOTE);
+        note.id = "opt-compress-note";
+        note.hidden = true;
+        body.appendChild(note);
+      }
+      r.appendChild(body);
+      var off = function () { return r.getAttribute("aria-disabled") === "true"; };
+      var pick = function () {
+        if (off()) return;
+        settings.overflow = o[0];
+        saveSettings();
+      };
+      r.addEventListener("click", pick);
+      r.addEventListener("keydown", function (ev) {
+        if (ev.key === " " || ev.key === "Enter") {
+          if (ev.preventDefault) ev.preventDefault();
+          pick();
+        } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+          if (ev.preventDefault) ev.preventDefault();
+          var to = o[0] === "compress" ? "drop" : "compress";
+          if (radios[to] && radios[to].el.getAttribute("aria-disabled") === "true") return;
+          settings.overflow = to;
+          saveSettings();
+          var other = radios[settings.overflow];
+          if (other && other.el.focus) other.el.focus();
+        }
+      });
+      radios[o[0]] = { el: r, chip: chip, note: note };
+      group.appendChild(r);
+    });
+    s3.appendChild(group);
+    s3.appendChild(el("p", "hint", "Default is Drop on CPU only, Compress with an NVIDIA GPU."));
+    // 0.1.2 (O4): the trigger and the summary size, as whole percentages.
+    var pct = {};
+    [
+      ["trigger", "opt-trigger", "Compress at", S.COMPRESS_AT_PCT],
+      ["summary", "opt-summary", "Summary size", S.SUMMARY_SIZE_PCT]
+    ].forEach(function (f) {
+      var row = el("div", "field pctf");
+      var lab = el("label", "flabel", f[2]);
+      lab.setAttribute("for", f[1]);
+      var box = el("input", "pct");
+      box.id = f[1];
+      box.setAttribute("inputmode", "numeric");
+      var unit = el("span", null, "%");
+      row.appendChild(lab);
+      row.appendChild(box);
+      row.appendChild(unit);
+      s3.appendChild(row);
+      pct[f[0]] = { row: row, label: lab, input: box, unit: unit, range: f[3] };
+      box.addEventListener("input", function () { pctInput(f[0]); });
+    });
+    var rangeHelp = el("p", "opt-help");
+    s3.appendChild(rangeHelp);
+    var conflict = el("p", "opt-conflict");
+    conflict.id = "opt-conflict";
+    conflict.setAttribute("role", "status");
+    conflict.hidden = true;
+    s3.appendChild(conflict);
+    s3.appendChild(el("p", "opt-help", S.FALLBACK_FOOTNOTE));
+    pop.appendChild(s3);
+
+    function markPct(key, invalid, describe) {
+      var box = pct[key].input;
+      if (invalid) box.setAttribute("aria-invalid", "true");
+      else box.removeAttribute("aria-invalid");
+      if (describe) box.setAttribute("aria-describedby", "opt-conflict");
+      else box.removeAttribute("aria-describedby");
+    }
+
+    /* A % box changed: a whole number in range, then the pair's rules for this mode and
+       model. A conflict marks the box just edited and shows one line; nothing is saved and
+       sends keep the last saved pair. A valid pair saves what differs from what's in force. */
+    function pctInput(key) {
+      var other = key === "trigger" ? "summary" : "trigger";
+      var a = S.checkPct(pct[key].input.value, pct[key].range);
+      pctEdit = true;
+      paintUnits(options);
+      conflict.hidden = true;
+      conflict.textContent = "";
+      if (!a.ok) {
+        markPct(key, true, false);
+        return;
+      }
+      var eff = S.effectivePct(overflowPrefs, modelInfo);
+      var b = pct[other].input.disabled ? { ok: true, value: eff[other] } : S.checkPct(pct[other].input.value, pct[other].range);
+      if (!b.ok) {
+        markPct(key, false, false);
+        return;
+      }
+      var trig = key === "trigger" ? a.value : b.value;
+      var summ = key === "trigger" ? b.value : a.value;
+      var c = S.pairConflict(trig, summ, modelInfo.nCtx, shownMode());
+      if (c) {
+        markPct(key, true, true);
+        markPct(other, false, false);
+        conflict.textContent = c.line;
+        conflict.hidden = false;
+        return;
+      }
+      markPct(key, false, false);
+      markPct(other, false, false);
+      var next = S.readOverflowSettings(overflowPrefs);
+      if (trig !== eff.trigger || next.compress_at != null) next.compress_at = trig;
+      if (!pct.summary.input.disabled && (summ !== eff.summary || next.summary_size != null)) next.summary_size = summ;
+      pctEdit = false;
+      saveOverflow(next);
+    }
+
+    var foot = el("div", "opt-foot");
+    foot.appendChild(el("span", null, "Options are kept after restart."));
+    var reset = el("button", "reset", "Reset to defaults");
+    reset.type = "button";
+    reset.addEventListener("click", function () {
+      settings = S.defaultSettings();
+      for (var k in pct) markPct(k, false, false);
+      pctEdit = false;
+      conflict.hidden = true;
+      conflict.textContent = "";
+      // The old budget moved once already (or never will): a reset doesn't bring it back.
+      var cleared = S.defaultOverflowSettings();
+      if (S.budgetMigrated(overflowPrefs)) cleared.budget_migrated = true;
+      saveOverflow(cleared);
+      saveSettings();
+    });
+    foot.appendChild(reset);
+    pop.appendChild(foot);
+    var cue = el("div", "scroll-cue", "More \u25be");
+    cue.setAttribute("aria-hidden", "true");
+    pop.appendChild(cue);
+    pop.addEventListener("scroll", function () { renderCue(); });
+    host.appendChild(pop);
+
+    sw.addEventListener("click", function () {
+      settings.enter_to_send = !settings.enter_to_send;
+      saveSettings();
+    });
+    seg.addEventListener("keydown", function (ev) {
+      var order = ["short", "medium", "long"];
+      var i = order.indexOf(settings.max_tokens == null ? settings.reply_length : "");
+      var d = ev.key === "ArrowRight" || ev.key === "ArrowDown" ? 1 : ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 0;
+      if (!d) return;
+      if (ev.preventDefault) ev.preventDefault();
+      var next = order[(Math.max(0, i) + d + 3) % 3];
+      settings.reply_length = next;
+      settings.max_tokens = null;
+      saveSettings();
+      if (segButtons[next].focus) segButtons[next].focus();
+    });
+
+    function setOpen(open) {
+      pop.hidden = !open;
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
+        renderOptions();
+        var first = pop.querySelector(".switch");
+        if (first && first.focus) first.focus();
+      } else if (btn.focus) {
+        btn.focus();
+      }
+    }
+    btn.addEventListener("click", function () { setOpen(pop.hidden); });
+    pop.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        if (ev.preventDefault) ev.preventDefault();
+        setOpen(false);
+      }
+    });
+    window.addEventListener("keydown", function (ev) {
+      if (ev && ev.key === "Escape" && !pop.hidden) setOpen(false);
+    });
+    window.addEventListener("mousedown", function (ev) {
+      if (pop.hidden || !ev || !ev.target || !pop.contains) return;
+      if (!pop.contains(ev.target) && !(btn.contains && btn.contains(ev.target))) setOpen(false);
+    });
+
+    function renderCue() {
+      cue.hidden = pop.scrollHeight <= pop.clientHeight + 1 || pop.scrollTop + pop.clientHeight >= pop.scrollHeight - 1;
+    }
+
+    return {
+      btn: btn, pop: pop, sw: sw, keysHelp: keysHelp, segButtons: segButtons, input: input, mode: mode,
+      limit: limit, lengthHelp: lengthHelp, radios: radios, renderCue: renderCue, setOpen: setOpen,
+      pct: pct, rangeHelp: rangeHelp, conflict: conflict
+    };
+  }
+
+  /* Paint the saved settings and the loaded model's sizes into the menu and the composer. */
+  function renderOptions() {
+    renderKbdHint();
+    if (!options) return;
+    var o = options;
+    o.sw.setAttribute("aria-checked", settings.enter_to_send ? "true" : "false");
+    o.keysHelp.textContent = "";
+    if (settings.enter_to_send) fillKeys(o.keysHelp, [{ kbd: "Shift" }, "+", { kbd: "Enter" }, " adds a new line"]);
+    else {
+      fillKeys(o.keysHelp, [{ kbd: isMac ? "\u2318" : "Ctrl" }, "+", { kbd: "Enter" }, " to send;"]);
+      o.keysHelp.appendChild(document.createElement("br"));
+      fillKeys(o.keysHelp, [{ kbd: "Enter" }, " adds a new line"]);
+    }
+    var custom = settings.max_tokens != null;
+    for (var k in o.segButtons) o.segButtons[k].setAttribute("aria-checked", !custom && settings.reply_length === k ? "true" : "false");
+    var m = S.replyMaxTokens(settings, modelInfo.nCtx, thinks(), modelInfo.maxReply);
+    var focused = document.activeElement === o.input;
+    if (!focused || o.input.getAttribute("aria-invalid") !== "true") {
+      // The box keeps the saved number, even when this model limits it.
+      if (!focused) o.input.value = custom ? String(settings.max_tokens) : m.value != null ? String(m.value) : "";
+    }
+    o.input.className = custom ? "is-custom" : "";
+    o.mode.textContent = custom ? "custom" : "preset";
+    o.limit.hidden = !m.limited;
+    o.limit.textContent = m.limited ? S.limitedLine(m.value) : "";
+    o.lengthHelp.textContent = custom ? S.CUSTOM_HELP : S.presetHelp(modelInfo.nCtx, thinks(), modelInfo.maxReply);
+    var def = S.backendDefault(modelInfo.backend);
+    var chosen = shownMode();
+    var small = !S.compressAllowed(modelInfo.nCtx);
+    for (var r in o.radios) {
+      o.radios[r].el.setAttribute("aria-checked", r === chosen ? "true" : "false");
+      o.radios[r].el.setAttribute("tabindex", r === chosen ? "0" : "-1");
+      o.radios[r].chip.hidden = r !== def;
+    }
+    var cr = o.radios.compress;
+    if (small) {
+      cr.el.setAttribute("aria-disabled", "true");
+      cr.el.setAttribute("aria-describedby", "opt-compress-note");
+    } else {
+      cr.el.removeAttribute("aria-disabled");
+      cr.el.removeAttribute("aria-describedby");
+    }
+    cr.note.hidden = !small;
+    renderPct(o, chosen);
+    o.renderCue();
+    renderMeter();
+  }
+
+  /* The "% · N tokens" next to each box follows the number in the box: a typed
+     value in range counts at once, even while "Not saved:" shows; anything else counts the value
+     in force. The summary row says "Compress only" while it is off. */
+  function paintUnits(o) {
+    var eff = S.effectivePct(overflowPrefs, modelInfo);
+    var t = S.checkPct(o.pct.trigger.input.value, S.COMPRESS_AT_PCT);
+    var m = S.checkPct(o.pct.summary.input.value, S.SUMMARY_SIZE_PCT);
+    o.pct.trigger.unit.textContent = S.pctUnit(S.triggerTokens(t.ok ? t.value : eff.trigger, modelInfo.nCtx), modelInfo.nCtx);
+    if (!o.pct.summary.input.disabled) {
+      o.pct.summary.unit.textContent = S.pctUnit(S.summaryTokens(m.ok ? m.value : eff.summary, modelInfo.nCtx), modelInfo.nCtx);
+    }
+  }
+
+  /* The trigger and summary-size boxes for the shown mode (O4). A box being
+     edited with a rejected value keeps its text. */
+  function renderPct(o, mode) {
+    var eff = S.effectivePct(overflowPrefs, modelInfo);
+    var saved = S.readOverflowSettings(overflowPrefs);
+    var drop = mode === "drop";
+    var tf = o.pct.trigger;
+    var sf = o.pct.summary;
+    tf.label.textContent = S.triggerLabel(mode);
+    var keepT = document.activeElement === tf.input && tf.input.getAttribute("aria-invalid") === "true";
+    if (!keepT && document.activeElement !== tf.input) tf.input.value = String(eff.trigger);
+    var serverT = S.effectivePct(null, modelInfo).trigger;
+    tf.input.className = "pct" + (saved.compress_at != null && saved.compress_at !== serverT ? " is-custom" : "");
+    sf.row.className = "field pctf" + (drop ? " is-off" : "");
+    sf.input.disabled = drop;
+    if (drop) {
+      sf.input.removeAttribute("inputmode");
+      sf.input.removeAttribute("aria-invalid");
+      sf.input.removeAttribute("aria-describedby");
+      sf.input.value = String(eff.summary);
+      sf.input.className = "pct";
+      sf.unit.textContent = S.COMPRESS_ONLY;
+    } else {
+      sf.input.setAttribute("inputmode", "numeric");
+      var keepS = document.activeElement === sf.input && sf.input.getAttribute("aria-invalid") === "true";
+      if (!keepS && document.activeElement !== sf.input) sf.input.value = String(eff.summary);
+      var serverS = S.effectivePct(null, modelInfo).summary;
+      sf.input.className = "pct" + (saved.summary_size != null && saved.summary_size !== serverS ? " is-custom" : "");
+    }
+    paintUnits(o);
+    o.rangeHelp.textContent = S.rangeLine(mode);
+    paintNotUsed(o, mode, saved, eff);
+  }
+
+  /* A saved pair that doesn't fit the model now loaded, or the mode now chosen (a model load,
+     a changed context, a Drop / Compress switch): the O3 look, an amber border on the box that
+     doesn't fit and one muted line, "Not used with this model: ...". The values stay as saved
+     and the pair isn't sent (sendLimits). Editing the pair so that it fits clears it. A rejected
+     edit being typed keeps its own "Not saved:" marks and line instead. */
+  function paintNotUsed(o, mode, saved, eff) {
+    var typing = document.activeElement === o.pct.trigger.input || document.activeElement === o.pct.summary.input;
+    if (!typing) pctEdit = false;
+    if (pctEdit) return;
+    var c = modelInfo.nCtx ? S.notUsedConflict(eff.trigger, eff.summary, modelInfo.nCtx, mode) : null;
+    var field = null;
+    if (c) field = c.field === "summary" && saved.summary_size == null && saved.compress_at != null ? "trigger" : c.field;
+    for (var k in o.pct) {
+      var on = k === field;
+      if (on) o.pct[k].input.setAttribute("aria-invalid", "true");
+      else o.pct[k].input.removeAttribute("aria-invalid");
+      if (on) o.pct[k].input.setAttribute("aria-describedby", "opt-conflict");
+      else o.pct[k].input.removeAttribute("aria-describedby");
+    }
+    o.conflict.hidden = !c;
+    o.conflict.textContent = c ? c.line : "";
+  }
+
+  function saveSettings() {
+    settings = S.readSettings(settings);
+    renderOptions();
+    invoke("save_settings", { settings: settings })
+      .then(function (saved) {
+        settings = S.readSettings(saved);
+        renderOptions();
+      })
+      .catch(function () {});
+  }
+
+  /* 0.1.2 (design call 3): the old Summary budget box is gone. A budget saved by 0.1.1 moves
+     once into "Summary size" (app-state migrateSummarySize), at the first model load where n_ctx
+     is known and both settings files have loaded; the move is recorded in
+     overflow-settings.json (budget_migrated). The old key stays in settings.json, so a
+     downgrade is safe, and it is never sent. A Summary size the user already set wins. */
+  var settingsLoaded = false;
+  var overflowLoaded = false;
+  var migrating = false;
+  function migrateBudget() {
+    if (migrating || !settingsLoaded || !overflowLoaded) return;
+    if (S.budgetMigrated(overflowPrefs) || settings.summary_budget == null || !modelInfo.nCtx) return;
+    migrating = true;
+    var next = S.readOverflowSettings(overflowPrefs);
+    if (next.summary_size == null) next.summary_size = S.migrateSummarySize(settings.summary_budget, modelInfo.nCtx);
+    next.budget_migrated = true;
+    invoke("save_overflow_settings", { settings: next })
+      .then(function (saved) {
+        overflowPrefs = S.readOverflowSettings(saved);
+      })
+      .catch(function () {})
+      .then(function () {
+        migrating = false;
+        renderOptions();
+      });
+  }
+
+  /* 0.1.2: save the trigger / summary size (overflow-settings.json). */
+  function saveOverflow(next) {
+    overflowPrefs = S.readOverflowSettings(next);
+    renderOptions();
+    invoke("save_overflow_settings", { settings: overflowPrefs })
+      .then(function (saved) {
+        overflowPrefs = S.readOverflowSettings(saved);
+        renderOptions();
+      })
+      .catch(function () {});
+  }
+
+  options = buildOptions();
+  invoke("load_overflow_settings")
+    .then(function (saved) {
+      overflowPrefs = S.readOverflowSettings(saved);
+      overflowLoaded = true;
+      renderOptions();
+      migrateBudget();
+    })
+    .catch(function () {});
+  invoke("load_settings")
+    .then(function (saved) {
+      settings = S.readSettings(saved);
+      settingsLoaded = true;
+    }, function () {})
+    .then(function () {
+      renderOptions();
+      migrateBudget();
+    });
 })();

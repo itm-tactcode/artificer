@@ -11,7 +11,23 @@
 //! - App exit sends the shutdown signal and joins the thread with a timeout.
 //! - CPU only: the server's default load options (`EngineLoadOptions::default()`).
 //!
-//! The base URL every `client_bridge` call uses comes from [`Runtime::base_url`].
+//! The base URL every `client_bridge` call uses comes from [`Runtime::base_url`]; the client
+//! itself from [`Runtime::client`].
+//!
+//! 0.1.2:
+//! - Option B: an `ensure` while a start is running supersedes it. The running start stops its
+//!   thread and joins it (the load itself can't be cancelled, so this waits for it), then the
+//!   new file starts. Never two built-in servers; the old call ends with [`SUPERSEDED`].
+//! - Watchdog ([`watchdog`]): a dead or silent server becomes an `exited` / `unresponsive`
+//!   event (RETRY), never a hung send. Started by [`install`] only.
+//! - Key L2 ([`api_key`]): `ARTIFICER_API_KEY` is sent to the server on `127.0.0.1:8080` (the
+//!   reuse address) when that server asks for a key: it answered `/health` in the Artificer
+//!   shape and `401` to an unkeyed `/v1/models`. That is a shape check, not proof of who
+//!   answers, so a program that copies those two answers on that port would get the key. The
+//!   key is dropped on any connect error or reset, and on any watchdog tick
+//!   where the shape check (including the unkeyed `401`) fails; only a fresh handshake
+//!   brings it back. A keyed server that can't be reused yields a one-time [`KeyedNotice`] in
+//!   the [`Found`] of the built-in server that then started (only once it is up).
 
 use std::future::Future;
 use std::net::TcpListener;
@@ -26,6 +42,9 @@ use std::time::{Duration, Instant};
 use artificer_server::{ServerConfig, ServerError};
 use serde::Serialize;
 
+pub mod api_key;
+pub mod watchdog;
+
 /// Where a user-started `artificer serve` answers (the client's default address).
 pub const REUSE_ADDR: &str = "127.0.0.1:8080";
 /// Prefix of an `ensure` error the window shows as state 5 (the runtime could not load the file).
@@ -34,6 +53,9 @@ pub const LOAD_FAILED: &str = "load-failed: ";
 pub const RUNTIME_FAILED: &str = "runtime-failed: ";
 /// How long app exit waits for the server thread after the shutdown signal.
 pub const EXIT_JOIN: Duration = Duration::from_secs(3);
+/// Prefix of an `ensure` error for a start that a newer `ensure` replaced (Option B). The window
+/// ignores it: the newer call owns the state.
+pub const SUPERSEDED: &str = "superseded: ";
 /// Tauri event name for [`RuntimeEvent`]s (`window.ArtificerRuntime.onEvent`).
 pub const EVENT: &str = "artificer://runtime";
 
@@ -43,6 +65,47 @@ const READY_LIMIT: Duration = Duration::from_secs(120);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-only pause used by a regression test. Armed with [`set_shutdown_gap`].
+/// In the fixed `shutdown` this runs *after* take-and-flag are already one lock
+/// step, so it cannot open a race. A scratch revert can place the same hook
+/// between two lock acquisitions to show the old bug.
+#[cfg(test)]
+static SHUTDOWN_GAP: Mutex<Option<Duration>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_shutdown_gap(pause: Option<Duration>) {
+    *lock(&SHUTDOWN_GAP) = pause;
+}
+
+#[cfg(test)]
+fn shutdown_gap() {
+    if let Some(pause) = *lock(&SHUTDOWN_GAP) {
+        std::thread::sleep(pause);
+    }
+}
+
+/// Test-only hook used by the key-on-builtin regression. Armed with
+/// [`set_client_gap`]. In the fixed [`Runtime::client`] this runs *after* the
+/// snapshot of (url, whether to send the key, serial) is already taken under
+/// one lock, so a swap of the active server cannot attach the key to a
+/// built-in client. A scratch tree can place the same hook between the old
+/// lock acquisitions to show the bug.
+#[cfg(test)]
+static CLIENT_GAP: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_client_gap(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    *lock(&CLIENT_GAP) = hook;
+}
+
+#[cfg(test)]
+fn client_gap() {
+    let hook = lock(&CLIENT_GAP).clone();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// One-shot shutdown signal (no tokio dependency in this crate).
@@ -91,13 +154,26 @@ impl Future for ShutdownWait {
     }
 }
 
-/// Pushed to the window (`onEvent`): `starting` / `ready` / `exited`.
+/// Pushed to the window (`onEvent`): `starting` / `ready` / `exited` / `unresponsive`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuntimeEvent {
     pub kind: &'static str,
     pub endpoint: Option<String>,
     pub reused: bool,
     pub error: Option<String>,
+    /// `unresponsive` only: the watchdog window in seconds (`{N}`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_s: Option<u64>,
+}
+
+/// Why a server already running on the reuse address wasn't used.
+/// `kind` is `needs-key` (401 and the app has no key, C8), `key-rejected` (401 after the key
+/// was sent, C9), or `key-unusable` (a key is set but cannot be sent, so it is never offered
+/// to the server). Never carries the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyedNotice {
+    pub kind: &'static str,
+    pub port: u16,
 }
 
 /// A server the window can use. `loaded`: the built-in server was just started with the
@@ -108,6 +184,9 @@ pub struct Found {
     pub reused: bool,
     pub loaded: bool,
     pub model: Option<String>,
+    /// Set once, on the built-in server's first `Found` after a keyed server wasn't reused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<KeyedNotice>,
 }
 
 /// Why the server thread ended.
@@ -190,11 +269,18 @@ struct Thread {
     ready: Arc<AtomicBool>,
     done: Arc<(Mutex<Option<Outcome>>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    /// The watchdog gave up on it: never handed out again (RETRY starts a new one).
+    dead: bool,
 }
 
 impl Thread {
     fn outcome(&self) -> Option<Outcome> {
         lock(&self.done.0).clone()
+    }
+
+    /// Up, answering at the last check, and not given up on.
+    fn usable(&self) -> bool {
+        !self.dead && self.outcome().is_none() && self.ready.load(Ordering::SeqCst)
     }
 
     /// Signal, then wait at most `limit` for the thread. True when it has ended.
@@ -224,13 +310,53 @@ enum Active {
 struct State {
     active: Active,
     starting: bool,
+    /// A built-in thread is out of `active` only while it is being stopped. Concurrent
+    /// `ensure`s must not start a second server: they return the state-4 "still stopping" error.
+    stopping: bool,
+    /// Bumped by every `ensure`; a start whose ticket is no longer current was superseded.
+    ticket: u64,
+    /// Bumped each time a server becomes active (the watchdog's identity for it).
+    serial: u64,
+    /// The active reused server answered 401 without the key: client calls send it.
+    reuse_key: bool,
+    /// A keyed server on the reuse address wasn't used; shown once the built-in one is up.
+    keyed: Option<KeyedNotice>,
+}
+
+/// The server the watchdog checks: the active one, once it is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchTarget {
+    pub serial: u64,
+    pub endpoint: String,
+    pub reused: bool,
+}
+
+/// How the reuse address answered the reuse check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reuse {
+    /// An Artificer server with this model; `keyed`: it needed the key.
+    Model {
+        id: String,
+        keyed: bool,
+    },
+    NeedsKey,
+    KeyRejected,
+    KeyUnusable,
+    No,
 }
 
 static APP: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
-/// Install the app's runtime (Tauri setup, with an emitter for the window). First call wins.
+/// Install the app's runtime (Tauri setup, with an emitter for the window). First call wins;
+/// that call also starts the watchdog thread.
 pub fn install(runtime: Runtime) {
-    let _ = APP.set(runtime);
+    if APP.set(runtime).is_ok() {
+        if let Some(rt) = APP.get() {
+            let _ = std::thread::Builder::new()
+                .name("artificer-watchdog".into())
+                .spawn(move || rt.watch_forever());
+        }
+    }
 }
 
 /// The app's runtime ([`install`]ed in setup; without a window it emits nowhere).
@@ -245,7 +371,9 @@ pub struct Runtime {
     serve: Arc<ServeFn>,
     emit: Arc<EmitFn>,
     ready_limit: Duration,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    /// `ARTIFICER_API_KEY` (app only; tests set their own).
+    key: Option<&'static api_key::ApiKey>,
 }
 
 impl Runtime {
@@ -261,11 +389,23 @@ impl Runtime {
             serve,
             emit,
             ready_limit: READY_LIMIT,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 active: Active::None,
                 starting: false,
-            }),
+                stopping: false,
+                ticket: 0,
+                serial: 0,
+                reuse_key: false,
+                keyed: None,
+            })),
+            key: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_key(mut self, key: &'static api_key::ApiKey) -> Self {
+        self.key = Some(key);
+        self
     }
 
     #[cfg(test)]
@@ -274,16 +414,70 @@ impl Runtime {
         self
     }
 
-    /// The app's runtime: reuse on [`REUSE_ADDR`], built-in server on `127.0.0.1:0`.
+    /// The app's runtime: reuse on [`REUSE_ADDR`], built-in server on `127.0.0.1:0`, and the
+    /// key from `ARTIFICER_API_KEY`.
     pub fn for_app(emit: Arc<EmitFn>) -> Self {
-        Self::new(
+        let mut rt = Self::new(
             REUSE_ADDR,
             Box::new(|| artificer_server::bind("127.0.0.1", 0)),
             Arc::new(|listener, cfg, shutdown| {
                 artificer_server::serve_with_listener_blocking(listener, cfg, shutdown)
             }),
             emit,
-        )
+        );
+        rt.key = api_key::from_env();
+        rt
+    }
+
+    /// The client every `client_bridge` call uses: [`Runtime::base_url`], plus the key when the
+    /// active server is a reused one that asked for it.
+    ///
+    /// The URL, whether to send the key, and the serial the error hook is bound
+    /// to are read under one lock. If they were read in separate
+    /// acquisitions, a swap of the active server in between could attach the
+    /// key to a built-in server's client.
+    pub fn client(&self) -> artificer_client::Client {
+        let (base_url, send_key, serial) = {
+            let st = lock(&self.state);
+            let base_url = match &st.active {
+                Active::Reused(addr) => format!("http://{addr}"),
+                Active::Builtin(t) => format!("http://{}", t.endpoint),
+                Active::None => format!("http://{REUSE_ADDR}"),
+            };
+            let send_key = matches!(st.active, Active::Reused(_)) && st.reuse_key;
+            (base_url, send_key, st.serial)
+        };
+        // After the snapshot: a test may swap `active` here; the client is
+        // already committed to the snapshotted server.
+        #[cfg(test)]
+        client_gap();
+        let mut client = artificer_client::Client::with_base_url(base_url)
+            .unwrap_or_else(|_| artificer_client::Client::new());
+        if send_key {
+            if let Some(key) = self.key {
+                if key.apply(&mut client) {
+                    // F1 (0.1.2): a connect error or a reset from this server
+                    // takes the key away at once. It comes back only through `probe` /
+                    // `ensure`, which pass the L2 handshake (unkeyed 401 check) again.
+                    let state = Arc::clone(&self.state);
+                    client.set_connection_error_hook(move || {
+                        let mut st = lock(&state);
+                        if st.serial == serial {
+                            st.reuse_key = false;
+                        }
+                    });
+                }
+            }
+        }
+        client
+    }
+
+    /// The reuse address's port (for the keyed-server notice).
+    fn reuse_port(&self) -> u16 {
+        self.reuse_addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(0)
     }
 
     /// Base URL for `artificer_client`: the reused or built-in server, else the client's
@@ -301,56 +495,207 @@ impl Runtime {
         {
             let mut st = lock(&self.state);
             if let Active::Builtin(t) = &st.active {
-                if t.outcome().is_none() && t.ready.load(Ordering::SeqCst) {
+                if t.usable() {
                     return Some(Found {
                         endpoint: t.endpoint.clone(),
                         reused: false,
                         loaded: false,
                         model: None,
+                        notice: None,
                     });
                 }
             } else {
                 st.active = Active::None;
+                st.reuse_key = false;
             }
         }
-        let model = artificer_model_at(&self.reuse_addr)?;
+        let reuse = reuse_check(&self.reuse_addr, self.key);
         let mut st = lock(&self.state);
+        let (model, keyed) = match reuse {
+            Reuse::Model { id, keyed } => (id, keyed),
+            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable => {
+                st.keyed = Some(KeyedNotice {
+                    kind: match reuse {
+                        Reuse::NeedsKey => "needs-key",
+                        Reuse::KeyRejected => "key-rejected",
+                        Reuse::KeyUnusable => "key-unusable",
+                        _ => unreachable!(),
+                    },
+                    port: self.reuse_port(),
+                });
+                return None;
+            }
+            Reuse::No => {
+                st.keyed = None;
+                return None;
+            }
+        };
+        st.keyed = None;
         if matches!(st.active, Active::Builtin(_)) {
             return None; // a start raced in; the window will use that one via ensure
         }
         st.active = Active::Reused(self.reuse_addr.clone());
+        st.reuse_key = keyed;
+        st.serial += 1;
         Some(Found {
             endpoint: self.reuse_addr.clone(),
             reused: true,
             loaded: false,
             model: Some(model),
+            notice: None,
         })
+    }
+
+    fn still_stopping() -> String {
+        format!("{RUNTIME_FAILED}the previous runtime is still stopping; try again in a moment")
+    }
+
+    /// Clear `stopping`. A thread that did not end is always put back; it is never dropped.
+    fn finish_stop(&self, t: Thread, ended: bool) {
+        let mut st = lock(&self.state);
+        st.stopping = false;
+        if !ended {
+            debug_assert!(
+                matches!(st.active, Active::None),
+                "a concurrent start ran while a stop was in progress"
+            );
+            if matches!(st.active, Active::None) {
+                st.active = Active::Builtin(t);
+            }
+        }
+    }
+
+    /// Re-run the L2 handshake on a reused server whose key was dropped. `reuse_key`
+    /// becomes true only if the handshake passes (Artificer-shaped `/health` and, when
+    /// needed, an unkeyed 401 then a keyed model list). On failure the key stays off and
+    /// any notice is recorded the same way as [`Runtime::probe`].
+    fn rehandshake_reused(&self, addr: &str) -> Found {
+        let reuse = reuse_check(addr, self.key);
+        let mut st = lock(&self.state);
+        let still = matches!(&st.active, Active::Reused(a) if a == addr);
+        match reuse {
+            Reuse::Model { id, keyed } if still => {
+                st.reuse_key = keyed;
+                st.keyed = None;
+                Found {
+                    endpoint: addr.to_string(),
+                    reused: true,
+                    loaded: false,
+                    model: Some(id),
+                    notice: None,
+                }
+            }
+            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable if still => {
+                st.reuse_key = false;
+                st.keyed = Some(KeyedNotice {
+                    kind: match reuse {
+                        Reuse::NeedsKey => "needs-key",
+                        Reuse::KeyRejected => "key-rejected",
+                        Reuse::KeyUnusable => "key-unusable",
+                        _ => unreachable!(),
+                    },
+                    port: self.reuse_port(),
+                });
+                Found {
+                    endpoint: addr.to_string(),
+                    reused: true,
+                    loaded: false,
+                    model: None,
+                    notice: None,
+                }
+            }
+            _ => {
+                // Handshake failed, or the reused server was replaced while we checked.
+                // No key; the Reused entry is left as it is (today's ensure behaviour).
+                if still {
+                    st.reuse_key = false;
+                }
+                Found {
+                    endpoint: addr.to_string(),
+                    reused: still,
+                    loaded: false,
+                    model: None,
+                    notice: None,
+                }
+            }
+        }
     }
 
     /// Before a load: the server to load into, starting the built-in one with `path` when
     /// there is none. Errors start with [`LOAD_FAILED`] or [`RUNTIME_FAILED`], or are the
     /// bridge's own path-check text.
     pub fn ensure(&self, path: &str) -> Result<Found, String> {
+        // Option B: a start that is still running gives way to this call. It sees the newer
+        // ticket, stops and joins its thread, and returns SUPERSEDED.
+        let ticket = {
+            let mut st = lock(&self.state);
+            st.ticket += 1;
+            if st.starting {
+                if let Active::Builtin(t) = &st.active {
+                    t.shutdown.trigger();
+                }
+            }
+            st.ticket
+        };
+        if !self.wait_for_start_to_end(self.ready_limit + EXIT_JOIN) {
+            return Err(format!(
+                "{RUNTIME_FAILED}the previous model is still loading; try again"
+            ));
+        }
         {
             let mut st = lock(&self.state);
+            if st.ticket != ticket {
+                return Err(format!("{SUPERSEDED}a newer model was chosen"));
+            }
             if st.starting {
                 return Err(format!("{RUNTIME_FAILED}the runtime is already starting"));
             }
-            match &mut st.active {
-                Active::Reused(addr) => {
+            // A stop is already in progress (this thread is out of `active`): do not spawn.
+            if st.stopping {
+                return Err(Self::still_stopping());
+            }
+            let stuck = matches!(&st.active, Active::Builtin(t)
+                if t.dead && t.handle.as_ref().is_some_and(|h| !h.is_finished()));
+            if stuck {
+                // Given up on but not ended yet: never start a second server beside it.
+                // Keep a `stopping` flag while the thread is out, so a second ensure
+                // returns "still stopping" instead of seeing `Active::None` and spawning.
+                if let Active::Builtin(mut t) = std::mem::replace(&mut st.active, Active::None) {
+                    st.stopping = true;
+                    drop(st);
+                    let ended = t.stop(EXIT_JOIN);
+                    self.finish_stop(t, ended);
+                    if !ended {
+                        return Err(Self::still_stopping());
+                    }
+                    st = lock(&self.state);
+                }
+            }
+            // A reused server whose key was dropped (N-A) must pass the L2 handshake
+            // again before the key is sent. If it already has the key, return as today.
+            if let Active::Reused(addr) = &st.active {
+                let addr = addr.clone();
+                if st.reuse_key {
                     return Ok(Found {
-                        endpoint: addr.clone(),
+                        endpoint: addr,
                         reused: true,
                         loaded: false,
                         model: None,
-                    })
+                        notice: None,
+                    });
                 }
-                Active::Builtin(t) if t.outcome().is_none() && t.ready.load(Ordering::SeqCst) => {
+                drop(st);
+                return Ok(self.rehandshake_reused(&addr));
+            }
+            match &mut st.active {
+                Active::Reused(_) => unreachable!("reused servers return above"),
+                Active::Builtin(t) if t.usable() => {
                     return Ok(Found {
                         endpoint: t.endpoint.clone(),
                         reused: false,
                         loaded: false,
                         model: None,
+                        notice: None,
                     })
                 }
                 Active::Builtin(t) => {
@@ -371,14 +716,39 @@ impl Runtime {
             if st.starting {
                 return Err(format!("{RUNTIME_FAILED}the runtime is already starting"));
             }
+            if st.stopping {
+                return Err(Self::still_stopping());
+            }
+            if st.ticket != ticket {
+                return Err(format!("{SUPERSEDED}a newer model was chosen"));
+            }
             st.starting = true;
         }
-        let result = self.start(&path);
+        let result = self.start(&path, ticket);
         lock(&self.state).starting = false;
         result
     }
 
-    fn start(&self, path: &str) -> Result<Found, String> {
+    /// Wait (lock released) until no start is running. False when `limit` passed first.
+    fn wait_for_start_to_end(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if !lock(&self.state).starting {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// True when a newer `ensure` replaced the start holding `ticket`.
+    fn superseded(&self, ticket: u64) -> bool {
+        lock(&self.state).ticket != ticket
+    }
+
+    fn start(&self, path: &str, ticket: u64) -> Result<Found, String> {
         let listener = match (self.bind)().or_else(|_| (self.bind)()) {
             Ok(l) => l,
             Err(e) => {
@@ -412,6 +782,7 @@ impl Runtime {
             endpoint: Some(endpoint.clone()),
             reused: false,
             error: None,
+            window_s: None,
         });
         let handle = {
             let (serve, emit) = (Arc::clone(&self.serve), Arc::clone(&self.emit));
@@ -434,18 +805,25 @@ impl Runtime {
                             endpoint: None,
                             reused: false,
                             error: Some(error),
+                            window_s: None,
                         });
                     }
                 })
                 .map_err(|e| format!("{RUNTIME_FAILED}{e}"))?
         };
-        lock(&self.state).active = Active::Builtin(Thread {
-            endpoint: endpoint.clone(),
-            shutdown,
-            ready: Arc::clone(&ready),
-            done: Arc::clone(&done),
-            handle: Some(handle),
-        });
+        {
+            let mut st = lock(&self.state);
+            st.active = Active::Builtin(Thread {
+                endpoint: endpoint.clone(),
+                shutdown,
+                ready: Arc::clone(&ready),
+                done: Arc::clone(&done),
+                handle: Some(handle),
+                dead: false,
+            });
+            st.reuse_key = false;
+            st.serial += 1;
+        }
 
         let deadline = Instant::now() + self.ready_limit;
         loop {
@@ -457,11 +835,18 @@ impl Runtime {
                     .unwrap_or_else(|e| e.into_inner());
                 guard.clone()
             };
+            if self.superseded(ticket) {
+                // Option B: the load can't be cut short, so wait for it, then free the port.
+                return Err(self.give_way());
+            }
             if let Some(outcome) = outcome {
                 self.reap();
                 return Err(outcome.start_error());
             }
             if let Some(model) = artificer_model_at(&endpoint) {
+                if self.superseded(ticket) {
+                    return Err(self.give_way());
+                }
                 ready.store(true, Ordering::SeqCst);
                 // An exit between the check and the flag is reported by ensure/probe next time.
                 (self.emit)(&RuntimeEvent {
@@ -469,12 +854,16 @@ impl Runtime {
                     endpoint: Some(endpoint.clone()),
                     reused: false,
                     error: None,
+                    window_s: None,
                 });
+                // C8/C9 show only now that Artificer's own server is up.
+                let notice = lock(&self.state).keyed.take();
                 return Ok(Found {
                     endpoint,
                     reused: false,
                     loaded: true,
                     model: Some(model),
+                    notice,
                 });
             }
             if Instant::now() >= deadline {
@@ -487,11 +876,167 @@ impl Runtime {
         }
     }
 
-    /// Stop and forget the built-in thread (start failures).
-    fn reap(&self) {
+    /// A superseded start: stop its thread and wait for it (at most the ready limit, as the
+    /// load itself can't be interrupted). A thread that is still loading stays in the state, so
+    /// the next `ensure` refuses to start a second server and app exit still stops it.
+    fn give_way(&self) -> String {
         if let Some(mut t) = self.take_builtin() {
-            t.stop(EXIT_JOIN);
+            t.dead = true;
+            // `starting` is still true, so a concurrent ensure will not spawn; still
+            // never drop the thread if the stop times out.
+            let ended = t.stop(self.ready_limit);
+            let mut st = lock(&self.state);
+            if !ended && matches!(st.active, Active::None) {
+                st.active = Active::Builtin(t);
+            }
         }
+        format!("{SUPERSEDED}a newer model was chosen")
+    }
+
+    /// The server the watchdog should check, if one is up and no start is running.
+    pub fn watch_target(&self) -> Option<WatchTarget> {
+        let st = lock(&self.state);
+        if st.starting {
+            return None;
+        }
+        match &st.active {
+            Active::Reused(addr) => Some(WatchTarget {
+                serial: st.serial,
+                endpoint: addr.clone(),
+                reused: true,
+            }),
+            // An ended thread reports its own `exited` event.
+            Active::Builtin(t) if t.usable() => Some(WatchTarget {
+                serial: st.serial,
+                endpoint: t.endpoint.clone(),
+                reused: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The watchdog gave up on server `serial`: forget a reused one (never stopped), stop a
+    /// built-in one. False when another server became active meanwhile (nothing changes).
+    pub fn give_up_on(&self, serial: u64) -> bool {
+        let mut st = lock(&self.state);
+        if st.serial != serial || st.starting || st.stopping {
+            return false;
+        }
+        match std::mem::replace(&mut st.active, Active::None) {
+            Active::Reused(_) => {
+                st.reuse_key = false;
+                true
+            }
+            Active::Builtin(mut t) => {
+                t.dead = true;
+                st.stopping = true;
+                drop(st);
+                let ended = t.stop(EXIT_JOIN);
+                self.finish_stop(t, ended);
+                true
+            }
+            Active::None => false,
+        }
+    }
+
+    /// Stop sending the API key to a reused server. `probe` / `ensure` must pass the L2
+    /// handshake again before the key is sent. The reused server itself is left in place.
+    fn drop_reuse_key(&self) {
+        lock(&self.state).reuse_key = false;
+    }
+
+    /// One watchdog step for `watch` at `now` (the check already made). The event to emit, if
+    /// any; the server is given up on before it is returned.
+    ///
+    /// On a reused server, a refused or silent check, a /health that is no longer
+    /// Artificer-shaped, or a `/v1/models` that no longer answers 401 without the key, drops
+    /// the API key. The key is not restored on a later ok check:
+    /// `probe` / `ensure` must pass the L2 handshake again before it is sent.
+    fn watch_step(
+        &self,
+        target: &WatchTarget,
+        watch: &mut watchdog::Watch,
+        now: Instant,
+        check: watchdog::Check,
+    ) -> Option<RuntimeEvent> {
+        // Any failed check, a /health that is no longer Artificer-shaped, or an unkeyed
+        // /v1/models that is no longer 401, drops the key. A later Check::Ok does not put it
+        // back: probe / ensure must handshake.
+        if target.reused && !reuse_key_still_ok(&target.endpoint, &check) {
+            self.drop_reuse_key();
+        }
+        let verdict = watch.judge(now, check)?;
+        if !self.give_up_on(target.serial) {
+            return None;
+        }
+        Some(match verdict {
+            watchdog::Verdict::Exited(text) => RuntimeEvent {
+                kind: "exited",
+                endpoint: Some(target.endpoint.clone()),
+                reused: target.reused,
+                error: Some(text),
+                window_s: None,
+            },
+            watchdog::Verdict::Unresponsive => RuntimeEvent {
+                kind: "unresponsive",
+                endpoint: Some(target.endpoint.clone()),
+                reused: target.reused,
+                error: None,
+                window_s: Some(watchdog::WINDOW.as_secs()),
+            },
+        })
+    }
+
+    /// The watchdog thread ([`install`]): check the active server every
+    /// [`watchdog::POLL_EVERY`] until the app exits.
+    fn watch_forever(&self) {
+        let mut watch: Option<watchdog::Watch> = None;
+        loop {
+            // After a verdict the old server is never checked again; only a new one is.
+            let delay = watch.as_ref().and_then(watchdog::Watch::next_delay);
+            std::thread::sleep(delay.unwrap_or(watchdog::POLL_EVERY));
+            let Some(target) = self.watch_target() else {
+                watch = None;
+                continue;
+            };
+            let w = match &mut watch {
+                Some(w) if w.serial == target.serial => w,
+                _ => watch.insert(watchdog::Watch::new(target.serial, Instant::now())),
+            };
+            if w.judged() {
+                continue;
+            }
+            let check = watchdog::check(&target.endpoint);
+            if let Some(ev) = self.watch_step(&target, w, Instant::now(), check) {
+                (self.emit)(&ev);
+            }
+        }
+    }
+
+    /// Stop the built-in thread (start failures). The thread is taken and `stopping`
+    /// is set under one lock; a failed stop puts it back (never dropped) so a later
+    /// `ensure` cannot start a second server beside it.
+    fn reap(&self) {
+        let mut t = {
+            let mut st = lock(&self.state);
+            if st.stopping {
+                return;
+            }
+            match std::mem::replace(&mut st.active, Active::None) {
+                Active::Builtin(t) => {
+                    st.stopping = true;
+                    t
+                }
+                other => {
+                    st.active = other;
+                    return;
+                }
+            }
+        };
+        // Given up on: if the join times out, the stuck-stop path must see it.
+        t.dead = true;
+        let ended = t.stop(EXIT_JOIN);
+        self.finish_stop(t, ended);
     }
 
     /// The built-in thread, taken out of the state (left `None`) under the lock, so the
@@ -510,18 +1055,104 @@ impl Runtime {
     /// App exit: stop the built-in server (never a reused one) and join it for at most
     /// `limit`, with the state lock released while it waits. True when no built-in thread is
     /// left running; a thread that did not end in time is put back for a later call.
+    ///
+    /// The thread is taken out of `active` and `stopping` is set under one lock, so a
+    /// concurrent `ensure` cannot see `Active::None` and start a second server in the gap.
     pub fn shutdown(&self, limit: Duration) -> bool {
-        let Some(mut t) = self.take_builtin() else {
-            return true;
+        let mut t = {
+            let mut st = lock(&self.state);
+            match std::mem::replace(&mut st.active, Active::None) {
+                Active::Builtin(t) => {
+                    st.stopping = true;
+                    t
+                }
+                other => {
+                    st.active = other;
+                    return true;
+                }
+            }
         };
-        if t.stop(limit) {
-            return true;
-        }
-        let mut st = lock(&self.state);
-        if matches!(st.active, Active::None) {
-            st.active = Active::Builtin(t);
-        }
-        false
+        // Test-only: no-op unless a test armed a pause. After the flag is set, so
+        // a concurrent ensure cannot start a second server here.
+        #[cfg(test)]
+        shutdown_gap();
+        let ended = t.stop(limit);
+        self.finish_stop(t, ended);
+        ended
+    }
+}
+
+/// Keep sending the key only while the watchdog check is ok, `/health` still has the Artificer
+/// shape (status ok and a `backend` object) *and* the server still answers `401` to an unkeyed
+/// `/v1/models` (F1, 0.1.2: the same unkeyed check as the L2 handshake, repeated every tick).
+/// `watchdog::check` itself treats any status-ok body as `Check::Ok`; that is not enough to
+/// keep the key flowing. This is a shape check, not proof of who answers: a program that
+/// copies both answers still passes (see the L2 note in the module docs).
+fn reuse_key_still_ok(endpoint: &str, check: &watchdog::Check) -> bool {
+    matches!(check, watchdog::Check::Ok)
+        && health_is_artificer(endpoint)
+        && unkeyed_models_is_401(endpoint)
+}
+
+/// `GET /v1/models` without the key answers `401` (a server that wants a key). Anything else,
+/// including an error, is a no.
+fn unkeyed_models_is_401(endpoint: &str) -> bool {
+    let Ok(mut client) = artificer_client::Client::with_base_url(format!("http://{endpoint}"))
+    else {
+        return false;
+    };
+    client.set_timeout(PROBE_TIMEOUT);
+    matches!(
+        client.loaded_model(),
+        Err(artificer_client::ClientError::Status { status: 401, .. })
+    )
+}
+
+/// Artificer-shaped `/health`: status ok and a `backend` object. Unkeyed, like the reuse check.
+fn health_is_artificer(endpoint: &str) -> bool {
+    let Ok(mut client) = artificer_client::Client::with_base_url(format!("http://{endpoint}"))
+    else {
+        return false;
+    };
+    client.set_timeout(PROBE_TIMEOUT);
+    matches!(client.health(), Ok(h) if h.status == "ok" && h.backend.is_some())
+}
+
+/// The reuse check with key L2: `/health` must have the Artificer shape (it is open, so it is
+/// asked without the key). `/v1/models` is asked without the key first; only a `401` makes the
+/// app send the key (so a server that does not ask for a key never sees it). A server that
+/// copies both answers still gets the key: this checks shape, not identity.
+fn reuse_check(addr: &str, key: Option<&api_key::ApiKey>) -> Reuse {
+    let Ok(mut client) = artificer_client::Client::with_base_url(format!("http://{addr}")) else {
+        return Reuse::No;
+    };
+    client.set_timeout(PROBE_TIMEOUT);
+    match client.health() {
+        Ok(h) if h.status == "ok" && h.backend.is_some() => {}
+        _ => return Reuse::No,
+    }
+    let model = |c: &artificer_client::Client| match c.loaded_model() {
+        Ok(Some(id)) if !id.is_empty() => Ok(Some(id)),
+        Ok(_) => Ok(None),
+        Err(artificer_client::ClientError::Status { status: 401, .. }) => Err(()),
+        Err(_) => Ok(None),
+    };
+    match model(&client) {
+        Ok(Some(id)) => return Reuse::Model { id, keyed: false },
+        Ok(None) => return Reuse::No,
+        Err(()) => {}
+    }
+    let Some(key) = key else {
+        return Reuse::NeedsKey;
+    };
+    if !key.apply(&mut client) {
+        // The key was never sent, so this is not a rejection (C9).
+        return Reuse::KeyUnusable;
+    }
+    match model(&client) {
+        Ok(Some(id)) => Reuse::Model { id, keyed: true },
+        Ok(None) => Reuse::No,
+        Err(()) => Reuse::KeyRejected,
     }
 }
 
@@ -1114,4 +1745,10 @@ mod tests {
         assert!(artificer_model_at(&found.endpoint).is_none());
         assert_eq!(kinds(&events), ["starting", "ready"]);
     }
+
+    // 0.1.2 tests (new; nothing above is changed): server/tests/.rs.
+    mod pr8;
+    mod pr8_f1;
+    mod pr8_f2;
+    mod pr8_n1;
 }

@@ -44,6 +44,10 @@ pub struct Tokenizer {
     pub token_types: Vec<i32>,
     pub bos_id: u32,
     pub eos_id: u32,
+    /// `tokenizer.ggml.eot_token_id` / `eom_token_id` when the GGUF sets them (and they
+    /// are in the vocab). Extra end-of-generation ids; see [`Self::end_of_generation_ids`].
+    pub eot_id: Option<u32>,
+    pub eom_id: Option<u32>,
     pub add_bos: bool,
     pub add_eos: bool,
     /// Optional HuggingFace-style Jinja chat template from GGUF metadata.
@@ -140,6 +144,18 @@ impl Tokenizer {
 
         let bos_id = meta.get_u64("tokenizer.ggml.bos_token_id")?.unwrap_or(1) as u32;
         let eos_id = meta.get_u64("tokenizer.ggml.eos_token_id")?.unwrap_or(2) as u32;
+        // Optional; a missing or mistyped key never fails the load.
+        // Unlike the by-name lookups, these ids are not gated on token type:
+        // the GGUF author declared them as stops, so we trust the metadata.
+        let opt_id = |key: &str| {
+            meta.get_u64(key)
+                .ok()
+                .flatten()
+                .filter(|&id| id < tokens.len() as u64)
+                .map(|id| id as u32)
+        };
+        let eot_id = opt_id("tokenizer.ggml.eot_token_id");
+        let eom_id = opt_id("tokenizer.ggml.eom_token_id");
         let add_bos = match meta.get_bool("tokenizer.ggml.add_bos_token")? {
             Some(b) => b,
             None => default_add_bos(
@@ -242,6 +258,8 @@ impl Tokenizer {
             token_types,
             bos_id,
             eos_id,
+            eot_id,
+            eom_id,
             add_bos,
             add_eos,
             chat_template,
@@ -270,6 +288,35 @@ impl Tokenizer {
     /// Lookup a vocab piece by exact string (e.g. `<|im_end|>`).
     pub fn token_id(&self, piece: &str) -> Option<u32> {
         self.piece_to_id.get(piece).copied()
+    }
+
+    /// `piece`'s id only when the GGUF types it CONTROL or USER_DEFINED (a special token
+    /// the template can emit), so an ordinary piece spelled the same way never matches.
+    pub fn special_token_id(&self, piece: &str) -> Option<u32> {
+        let id = self.token_id(piece)?;
+        let ty = self.token_types.get(id as usize).copied();
+        matches!(ty, Some(TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED)).then_some(id)
+    }
+
+    /// End-of-generation ids beyond `eos_id`, as llama.cpp's EOG set: the GGUF
+    /// `eot`/`eom` ids, plus Llama 3.x `<|eot_id|>`, `<|eom_id|>` and `<|end_of_text|>`
+    /// when the vocab has them as special tokens. Resolved by name, never by fixed id;
+    /// empty for vocabs without them. Deduplicated, `eos_id` excluded.
+    pub fn end_of_generation_ids(&self) -> Vec<u32> {
+        let named = ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"]
+            .into_iter()
+            .filter_map(|p| self.special_token_id(p));
+        let mut ids: Vec<u32> = Vec::new();
+        for id in [self.eot_id, self.eom_id]
+            .into_iter()
+            .flatten()
+            .chain(named)
+        {
+            if id != self.eos_id && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// True for BOS/EOS and GGUF control tokens (token_type == 3), plus ChatML-style
@@ -1528,5 +1575,213 @@ pub(crate) mod tests {
             5782, 1278, 21283, 1395, 10991, 1046, 11, 1010, 10, 1503, 19464, 1010, 12, 1010,
         ];
         assert_eq!(ids, expected);
+    }
+}
+
+/// end-of-generation ids (Llama 3.x `<|eot_id|>` / `<|eom_id|>` /
+/// `<|end_of_text|>`, GGUF `eot`/`eom` metadata). New tests only.
+#[cfg(test)]
+mod eog_tests {
+    use super::*;
+    use gguf::{MetadataArray, MetadataValue, ValueType, GGUF_MAGIC};
+
+    fn put_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    /// In-memory GGUF vocab (`llama` SPM, BOS 1, EOS `eos`) plus extra u32 / string keys.
+    fn tok(pieces: &[&str], types: &[i32], eos: u32, u32s: &[(&str, MetadataValue)]) -> Tokenizer {
+        let arr = |ty, values| {
+            MetadataValue::Array(MetadataArray {
+                element_type: ty,
+                values,
+            })
+        };
+        let mut kvs: Vec<(&str, MetadataValue)> = vec![
+            (
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens",
+                arr(
+                    ValueType::String,
+                    pieces
+                        .iter()
+                        .map(|p| MetadataValue::String((*p).into()))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                arr(
+                    ValueType::I32,
+                    types.iter().map(|t| MetadataValue::I32(*t)).collect(),
+                ),
+            ),
+            ("tokenizer.ggml.bos_token_id", MetadataValue::U32(1)),
+            ("tokenizer.ggml.eos_token_id", MetadataValue::U32(eos)),
+        ];
+        kvs.extend(u32s.iter().map(|(k, v)| (*k, v.clone())));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, v) in &kvs {
+            put_str(&mut buf, k);
+            buf.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            match v {
+                MetadataValue::String(s) => put_str(&mut buf, s),
+                MetadataValue::U32(x) => buf.extend_from_slice(&x.to_le_bytes()),
+                MetadataValue::Array(a) => {
+                    buf.extend_from_slice(&(a.element_type as u32).to_le_bytes());
+                    buf.extend_from_slice(&(a.values.len() as u64).to_le_bytes());
+                    for el in &a.values {
+                        match el {
+                            MetadataValue::String(s) => put_str(&mut buf, s),
+                            MetadataValue::I32(i) => buf.extend_from_slice(&i.to_le_bytes()),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Tokenizer::from_gguf(&gguf::GgufModel::from_bytes(buf).unwrap()).unwrap()
+    }
+
+    const C: i32 = TOKEN_TYPE_CONTROL;
+    const N: i32 = TOKEN_TYPE_NORMAL;
+
+    #[test]
+    fn eog_ids_resolved_by_name_from_vocab() {
+        // Ids differ from Llama's real 128001/128008/128009: resolution is by name.
+        let pieces = [
+            "<unk>",
+            "<s>",
+            "▁hi",
+            "<|end_of_text|>",
+            "<|eom_id|>",
+            "<|eot_id|>",
+        ];
+        let t = tok(&pieces, &[2, C, N, C, C, C], 5, &[]);
+        // EOS (`<|eot_id|>`, 5) is not listed twice; the other two are.
+        assert_eq!(t.end_of_generation_ids(), vec![4, 3]);
+        assert_eq!((t.eot_id, t.eom_id), (None, None));
+        // EOS elsewhere: all three, deduplicated, in a fixed order.
+        let t = tok(&pieces, &[2, C, N, C, C, C], 1, &[]);
+        assert_eq!(t.end_of_generation_ids(), vec![5, 4, 3]);
+    }
+
+    #[test]
+    fn eog_ids_empty_for_vocab_without_them() {
+        let t = tok(
+            &["<unk>", "<s>", "</s>", "<|im_end|>", "▁hi"],
+            &[2, C, C, C, N],
+            2,
+            &[],
+        );
+        assert!(t.end_of_generation_ids().is_empty());
+        assert_eq!((t.eot_id, t.eom_id), (None, None));
+    }
+
+    #[test]
+    fn eog_ids_ignore_normal_piece_with_same_spelling() {
+        // A NORMAL piece spelled `<|eot_id|>` is ordinary text, never a stop.
+        let t = tok(
+            &["<unk>", "<s>", "</s>", "<|eot_id|>", "<|eom_id|>"],
+            &[2, C, C, N, N],
+            2,
+            &[],
+        );
+        assert_eq!(t.special_token_id("<|eot_id|>"), None);
+        assert!(t.end_of_generation_ids().is_empty());
+        // USER_DEFINED counts as special (the tokenizer's own special set).
+        let t = tok(
+            &["<unk>", "<s>", "</s>", "<|eot_id|>"],
+            &[2, C, C, TOKEN_TYPE_USER_DEFINED],
+            2,
+            &[],
+        );
+        assert_eq!(t.end_of_generation_ids(), vec![3]);
+    }
+
+    #[test]
+    fn eog_ids_honor_gguf_eot_eom_metadata() {
+        let pieces = ["<unk>", "<s>", "</s>", "<turn_end>", "<msg_end>", "▁hi"];
+        let types = [2, C, C, C, C, N];
+        let t = tok(
+            &pieces,
+            &types,
+            2,
+            &[
+                ("tokenizer.ggml.eot_token_id", MetadataValue::U32(3)),
+                ("tokenizer.ggml.eom_token_id", MetadataValue::U32(4)),
+            ],
+        );
+        assert_eq!((t.eot_id, t.eom_id), (Some(3), Some(4)));
+        assert_eq!(t.end_of_generation_ids(), vec![3, 4]);
+        // Out-of-vocab or mistyped metadata is ignored and the load still succeeds.
+        let t = tok(
+            &pieces,
+            &types,
+            2,
+            &[
+                ("tokenizer.ggml.eot_token_id", MetadataValue::U32(999)),
+                (
+                    "tokenizer.ggml.eom_token_id",
+                    MetadataValue::String("x".into()),
+                ),
+            ],
+        );
+        assert_eq!((t.eot_id, t.eom_id), (None, None));
+        assert!(t.end_of_generation_ids().is_empty());
+    }
+
+    fn typed_literal_stays_plain_text(ty: i32) {
+        // User text that spells `<|eot_id|>` encodes as plain pieces, never the stop id.
+        let pieces = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "<|eot_id|>",
+            "▁",
+            "<",
+            "|",
+            "e",
+            "o",
+            "t",
+            "_",
+            "i",
+            "d",
+            ">",
+        ];
+        let mut types = vec![2, C, C, ty];
+        types.resize(pieces.len(), N);
+        let t = tok(&pieces, &types, 2, &[]);
+        let eog = t.end_of_generation_ids();
+        assert_eq!(eog, vec![3]);
+        let ids = t
+            .encode_segments(&[Segment::Text("<|eot_id|>")], false)
+            .unwrap();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| !eog.contains(id)), "ids={ids:?}");
+        // The template path still maps it to the special id.
+        let ids = t
+            .encode_segments(&[Segment::Template("<|eot_id|>")], false)
+            .unwrap();
+        assert_eq!(ids, vec![3]);
+    }
+
+    #[test]
+    fn eog_ids_typed_literal_stays_plain_text() {
+        typed_literal_stays_plain_text(C);
+    }
+
+    #[test]
+    fn eog_ids_typed_literal_stays_plain_text_user_defined() {
+        typed_literal_stays_plain_text(TOKEN_TYPE_USER_DEFINED);
     }
 }

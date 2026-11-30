@@ -7,16 +7,24 @@
 //!   tiles + cuBLAS GemmEx with f32 accumulation for large chunks, multi-column mmvq for
 //!   small ones), K/V for all rows written into the device cache at once, causal attention,
 //!   Mamba-2 via the multi-token `ssm_mix`, LM head on the last row only.
-//! - CPU (and CUDA legacy / unsupported configs): token by token through
-//!   [`LlamaModel::forward`], logits only for the last token — identical to the previous
-//!   runtime loop.
+//! - CPU: batched (`prefill_cpu.rs`) — chunks of up to `CPU_PREFILL_CHUNK` (64) rows, layer
+//!   by layer, projections as multi-row matmuls that read each weight once per chunk, K/V for
+//!   the chunk written before causal attention per row, Mamba-2 projections and conv batched
+//!   with a sequential scan, LM head on the last row only. Bit-identical to token by token.
+//! - Token by token through [`LlamaModel::forward`], logits only for the last token: CPU
+//!   prompts shorter than `CPU_PREFILL_MIN_BATCH`, MoE models, `ARTIFICER_CPU_BATCHED_PREFILL=0`,
+//!   and CUDA legacy / unsupported configs. Also the reference the batched paths are tested
+//!   against ([`LlamaModel::prefill_token_by_token`]).
 //!
 //! [`LlamaModel::prefill_cancellable`] adds a Stop check between prefill chunks:
 //! between the CUDA batched chunks (after a stream sync, so a cancel lands within one chunk
-//! of GPU work) and between tokens on the token-by-token path. A cancelled prefill leaves
-//! `cache.len` at the last fully processed position (no partial chunk is counted) and the
-//! caller must not sample; the next generation clears the caches as usual. Without a check
-//! (`None`) the code path is exactly [`LlamaModel::prefill`]'s.
+//! of GPU work), before every CPU batched chunk and between its layers (`n_layer` polls per
+//! chunk, so a Stop lands within one layer of one chunk), and between tokens on the
+//! token-by-token path. A cancelled prefill leaves `cache.len` at the last fully processed
+//! position (no partial chunk is counted) and the caller must not sample; the next generation
+//! clears the caches as usual (after a mid-chunk CPU Stop, K/V rows past `cache.len` and a
+//! hybrid model's SSM state hold part of the interrupted chunk). Without a check (`None`) the
+//! code path is exactly [`LlamaModel::prefill`]'s.
 
 use crate::backend::Backend;
 use crate::error::{CoreError, Result};
@@ -24,6 +32,7 @@ use crate::kv::KvCache;
 use crate::model::LlamaModel;
 use crate::ssm::SsmCache;
 
+use super::prefill_cpu::CPU_PREFILL_MIN_BATCH;
 use super::ForwardScratch;
 
 /// Optional Stop check polled between prefill chunks; `true` = stop now.
@@ -34,7 +43,8 @@ pub type PrefillCancel<'c> = Option<&'c mut dyn FnMut() -> bool>;
 pub enum PrefillStatus {
     /// Every token was processed; the last token's logits are in `scratch.logits`.
     Complete,
-    /// The cancel check fired after `processed` tokens (whole chunks only). The logits in
+    /// The cancel check fired after `processed` tokens (whole chunks only: a CUDA or CPU
+    /// batched chunk, or one token on the token-by-token path). The logits in
     /// `scratch.logits` are stale and must not be sampled.
     Cancelled { processed: usize },
 }
@@ -60,9 +70,12 @@ impl LlamaModel {
     }
 
     /// [`prefill`](Self::prefill) with an optional Stop check (`cancel`), polled before the
-    /// first chunk and between chunks: CUDA batched chunks of up to `PREFILL_CHUNK` rows, or
-    /// single tokens on the token-by-token path. When it returns `true` the remaining chunks
-    /// are skipped and [`PrefillStatus::Cancelled`] reports how many tokens were processed.
+    /// first chunk and between chunks: CUDA batched chunks of up to `PREFILL_CHUNK` rows, CPU
+    /// batched chunks of `CPU_PREFILL_CHUNK` rows (also polled between their layers; see
+    /// [`cpu_prefill_cancel_granularity`](Self::cpu_prefill_cancel_granularity)), or single
+    /// tokens on the token-by-token path. When it returns `true` the remaining chunks are
+    /// skipped and [`PrefillStatus::Cancelled`] reports how many tokens were processed (whole
+    /// chunks only).
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_cancellable(
         &self,
@@ -95,6 +108,14 @@ impl LlamaModel {
             if tokens.len() >= PREFILL_MIN_BATCH && batched_prefill_supported(self, cache) {
                 return prefill_batched(self, cb, tokens, pos0, cache, ssm, scratch, cancel);
             }
+        }
+
+        if backend.kind() == crate::backend::BackendKind::Cpu
+            && tokens.len() >= CPU_PREFILL_MIN_BATCH
+            && self.cpu_batched_prefill()
+            && cache.n_embd_kv == self.config.n_embd_kv() as usize
+        {
+            return self.prefill_batched_cpu(tokens, pos0, cache, ssm, scratch, backend, cancel);
         }
 
         self.prefill_tokens_inner(tokens, pos0, cache, ssm, scratch, backend, cancel)

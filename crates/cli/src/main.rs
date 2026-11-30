@@ -11,10 +11,13 @@ use artificer_core::{
     RenderedPrompt, SystemMemory,
 };
 use artificer_runtime::{
-    cuda_feature_enabled, resolve_backend_kind, BackendKind, Engine, EngineLoadOptions,
-    GenerateConfig,
+    cuda_feature_enabled, hide_thinking, resolve_backend_kind, BackendKind, Engine,
+    EngineLoadOptions, FinishReason, GenerateConfig,
 };
-use artificer_server::{serve_blocking, serve_mcp_stdio_blocking, ServerConfig, ServerError};
+use artificer_server::{
+    serve_blocking, serve_mcp_stdio_blocking_with, McpOptions, OverflowMode, ServerConfig,
+    ServerError,
+};
 use clap::{Parser, Subcommand};
 use gguf::{GgufModel, LoadMode, LoadOptions};
 
@@ -63,6 +66,9 @@ enum Commands {
         /// Pass prompt through raw (skip chat template formatting).
         #[arg(long)]
         raw: bool,
+        /// Hide <think>…</think> reasoning from stdout.
+        #[arg(long)]
+        hide_thinking: bool,
         /// Max context length (default 8192; also hard-cap for auto RAM budget).
         #[arg(long, default_value_t = 8192)]
         ctx: u32,
@@ -122,6 +128,8 @@ enum Commands {
         host: String,
         #[command(flatten)]
         security: ServeSecurityArgs,
+        #[command(flatten)]
+        overflow: ServeOverflowArgs,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         /// Model id returned by `/v1/models` and completions.
@@ -156,6 +164,8 @@ enum Commands {
         /// Model id advertised in serverInfo / tooling context.
         #[arg(long)]
         model_id: Option<String>,
+        #[command(flatten)]
+        overflow: McpOverflowArgs,
         #[arg(long, default_value_t = 8192)]
         ctx: u32,
         #[arg(long)]
@@ -243,6 +253,7 @@ fn run() -> Result<()> {
             seed,
             stop,
             raw,
+            hide_thinking,
             ctx,
             no_auto_ctx,
             kv_f16,
@@ -259,6 +270,7 @@ fn run() -> Result<()> {
             seed,
             stop,
             raw,
+            hide_thinking,
             load_opts(
                 ctx,
                 no_auto_ctx,
@@ -298,6 +310,7 @@ fn run() -> Result<()> {
             model,
             host,
             security,
+            overflow,
             port,
             model_id,
             ctx,
@@ -306,7 +319,7 @@ fn run() -> Result<()> {
             backend,
             cpu_fallback,
             experimental_moe,
-        } => cmd_serve_with_security(
+        } => cmd_serve_with_opts(
             model,
             host,
             port,
@@ -320,10 +333,12 @@ fn run() -> Result<()> {
                 experimental_moe,
             )?,
             security,
+            overflow,
         ),
         Commands::Mcp {
             model,
             model_id,
+            overflow,
             ctx,
             no_auto_ctx,
             kv_f16,
@@ -340,6 +355,7 @@ fn run() -> Result<()> {
                 false,
                 experimental_moe,
             )?,
+            overflow,
         ),
         Commands::Perplexity {
             model,
@@ -509,6 +525,20 @@ fn load_failed(path: &std::path::Path) -> String {
     format!("failed to load model `{}`", path.display())
 }
 
+/// `run --max-tokens` held to half the context, as the server's reply cap;
+/// a note on stderr says so when it is.
+fn run_max_tokens(max_tokens: usize, n_ctx: usize) -> usize {
+    let cap = (n_ctx / 2).max(1);
+    if max_tokens > cap {
+        eprintln!(
+            "--max-tokens {max_tokens} is over half the context; using {cap} (n_ctx={n_ctx})"
+        );
+        cap
+    } else {
+        max_tokens
+    }
+}
+
 fn cmd_run(
     path: PathBuf,
     prompt: String,
@@ -519,12 +549,14 @@ fn cmd_run(
     seed: Option<u64>,
     stop: Vec<String>,
     raw: bool,
+    hide_thinking: bool,
     opts: EngineLoadOptions,
 ) -> Result<()> {
     eprintln!("loading {} ...", path.display());
     let t0 = Instant::now();
     let mut engine = Engine::load_with(&path, opts).with_context(|| load_failed(&path))?;
     log_load_banner(&engine, t0.elapsed().as_secs_f32());
+    let max_tokens = run_max_tokens(max_tokens, engine.model().config.n_ctx as usize);
 
     // `--raw`: the caller supplies the whole template, so its control tokens are parsed.
     // Otherwise the prompt is user text and can never become a special token.
@@ -584,8 +616,27 @@ fn cmd_run(
         out.prompt_tokens.len(),
         out.finish_reason
     );
-    println!("{}", out.text.trim());
+    println!(
+        "{}",
+        run_stdout_body(
+            &out.text,
+            hide_thinking,
+            out.prompt_opens_think,
+            out.finish_reason
+        )
+    );
     Ok(())
+}
+
+/// Body printed to stdout by `run` (no trailing newline). With `--hide-thinking` off
+/// this is `text.trim()`, the same as before the flag existed.
+fn run_stdout_body(text: &str, hide: bool, implicit_open: bool, finish: FinishReason) -> String {
+    let body = if hide {
+        hide_thinking(text, implicit_open, finish)
+    } else {
+        text.to_owned()
+    };
+    body.trim().to_owned()
 }
 
 fn cmd_bench(
@@ -730,7 +781,9 @@ struct ServeSecurityArgs {
     #[arg(long, value_name = "ORIGINS")]
     allowed_origins: Option<String>,
     /// Require Authorization: Bearer on every route except GET /health. Also ARTIFICER_API_KEY.
-    #[arg(long, value_name = "KEY")]
+    /// A key may start with one `-` (`--api-key -abc`); a value starting with `--` is refused,
+    /// since it is almost always a missing key followed by the next option.
+    #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
     api_key: Option<String>,
     /// Allow a non-loopback --host without an API key (unsafe on an untrusted network).
     #[arg(long)]
@@ -777,6 +830,13 @@ impl ServeSecurityArgs {
         });
         cfg.api_key =
             match self.api_key {
+                Some(v) if v.starts_with("--") => {
+                    // Never echo the value: it may be a real key.
+                    return Err(anyhow::anyhow!(
+                        "--api-key must be followed by the key; a value starting with \"--\" is \
+                         refused (use ARTIFICER_API_KEY for such a key)"
+                    ));
+                }
                 Some(v) => Some(v.parse::<artificer_server::ApiKey>().map_err(|e| {
                     anyhow::anyhow!("{}", e.replacen("the API key", "--api-key", 1))
                 })?),
@@ -811,6 +871,8 @@ fn cmd_serve(
     )
 }
 
+// Keep the security-only entry point for the existing CLI tests.
+#[cfg(test)]
 fn cmd_serve_with_security(
     path: PathBuf,
     host: String,
@@ -818,6 +880,27 @@ fn cmd_serve_with_security(
     model_id: Option<String>,
     opts: EngineLoadOptions,
     security: ServeSecurityArgs,
+) -> Result<()> {
+    cmd_serve_with_opts(
+        path,
+        host,
+        port,
+        model_id,
+        opts,
+        security,
+        ServeOverflowArgs::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_serve_with_opts(
+    path: PathBuf,
+    host: String,
+    port: u16,
+    model_id: Option<String>,
+    opts: EngineLoadOptions,
+    security: ServeSecurityArgs,
+    overflow: ServeOverflowArgs,
 ) -> Result<()> {
     let model_id = model_id.unwrap_or_else(|| default_model_id(&path));
     let mut cfg = ServerConfig {
@@ -828,6 +911,7 @@ fn cmd_serve_with_security(
         ..ServerConfig::default()
     };
     security.apply(&mut cfg)?;
+    overflow.apply(&mut cfg);
     // Stash load opts via environment-less path: ServerConfig extension.
     cfg.load_opts = Some(opts);
     match serve_blocking(cfg) {
@@ -837,9 +921,90 @@ fn cmd_serve_with_security(
     }
 }
 
-fn cmd_mcp(path: PathBuf, model_id: Option<String>, opts: EngineLoadOptions) -> Result<()> {
+fn cmd_mcp(
+    path: PathBuf,
+    model_id: Option<String>,
+    opts: EngineLoadOptions,
+    overflow: McpOverflowArgs,
+) -> Result<()> {
     let model_id = model_id.unwrap_or_else(|| default_model_id(&path));
-    serve_mcp_stdio_blocking(&path, model_id, opts).context("MCP server failed")
+    let mcp = McpOptions {
+        overflow: overflow.overflow.map(OverflowMode::from),
+        max_reply_tokens: overflow.max_reply_tokens,
+    };
+    serve_mcp_stdio_blocking_with(&path, model_id, opts, mcp).context("MCP server failed")
+}
+
+/// `--overflow` values (clap rejects anything else and lists these).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum OverflowArg {
+    Compress,
+    Drop,
+    Error,
+}
+
+impl From<OverflowArg> for OverflowMode {
+    fn from(a: OverflowArg) -> Self {
+        match a {
+            OverflowArg::Compress => OverflowMode::Compress,
+            OverflowArg::Drop => OverflowMode::Drop,
+            OverflowArg::Error => OverflowMode::Error,
+        }
+    }
+}
+
+/// `serve` overflow and reply-cap flags (0.1.2). Each is checked against the loaded
+/// model's context at startup; a bad value stops the server with one line.
+#[derive(clap::Args, Debug, Default)]
+struct ServeOverflowArgs {
+    /// What to do when a chat gets close to filling the context:
+    /// compress (summarize older turns; needs a context of at least
+    /// 4,096 tokens), drop (remove the oldest turns), or error (refuse
+    /// the request with context_length_exceeded).
+    /// Without this flag: compress on CUDA, drop on CPU (the backend
+    /// actually in use). A request's own "overflow" field overrides it.
+    #[arg(long, value_enum, value_name = "MODE")]
+    overflow: Option<OverflowArg>,
+    /// Largest reply in tokens, thinking included: 16 up to half the context.
+    /// Without this flag: half the context. A request's max_tokens is held to it.
+    #[arg(long, value_name = "N")]
+    max_reply_tokens: Option<usize>,
+    /// The overflow trigger as a share of the context, 0.50 to 0.90 (default 0.80).
+    /// For compress it must also be at least the summary target plus 0.35 plus 256
+    /// tokens' share of the context (about 0.62 at 4,096 tokens with the default target).
+    /// A request's "compress_at" field overrides it.
+    #[arg(long, value_name = "SHARE")]
+    compress_at: Option<f64>,
+    /// The summary's ceiling as a share of the context, 0.05 to 0.30 (default 0.20).
+    /// A request's "summary_target" field overrides it.
+    #[arg(long, value_name = "SHARE")]
+    summary_target: Option<f64>,
+}
+
+impl ServeOverflowArgs {
+    fn apply(self, cfg: &mut ServerConfig) {
+        cfg.overflow_default = self.overflow.map(OverflowMode::from);
+        cfg.max_reply_tokens = self.max_reply_tokens;
+        cfg.compress_at = self.compress_at;
+        cfg.summary_target = self.summary_target;
+    }
+}
+
+/// `mcp` overflow and reply-cap flags (0.1.2), as on `serve`.
+#[derive(clap::Args, Debug, Default)]
+struct McpOverflowArgs {
+    /// What to do when a chat gets close to filling the context:
+    /// compress (summarize older turns; needs a context of at least
+    /// 4,096 tokens), drop (remove the oldest turns), or error (refuse
+    /// the request with context_length_exceeded).
+    /// Without this flag: compress on CUDA, drop on CPU (the backend
+    /// actually in use). A request's own "overflow" field overrides it.
+    #[arg(long, value_enum, value_name = "MODE")]
+    overflow: Option<OverflowArg>,
+    /// Largest reply in tokens, thinking included: 16 up to half the context.
+    /// Without this flag: half the context.
+    #[arg(long, value_name = "N")]
+    max_reply_tokens: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1110,5 +1275,135 @@ mod tests {
             let o = load_opts(8192, false, false, Some("cpu"), false, flag).unwrap();
             assert_eq!(o.experimental_moe, flag);
         }
+    }
+}
+
+/// 0.1.2: `run --max-tokens` and the reply cap.
+#[cfg(test)]
+mod pr2_tests {
+    use super::run_max_tokens;
+
+    #[test]
+    fn run_max_tokens_is_held_to_half_the_context() {
+        assert_eq!(run_max_tokens(256, 2048), 256);
+        assert_eq!(run_max_tokens(1024, 2048), 1024);
+        assert_eq!(run_max_tokens(1025, 2048), 1024);
+        assert_eq!(run_max_tokens(100_000, 8192), 4096);
+        assert_eq!(run_max_tokens(5, 1), 1);
+    }
+}
+
+/// 0.1.2: `run --hide-thinking`.
+#[cfg(test)]
+mod pr7b_tests {
+    use super::{run_stdout_body, Cli, Commands};
+    use artificer_runtime::FinishReason;
+    use clap::{CommandFactory, Parser};
+
+    fn run_flag(args: &[&str]) -> Option<bool> {
+        match Cli::try_parse_from(args.iter().copied()).unwrap().command {
+            Commands::Run { hide_thinking, .. } => Some(hide_thinking),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn hide_thinking_parses_on_run_and_defaults_off() {
+        assert_eq!(
+            run_flag(&["artificer", "run", "m.gguf", "-p", "hi"]),
+            Some(false)
+        );
+        assert_eq!(
+            run_flag(&["artificer", "run", "m.gguf", "-p", "hi", "--hide-thinking"]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn hide_thinking_is_run_only() {
+        for args in [
+            &["artificer", "bench", "m.gguf", "--hide-thinking"][..],
+            &["artificer", "serve", "m.gguf", "--hide-thinking"][..],
+            &["artificer", "mcp", "m.gguf", "--hide-thinking"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "unexpectedly accepted {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hide_thinking_help_is_one_plain_line() {
+        let help = Cli::command()
+            .find_subcommand("run")
+            .expect("run")
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--hide-thinking"), "{help}");
+        // clap drops the trailing period from the doc comment.
+        assert!(
+            help.contains("Hide <think>…</think> reasoning from stdout"),
+            "{help}"
+        );
+        let line = help
+            .lines()
+            .find(|l| l.contains("Hide <think>"))
+            .expect("help line");
+        assert!(
+            !line.contains("Hide <think>") || line.contains("reasoning from stdout"),
+            "help wrapped: {line:?}"
+        );
+    }
+
+    #[test]
+    fn run_stdout_flag_off_is_byte_identical_to_trim() {
+        for text in [
+            "plain answer\n",
+            "<think>plan</think>\nanswer\n",
+            "  leading and trailing  \n",
+            "We need a factorial.\n</think>\ncode",
+            "",
+        ] {
+            let got = run_stdout_body(text, false, true, FinishReason::Stop);
+            assert_eq!(got, text.trim(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn run_stdout_flag_on_strips_think_cases() {
+        // explicit block
+        assert_eq!(
+            run_stdout_body(
+                "<think>\nplan\n</think>\n\nThe sky is blue.\n",
+                true,
+                false,
+                FinishReason::Stop
+            ),
+            "The sky is blue."
+        );
+        // bare leading </think> (prompt opens thinking)
+        assert_eq!(
+            run_stdout_body(
+                "reasoning...\n</think>\nThe answer.\n",
+                true,
+                true,
+                FinishReason::Stop
+            ),
+            "The answer."
+        );
+        // no tags
+        assert_eq!(
+            run_stdout_body("Hello there.\n", true, false, FinishReason::Stop),
+            "Hello there."
+        );
+        // unterminated <think>
+        assert_eq!(
+            run_stdout_body("<think>half a thought", true, false, FinishReason::Length),
+            ""
+        );
+        // tags split across chunks is covered in artificer-runtime; the CLI body
+        // is the same hide_thinking one-shot over the finished text.
     }
 }

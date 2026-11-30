@@ -8,8 +8,9 @@
 
 mod client_bridge;
 mod server;
+mod settings;
 
-use client_bridge::{ChatMessageIn, ChatTurn, ClientCaps, HealthView};
+use client_bridge::{ChatMessageIn, ChatOptions, ChatTurn, ClientCaps, HealthView};
 
 /// Launch / RETRY: a server that already answers (never starts one). `null` when there is none.
 #[tauri::command(async)]
@@ -33,21 +34,87 @@ fn check_health() -> Result<HealthView, String> {
 
 /// One non-streaming chat turn: `Client::chat_completion`. `messages` is the chat so far,
 /// oldest first, the new user message last.
-#[tauri::command]
-fn chat_complete(messages: Vec<ChatMessageIn>) -> Result<ChatTurn, String> {
-    client_bridge::chat_complete(messages)
+/// `options` (0.1.2): overflow mode, cached summary and the reply's `max_tokens`; absent is
+/// the request as before. `async` so a compressing turn doesn't hold the main thread.
+#[tauri::command(async)]
+fn chat_complete(
+    messages: Vec<ChatMessageIn>,
+    options: Option<ChatOptions>,
+    limits: Option<client_bridge::SendLimits>,
+) -> Result<ChatTurn, String> {
+    match (options, limits) {
+        (Some(o), Some(l)) => client_bridge::chat_complete_limited(messages, &o, &l),
+        (Some(o), None) => client_bridge::chat_complete_with(messages, &o),
+        (None, _) => client_bridge::chat_complete(messages),
+    }
 }
 
 /// Real chunks via `Client::chat_completion_stream` when that method exists.
 /// Until then this returns an error and the window does not pretend to stream.
 /// `async` (off the main thread) so `stop_stream` can run while it streams.
 /// `messages` as for `chat_complete`.
+/// The channel carries each reply delta as a string, plus `{"artificer_status": …}` and
+/// `{"artificer_compressed": …}` objects while the history is compressed.
 #[tauri::command(async)]
 fn chat_stream(
-    on_delta: tauri::ipc::Channel<String>,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
     messages: Vec<ChatMessageIn>,
+    options: Option<ChatOptions>,
+    limits: Option<client_bridge::SendLimits>,
 ) -> Result<ChatTurn, String> {
-    client_bridge::chat_stream(on_delta, messages)
+    client_bridge::chat_stream(
+        on_delta,
+        messages,
+        options.unwrap_or_default(),
+        limits.unwrap_or_default(),
+    )
+}
+
+/// SKIP while compressing: the server drops the oldest messages instead and still answers.
+#[tauri::command(async)]
+fn skip_compress() -> bool {
+    client_bridge::skip_compress()
+}
+
+fn settings_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    settings::dir(app.path().app_config_dir().ok())
+        .ok_or_else(|| "no settings folder on this system".to_string())
+}
+
+/// Options menu: the saved settings, or the defaults (missing or corrupt file).
+#[tauri::command]
+fn load_settings(app: tauri::AppHandle) -> settings::Settings {
+    settings_dir(&app)
+        .map(|d| settings::load_from(&d))
+        .unwrap_or_default()
+}
+
+/// Options menu: save (unknown values fall back to defaults); returns what was saved.
+#[tauri::command]
+fn save_settings(
+    app: tauri::AppHandle,
+    settings: settings::Settings,
+) -> Result<settings::Settings, String> {
+    settings::save_to(&settings_dir(&app)?, &settings)
+}
+
+/// Options 0.1.2: the saved "Compress at" / "Summary size" percentages, or unset.
+#[tauri::command]
+fn load_overflow_settings(app: tauri::AppHandle) -> settings::OverflowSettings {
+    settings_dir(&app)
+        .map(|d| settings::load_overflow_from(&d))
+        .unwrap_or_default()
+}
+
+/// Options 0.1.2: save the trigger and summary-size percentages (out-of-range values
+/// fall back to unset); returns what was saved.
+#[tauri::command]
+fn save_overflow_settings(
+    app: tauri::AppHandle,
+    settings: settings::OverflowSettings,
+) -> Result<settings::OverflowSettings, String> {
+    settings::save_overflow_to(&settings_dir(&app)?, &settings)
 }
 
 /// Stop button: `POST /v1/chat/cancel`, then wait for the stream's final chunk
@@ -177,7 +244,7 @@ fn main() {
     // window icon. On Windows the 16/32/48/256 frames of `icons/icon.ico` are in the exe resource, and
     // `set_windows_window_icons` gives the title bar and taskbar the matching frames (small and big).
     // FIXME(0.1.x): on X11, also give GTK the 48 (icon list) so small surfaces use the locked 48 pixel
-    // icon from logo-final/ instead of a scaled-down 256.
+    // icon instead of a scaled-down 256.
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -202,6 +269,11 @@ fn main() {
             chat_complete,
             chat_stream,
             stop_stream,
+            skip_compress,
+            load_settings,
+            save_settings,
+            load_overflow_settings,
+            save_overflow_settings,
             mcp_tools_list,
             client_caps,
             loaded_model,

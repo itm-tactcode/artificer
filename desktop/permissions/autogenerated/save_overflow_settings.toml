@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-overflow-settings"
+description = "Enables the save_overflow_settings command without any pre-configured scope."
+commands.allow = ["save_overflow_settings"]
+
+[[permission]]
+identifier = "deny-save-overflow-settings"
+description = "Denies the save_overflow_settings command without any pre-configured scope."
+commands.deny = ["save_overflow_settings"]

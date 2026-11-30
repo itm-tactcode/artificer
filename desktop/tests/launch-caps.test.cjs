@@ -269,7 +269,7 @@ if (require.main === module) {
     assert.equal(notice().childNodes[0].textContent,
       "This conversation got too long for the model, so it was cleared. Send your message again to start fresh.");
     assert.equal(notice().querySelector(".stream-notice-detail").textContent, overflow);
-    assert.equal(w.doc.querySelector("textarea").value, "");
+    assert.equal(w.doc.querySelector("textarea").value, "again");
     w.send("fresh");
     await settle(REPLY_MS);
     assert.deepEqual(w.sends[3].args.messages, [{ role: "user", content: "fresh" }]);

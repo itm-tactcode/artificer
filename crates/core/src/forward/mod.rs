@@ -3,10 +3,16 @@
 pub(crate) mod layer;
 pub mod moe;
 mod prefill;
+mod prefill_cpu;
 mod scratch;
 pub(crate) mod weights;
 
 pub use prefill::{PrefillCancel, PrefillStatus};
+pub(crate) use prefill_cpu::cpu_batched_prefill_env;
+pub use prefill_cpu::{
+    cpu_batched_prefill_from, cpu_prefill_chunk_scratch_bytes, ChunkDims, CPU_BATCHED_PREFILL_ENV,
+    CPU_PREFILL_CHUNK, CPU_PREFILL_MIN_BATCH,
+};
 pub use scratch::ForwardScratch;
 
 use crate::config::LayerType;

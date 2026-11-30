@@ -284,3 +284,49 @@ fn metadata_array_strings() {
     let strings = v.as_array().unwrap().as_string_slice().unwrap();
     assert_eq!(strings, vec!["a", "b"]);
 }
+
+/// Ranges the storage-release hook was called with (test-global).
+static RELEASED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Dropping a model runs the `on_storage_release` hooks with its storage range, for both an
+/// owned buffer and an mmap'd file, and that range covers every tensor's data.
+#[test]
+fn drop_runs_storage_release_hooks_with_the_storage_range() {
+    crate::on_storage_release(|start, end| RELEASED.lock().unwrap().push((start, end)));
+    // The hook list is process-wide, so parallel tests' drops are recorded too, and a freed
+    // range is often reused (a large heap buffer may itself be mmap-backed by malloc, so an
+    // mmap can land on a freed buffer's address). `storage_range` is the exact slice length,
+    // not rounded to pages, so an exact `(start, end)` match needs an equal byte length.
+    // Each mode therefore loads its own file, padded with trailing bytes to a length used by
+    // no other test in this crate: the other models are `build_sample_gguf()` (length L) and
+    // the tensor-less metadata_array_strings file (shorter), while Buffered is L + 8197 and
+    // Mmap is L + 16389 — at least 4096 bytes from every other length and from each other.
+    // So no other drop can record exactly this test's range, and the strict "not yet
+    // released" check below can't be tripped by another test's drop.
+    let sample_len = build_sample_gguf().len();
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, pad) in [(LoadMode::Buffered, 8197), (LoadMode::Mmap, 8197 + 8192)] {
+        let mut bytes = build_sample_gguf();
+        bytes.resize(sample_len + pad, 0);
+        let path = dir.path().join(format!("sample-{pad}.gguf"));
+        std::fs::write(&path, &bytes).unwrap();
+        let opts = LoadOptions {
+            mode,
+            validate_tensor_bounds: true,
+        };
+        let model = GgufModel::load_with(&path, opts).unwrap();
+        let (start, end) = model.storage_range();
+        assert_eq!(end - start, bytes.len(), "{mode:?}");
+        for t in model.tensors() {
+            let d = model.tensor_data(&t.name).unwrap();
+            let p = d.as_ptr() as usize;
+            assert!(start <= p && p + d.len() <= end, "{mode:?} {}", t.name);
+        }
+        assert!(!RELEASED.lock().unwrap().contains(&(start, end)));
+        drop(model);
+        assert!(
+            RELEASED.lock().unwrap().contains(&(start, end)),
+            "{mode:?}: hook not run"
+        );
+    }
+}

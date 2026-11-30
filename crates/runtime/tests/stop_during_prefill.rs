@@ -61,15 +61,18 @@ fn stop_during_prefill_cpu_ends_within_one_token_and_session_is_reusable() {
         .unwrap();
     assert_eq!(out.completion_tokens, reference.completion_tokens);
     assert_eq!(out.finish_reason, reference.finish_reason);
-    // Polled once per prompt token during prefill, then before each sampling step.
+    // Polled during prefill once per prompt token (token path) or once per layer of each
+    // 64-token chunk (batched CPU path), then before each sampling step.
+    let (chunk, per_chunk) = engine.model().cpu_prefill_cancel_granularity();
     assert!(
-        polls >= short.len() + out.completion_tokens.len(),
+        polls >= short.len().div_ceil(chunk) * per_chunk + out.completion_tokens.len(),
         "polls {polls}"
     );
 
-    // Stop on the 9th poll: 8 prompt tokens processed, then a clean return with no
-    // completion — the rest of the long prompt is never run.
-    let stop_at = 9usize;
+    // Stop on the poll after 8 prompt tokens (token path) or one whole chunk (batched) ran,
+    // then a clean return with no completion — the rest of the long prompt is never run.
+    let done = if chunk == 1 { 8 } else { 1 };
+    let stop_at = done * per_chunk + 1;
     let mut polls = 0usize;
     let mut streamed = 0usize;
     let out = engine
@@ -87,7 +90,7 @@ fn stop_during_prefill_cpu_ends_within_one_token_and_session_is_reusable() {
     assert!(out.completion_tokens.is_empty() && out.text.is_empty());
     assert_eq!(streamed, 0);
     assert_eq!(polls, stop_at, "no polls after the Stop");
-    assert_eq!(out.timings.prefill_tokens, stop_at - 1);
+    assert_eq!(out.timings.prefill_tokens, done * chunk);
     assert_eq!(out.timings.decode_tokens, 0);
     assert_eq!(out.prompt_tokens, long);
 

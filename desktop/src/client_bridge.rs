@@ -1,5 +1,5 @@
 //! Calls the `artificer-client` crate (`crates/client`). No second HTTP client.
-//! `GET /` is 404 by design and is never requested. The base URL is the runtime's
+//! `GET /` is 404 by nd is never requested. The base URL is the runtime's
 //! (`server::Runtime::base_url`): a reused server on `127.0.0.1:8080` or the built-in one.
 //!
 //! Streaming and the loaded-model id are called only when `crates/client/src/lib.rs`
@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use artificer_client::{
-    ChatCompletionRequest, ChatCompletionResponse, HealthStatus, McpToolsList, StreamCancel,
+    ChatCompletionRequest, ChatCompletionResponse, ChatEvent, ChatExtras, ClientError,
+    HealthStatus, McpToolsList, StreamCancel,
 };
 use artificer_core::{DEFAULT_MAX_TOKENS as CHAT_MAX_TOKENS, MAX_TOKENS_CEILING};
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,120 @@ pub struct ChatTurn {
     pub error: Option<ErrorView>,
     /// Stop's grace period ran out and the bridge cut the stream: no server counts.
     pub connection_dropped: bool,
+    /// 0.1.2 overflow: the history was summarized for this turn (also sent early on the
+    /// stream as `{"artificer_compressed": …}`).
+    pub compressed: Option<CompressedView>,
+    /// Leading messages of the sent list the model no longer sees (Drop or a fallback).
+    pub trimmed_messages: Option<u64>,
+    /// Why Compress fell back to Drop.
+    pub compress_fallback: Option<String>,
+    /// A summary was lost while compressing: some earlier messages were left out (F5 notice).
+    pub summary_failed: Option<bool>,
+    /// `usage.prompt_tokens` of this turn (the context meter); `None` without server usage.
+    pub prompt_tokens: Option<u64>,
+    /// `usage.total_tokens`: what this turn occupied in the context (prompt plus reply). The
+    /// context meter's "used". `None` without server usage (an all-zero usage).
+    pub total_tokens: Option<u64>,
+    /// The summary was cut to fit (`summary_cut`): the meter's second tooltip line.
+    pub summary_cut: Option<bool>,
+    /// No room for a summary this turn (`summary_omitted`): the meter's second tooltip line.
+    pub summary_omitted: Option<bool>,
+}
+
+/// IPC copy of [`artificer_client::CompressedInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompressedView {
+    pub replaced_messages: u64,
+    pub summary: String,
+    pub kept_messages: u64,
+}
+
+/// Per-send options from the window (0.1.2). Every field is optional; none set is the
+/// request as before.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ChatOptions {
+    /// `"compress"` or `"drop"` (the window resolves its `auto` setting before sending).
+    #[serde(default)]
+    pub overflow: Option<String>,
+    /// The cached summary, sent with the turns after it.
+    #[serde(default)]
+    pub history_summary: Option<String>,
+    /// The reply's `max_tokens` (preset or manual box, already clamped for the model).
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// The Options "Summary budget" override (empty: the server's default formula). Sent
+    /// only with `overflow`; the server clamps it to 20% of the context and room left.
+    #[serde(default)]
+    pub summary_budget: Option<u32>,
+}
+
+/// Per-send settings from the window (0.1.2), next to [`ChatOptions`]: the Options
+/// trigger and summary size, and the server's reply cap from `/v1/models`. Every field is
+/// optional; none set is the request [`request_with`] builds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SendLimits {
+    /// Options "Compress at" / "Drop at" as a share of the context (0.50 to 0.90). Sent as
+    /// `compress_at`; needs `overflow` (it moves the trigger in both modes).
+    #[serde(default)]
+    pub compress_at: Option<f64>,
+    /// Options "Summary size" as a share of the context (0.05 to 0.30). Sent as
+    /// `summary_target`, only with `overflow: "compress"` (Drop ignores it).
+    #[serde(default)]
+    pub summary_target: Option<f64>,
+    /// The server's `max_reply_tokens` from `/v1/models`. When set, the window's `max_tokens`
+    /// is held to it instead of the pre-0.1.2 4,096 ceiling.
+    #[serde(default)]
+    pub max_reply_tokens: Option<u32>,
+}
+
+/// Allowed `compress_at` (the server's `COMPRESS_AT_RANGE`, inclusive).
+pub(crate) const COMPRESS_AT_RANGE: (f64, f64) = (0.50, 0.90);
+/// Allowed `summary_target` (the server's `SUMMARY_TARGET_RANGE`, inclusive).
+pub(crate) const SUMMARY_TARGET_RANGE: (f64, f64) = (0.05, 0.30);
+
+fn in_range(v: f64, (lo, hi): (f64, f64)) -> bool {
+    v.is_finite() && v >= lo - 1e-9 && v <= hi + 1e-9
+}
+
+/// [`request_with`], then the [`SendLimits`]. The server checks the full rules
+/// (a bad pair is a 400); here only the ranges and the mode they need are checked.
+pub(crate) fn request_with_limits(
+    history: impl IntoHistory,
+    options: &ChatOptions,
+    limits: &SendLimits,
+) -> Result<ChatCompletionRequest, String> {
+    let mut request = request_with(history, options)?;
+    if let Some(at) = limits.compress_at {
+        if request.overflow.is_none() {
+            return Err("compress_at needs overflow".into());
+        }
+        if !in_range(at, COMPRESS_AT_RANGE) {
+            return Err(format!(
+                "compress_at must be between {:.2} and {:.2}",
+                COMPRESS_AT_RANGE.0, COMPRESS_AT_RANGE.1
+            ));
+        }
+        request.compress_at = Some(at);
+    }
+    if let Some(t) = limits.summary_target {
+        if !in_range(t, SUMMARY_TARGET_RANGE) {
+            return Err(format!(
+                "summary_target must be between {:.2} and {:.2}",
+                SUMMARY_TARGET_RANGE.0, SUMMARY_TARGET_RANGE.1
+            ));
+        }
+        // Drop ignores the summary size, so it is left off the wire.
+        if request.overflow.as_deref() == Some("compress") {
+            request.summary_target = Some(t);
+        }
+    }
+    // The server's reply cap replaces the pre-0.1.2 ceiling
+    // ARTIFICER_CHAT_MAX_TOKENS still wins when it's set.
+    let env_set = std::env::var_os("ARTIFICER_CHAT_MAX_TOKENS").is_some();
+    if let (Some(n), Some(cap), false) = (options.max_tokens, limits.max_reply_tokens, env_set) {
+        request.max_tokens = Some(n.clamp(1, cap.max(1)));
+    }
+    Ok(request)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,11 +226,39 @@ pub struct StopView {
     pub dropped: bool,
 }
 
-/// `/v1/models` id plus the optional `template_opens_think` flag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `/v1/models` id plus the optional `template_opens_think` flag, and (0.1.2 servers) the
+/// context length, the overflow modes, the backend, the server's resolved overflow mode,
+/// its reply cap and its trigger and summary settings.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelInfoView {
     pub id: String,
     pub template_opens_think: Option<bool>,
+    pub n_ctx: Option<u64>,
+    pub overflow_modes: Option<Vec<String>>,
+    pub backend: Option<String>,
+    pub overflow: Option<String>,
+    pub max_reply_tokens: Option<u64>,
+    pub compress_at: Option<f64>,
+    pub compress_at_tokens: Option<u64>,
+    pub summary_target: Option<f64>,
+    pub summary_target_tokens: Option<u64>,
+}
+
+/// [`ModelInfoView`] from the client's `/v1/models` entry.
+pub(crate) fn model_info_view(m: artificer_client::LoadedModelInfo) -> ModelInfoView {
+    ModelInfoView {
+        id: m.id,
+        template_opens_think: m.template_opens_think,
+        n_ctx: m.n_ctx,
+        overflow_modes: m.overflow_modes,
+        backend: m.backend,
+        overflow: m.overflow,
+        max_reply_tokens: m.max_reply_tokens,
+        compress_at: m.compress_at,
+        compress_at_tokens: m.compress_at_tokens,
+        summary_target: m.summary_target,
+        summary_target_tokens: m.summary_target_tokens,
+    }
 }
 
 /// Compile-time view of the two optional client methods this build may call. JSON is snake_case, matching the other commands.
@@ -147,8 +290,8 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 static ACTIVE: Mutex<Option<StreamCancel>> = Mutex::new(None);
 
 fn client() -> artificer_client::Client {
-    artificer_client::Client::with_base_url(crate::server::app().base_url())
-        .unwrap_or_else(|_| artificer_client::Client::new())
+    // 0.1.2: the runtime builds it (base URL, plus the key L2 for a keyed reused server).
+    crate::server::app().client()
 }
 
 pub(crate) fn health_view(status: HealthStatus) -> HealthView {
@@ -235,11 +378,72 @@ pub(crate) fn user_request(history: impl IntoHistory) -> ChatCompletionRequest {
         max_tokens: Some(chat_max_tokens()),
         temperature: None,
         stream: false,
+        overflow: None,
+        history_summary: None,
+        summary_budget: None,
+        compress_at: None,
+        summary_target: None,
+    }
+}
+
+/// [`user_request`] with the window's options: `overflow` must be `compress` or `drop`, a
+/// summary needs `overflow`, and `max_tokens` is kept within 1..=`MAX_TOKENS_CEILING`
+/// (unless `ARTIFICER_CHAT_MAX_TOKENS` is set, which keeps its value).
+pub(crate) fn request_with(
+    history: impl IntoHistory,
+    options: &ChatOptions,
+) -> Result<ChatCompletionRequest, String> {
+    let mut request = user_request(history);
+    if let Some(mode) = options.overflow.as_deref() {
+        if mode != "compress" && mode != "drop" {
+            return Err(format!(
+                "overflow must be \"compress\" or \"drop\" (got {mode:?})"
+            ));
+        }
+        request.overflow = Some(mode.to_owned());
+    }
+    request.history_summary = options
+        .history_summary
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    if request.history_summary.is_some() && request.overflow.is_none() {
+        return Err("history_summary needs overflow".into());
+    }
+    if let (Some(n), Some(_)) = (options.summary_budget, request.overflow.as_deref()) {
+        if n < SUMMARY_BUDGET_MIN {
+            return Err(format!(
+                "summary_budget must be at least {SUMMARY_BUDGET_MIN}"
+            ));
+        }
+        request.summary_budget = Some(n);
+    }
+    // ARTIFICER_CHAT_MAX_TOKENS (the live Stop shot's knob) still wins when it's set.
+    let env_set = std::env::var_os("ARTIFICER_CHAT_MAX_TOKENS").is_some();
+    if let (Some(n), false) = (options.max_tokens, env_set) {
+        request.max_tokens = Some(n.clamp(1, MAX_TOKENS_CEILING));
+    }
+    Ok(request)
+}
+
+/// The smallest summary-budget override (the server's 128-token floor).
+pub(crate) const SUMMARY_BUDGET_MIN: u32 = 128;
+
+/// The over-cap error the window resets on (`isTooLongForModel` in app-state.js): the
+/// server answers a body over its 1 MiB limit with 413 before the request checks run.
+pub(crate) const BODY_TOO_LARGE: &str =
+    "prompt too large: the request is over the server's size limit (HTTP 413)";
+
+pub(crate) fn error_text(err: ClientError) -> String {
+    match err {
+        ClientError::Status { status: 413, .. } => BODY_TOO_LARGE.into(),
+        other => other.to_string(),
     }
 }
 
 /// Same turns as [`user_request`], with `stream: true` for
 /// `Client::chat_completion_stream` only. Never passed to `chat_completion`.
+/// Since 0.1.2 the window streams through [`stream_turn_with`]; kept for the tests.
+#[cfg(test)]
 pub(crate) fn stream_request(history: impl IntoHistory) -> ChatCompletionRequest {
     let mut request = user_request(history);
     request.stream = true;
@@ -255,6 +459,15 @@ pub(crate) fn assistant_text(response: &ChatCompletionResponse) -> Result<String
 }
 
 fn turn_from(response: &ChatCompletionResponse) -> Result<ChatTurn, String> {
+    turn_with(response, &ChatExtras::default(), chat_max_tokens())
+}
+
+/// [`turn_from`] with the overflow fields and the `max_tokens` this send asked for.
+fn turn_with(
+    response: &ChatCompletionResponse,
+    extras: &ChatExtras,
+    requested_max: u32,
+) -> Result<ChatTurn, String> {
     let ended_early = response.connection_dropped
         || matches!(
             response.finish_reason.as_deref(),
@@ -281,7 +494,7 @@ fn turn_from(response: &ChatCompletionResponse) -> Result<ChatTurn, String> {
                 .first()
                 .and_then(|c| c.finish_reason.clone())
         }),
-        max_tokens: response.max_tokens.or(Some(u64::from(chat_max_tokens()))),
+        max_tokens: response.max_tokens.or(Some(u64::from(requested_max))),
         tokens: response.tokens.as_ref().map(|t| TokensView {
             thinking: t.thinking,
             answer: t.answer,
@@ -299,28 +512,105 @@ fn turn_from(response: &ChatCompletionResponse) -> Result<ChatTurn, String> {
             message: e.message.clone(),
         }),
         connection_dropped: response.connection_dropped,
+        compressed: extras.compressed.as_ref().map(compressed_view),
+        trimmed_messages: extras.trimmed_messages,
+        compress_fallback: extras.compress_fallback.clone(),
+        summary_failed: extras.summary_failed,
+        // A stream without a usage chunk reads as all-zero usage: treat that as absent.
+        prompt_tokens: (response.usage.total_tokens > 0).then_some(response.usage.prompt_tokens),
+        total_tokens: (response.usage.total_tokens > 0).then_some(response.usage.total_tokens),
+        summary_cut: extras.summary_cut,
+        summary_omitted: extras.summary_omitted,
     })
 }
 
+fn compressed_view(c: &artificer_client::CompressedInfo) -> CompressedView {
+    CompressedView {
+        replaced_messages: c.replaced_messages,
+        summary: c.summary.clone(),
+        kept_messages: c.kept_messages,
+    }
+}
+
+/// One item on the window's stream channel: a reply delta as a JSON string (as before
+/// 0.1.2), or `{"artificer_status": {…}}` / `{"artificer_compressed": {…}}`.
+pub(crate) fn channel_item(ev: ChatEvent<'_>) -> serde_json::Value {
+    match ev {
+        ChatEvent::Delta(text) => serde_json::Value::String(text.to_owned()),
+        ChatEvent::Status(s) => serde_json::json!({ "artificer_status": s }),
+        ChatEvent::Compressed(c) => serde_json::json!({ "artificer_compressed": c }),
+    }
+}
+
 /// Stream one turn on `c`, registering a stop handle for [`stop_active`].
+/// Since 0.1.2 the window uses [`stream_turn_with`]; kept for the tests.
+#[cfg(test)]
 pub(crate) fn stream_turn(
     c: &artificer_client::Client,
     history: impl IntoHistory,
     mut on_delta: impl FnMut(&str),
 ) -> Result<ChatTurn, String> {
+    stream_turn_with(c, history, &ChatOptions::default(), |ev| {
+        if let ChatEvent::Delta(d) = ev {
+            on_delta(d);
+        }
+    })
+}
+
+/// `stream_turn` with the window's options and every stream event (deltas, the
+/// compress status and the early summary). Since 0.1.2 the window uses
+/// [`stream_turn_limited`]; kept for the tests.
+#[cfg(test)]
+pub(crate) fn stream_turn_with(
+    c: &artificer_client::Client,
+    history: impl IntoHistory,
+    options: &ChatOptions,
+    on_event: impl FnMut(ChatEvent<'_>),
+) -> Result<ChatTurn, String> {
+    stream_turn_limited(c, history, options, &SendLimits::default(), on_event)
+}
+
+/// [`stream_turn_with`] plus the window's [`SendLimits`] (0.1.2).
+pub(crate) fn stream_turn_limited(
+    c: &artificer_client::Client,
+    history: impl IntoHistory,
+    options: &ChatOptions,
+    limits: &SendLimits,
+    on_event: impl FnMut(ChatEvent<'_>),
+) -> Result<ChatTurn, String> {
     let history = history.into_history();
     check_history(&history)?;
+    let mut request = request_with_limits(history, options, limits)?;
+    request.stream = true;
+    let requested_max = request.max_tokens.unwrap_or_else(chat_max_tokens);
     let handle = StreamCancel::new();
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-    let request = stream_request(history);
-    let result = c.chat_completion_stream_cancellable(&request, &handle, |d| on_delta(d));
+    let result = c.chat_completion_stream_events(&request, &handle, on_event);
     {
         let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|h| h.is_finished()) {
             *g = None;
         }
     }
-    turn_from(&result.map_err(|err| err.to_string())?)
+    let (response, extras) = result.map_err(error_text)?;
+    turn_with(&response, &extras, requested_max)
+}
+
+/// SKIP while compressing: skip the summary on the server (`POST /v1/chat/skip`), keep
+/// the stream (the server drops the oldest messages instead and still answers). With no
+/// stream running, or no compress phase open on it, this is a no-op: never a cancel, so a
+/// late SKIP can't stop a reply. True when acknowledged.
+pub(crate) fn skip_active(c: &artificer_client::Client, wait: Duration) -> bool {
+    let handle = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match handle {
+        Some(h) if !h.is_finished() => h.skip(c, wait),
+        _ => false,
+    }
+}
+
+/// Window SKIP button. Blocks up to ~2 s; run it off the main thread.
+pub fn skip_compress() -> bool {
+    skip_active(&client(), Duration::from_secs(2))
 }
 
 /// Stop the running stream: `POST /v1/chat/cancel {id}`, wait up to `grace` for the
@@ -377,20 +667,62 @@ pub fn chat_complete(history: impl IntoHistory) -> Result<ChatTurn, String> {
     turn_from(&response)
 }
 
+/// [`chat_complete`] with the window's options. With `overflow` set it uses
+/// `Client::chat_completion_overflow` (no read timeout while compressing).
+pub fn chat_complete_with(
+    history: impl IntoHistory,
+    options: &ChatOptions,
+) -> Result<ChatTurn, String> {
+    complete_on(&client(), history, options)
+}
+
+pub(crate) fn complete_on(
+    c: &artificer_client::Client,
+    history: impl IntoHistory,
+    options: &ChatOptions,
+) -> Result<ChatTurn, String> {
+    complete_on_limited(c, history, options, &SendLimits::default())
+}
+
+/// [`chat_complete_with`] plus the window's [`SendLimits`] (0.1.2).
+pub fn chat_complete_limited(
+    history: impl IntoHistory,
+    options: &ChatOptions,
+    limits: &SendLimits,
+) -> Result<ChatTurn, String> {
+    complete_on_limited(&client(), history, options, limits)
+}
+
+pub(crate) fn complete_on_limited(
+    c: &artificer_client::Client,
+    history: impl IntoHistory,
+    options: &ChatOptions,
+    limits: &SendLimits,
+) -> Result<ChatTurn, String> {
+    let history = history.into_history();
+    check_history(&history)?;
+    let request = request_with_limits(history, options, limits)?;
+    let requested_max = request.max_tokens.unwrap_or_else(chat_max_tokens);
+    let (response, extras) = c.chat_completion_overflow(&request).map_err(error_text)?;
+    turn_with(&response, &extras, requested_max)
+}
+
 /// `Client::chat_completion_stream(&request, on_delta)` with
 /// `on_delta: impl FnMut(&str)`. Each delta is sent on `on_delta` as it arrives.
 /// Absent from the client, this does not call the server and does not emit chunks.
 pub fn chat_stream(
-    on_delta: tauri::ipc::Channel<String>,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
     messages: Vec<ChatMessageIn>,
+    options: ChatOptions,
+    limits: SendLimits,
 ) -> Result<ChatTurn, String> {
     #[cfg(artificer_client_has_chat_completion_stream)]
     {
-        chat_stream_live(on_delta, messages)
+        chat_stream_live(on_delta, messages, options, limits)
     }
     #[cfg(not(artificer_client_has_chat_completion_stream))]
     {
-        let _ = (on_delta, messages);
+        let _ = (on_delta, messages, options, limits);
         Err(
             "missing Client::chat_completion_stream(&self, request: &ChatCompletionRequest, on_delta: impl FnMut(&str)) -> Result<ChatCompletionResponse, ClientError>"
                 .into(),
@@ -400,11 +732,13 @@ pub fn chat_stream(
 
 #[cfg(artificer_client_has_chat_completion_stream)]
 fn chat_stream_live(
-    on_delta: tauri::ipc::Channel<String>,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
     messages: Vec<ChatMessageIn>,
+    options: ChatOptions,
+    limits: SendLimits,
 ) -> Result<ChatTurn, String> {
-    stream_turn(&client(), messages, |delta| {
-        let _ = on_delta.send(delta.to_string());
+    stream_turn_limited(&client(), messages, &options, &limits, |ev| {
+        let _ = on_delta.send(channel_item(ev));
     })
 }
 
@@ -439,10 +773,7 @@ pub fn loaded_model_info() -> Result<Option<ModelInfoView>, String> {
     let info = client()
         .loaded_model_info()
         .map_err(|err| err.to_string())?;
-    Ok(info.map(|m| ModelInfoView {
-        id: m.id,
-        template_opens_think: m.template_opens_think,
-    }))
+    Ok(info.map(model_info_view))
 }
 
 /// `Client::mcp_tools_list`, names only.
@@ -1628,5 +1959,486 @@ mod tests {
         println!("MCP_TOOLS={}", tools.join(","));
         assert!(!health.status.is_empty(), "health status empty");
         assert!(!turn.content.is_empty(), "assistant reply empty");
+    }
+
+    // ── 0.1.1 overflow (compress / drop), options and SKIP ──
+
+    /// A scripted server for the bridge's overflow paths. `script` gets the request text and
+    /// writes the whole HTTP response. Bodies of chat requests are recorded.
+    fn overflow_server(
+        script: fn(&str, &mut std::net::TcpStream),
+    ) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { break };
+                let seen = Arc::clone(&seen2);
+                std::thread::spawn(move || {
+                    sock.set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 65536];
+                    loop {
+                        match sock.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        let t = String::from_utf8_lossy(&buf);
+                        if let Some(h) = t.find("\r\n\r\n") {
+                            let len = t[..h]
+                                .lines()
+                                .find_map(|l| {
+                                    l.split_once(':')
+                                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= h + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    seen.lock()
+                        .unwrap()
+                        .push(req.split("\r\n\r\n").nth(1).unwrap_or("").to_string());
+                    script(&req, &mut sock);
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn sse(sock: &mut std::net::TcpStream, payloads: &[&str]) {
+        use std::io::Write;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n");
+        for p in payloads {
+            let d = format!("data: {p}\n\n");
+            let _ = sock.write_all(format!("{:X}\r\n{d}\r\n", d.len()).as_bytes());
+        }
+        let _ = sock.write_all(b"0\r\n\r\n");
+        let _ = sock.flush();
+    }
+
+    fn reply(sock: &mut std::net::TcpStream, status: &str, body: &str) {
+        use std::io::Write;
+        let _ = sock.write_all(
+            format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+        );
+    }
+
+    fn opts(overflow: Option<&str>, summary: Option<&str>, max: Option<u32>) -> ChatOptions {
+        ChatOptions {
+            overflow: overflow.map(str::to_owned),
+            history_summary: summary.map(str::to_owned),
+            max_tokens: max,
+            summary_budget: None,
+        }
+    }
+
+    #[test]
+    fn summary_budget_override_is_sent_only_with_overflow_and_at_least_128() {
+        let mut o = opts(Some("compress"), None, None);
+        o.summary_budget = Some(3000);
+        let j = serde_json::to_value(request_with("hi", &o).unwrap()).unwrap();
+        assert_eq!(j["summary_budget"], 3000);
+        // Unset: not on the wire.
+        let j =
+            serde_json::to_value(request_with("hi", &opts(Some("compress"), None, None)).unwrap())
+                .unwrap();
+        assert!(j.get("summary_budget").is_none());
+        // Without overflow (a server before 0.1.1) it is not sent.
+        let mut o = opts(None, None, None);
+        o.summary_budget = Some(3000);
+        let j = serde_json::to_value(request_with("hi", &o).unwrap()).unwrap();
+        assert!(j.get("summary_budget").is_none());
+        // Under the floor is refused.
+        let mut o = opts(Some("drop"), None, None);
+        o.summary_budget = Some(127);
+        assert!(request_with("hi", &o).unwrap_err().contains("at least 128"));
+    }
+
+    #[test]
+    fn overflow_options_are_sent_and_checked() {
+        let r = request_with(
+            "hi",
+            &opts(Some("compress"), Some("FACTS: Ada."), Some(2048)),
+        )
+        .unwrap();
+        let j = serde_json::to_value(&r).unwrap();
+        assert_eq!(j["overflow"], "compress");
+        assert_eq!(j["history_summary"], "FACTS: Ada.");
+        assert_eq!(j["max_tokens"], 2048);
+        // No options: the request is exactly the pre-0.1.1 one.
+        assert_eq!(
+            serde_json::to_value(request_with("hi", &ChatOptions::default()).unwrap()).unwrap(),
+            serde_json::to_value(user_request("hi")).unwrap()
+        );
+        let plain = serde_json::to_value(user_request("hi")).unwrap();
+        assert!(plain.get("overflow").is_none() && plain.get("history_summary").is_none());
+        assert!(request_with("hi", &opts(Some("trim"), None, None))
+            .unwrap_err()
+            .contains("\"compress\" or \"drop\""));
+        assert!(request_with("hi", &opts(None, Some("s"), None)).is_err());
+        // A blank summary is not sent.
+        let r = request_with("hi", &opts(Some("drop"), Some("  "), None)).unwrap();
+        assert!(r.history_summary.is_none());
+        // Bounded like the env override.
+        let r = request_with("hi", &opts(None, None, Some(99_999))).unwrap();
+        assert_eq!(r.max_tokens, Some(MAX_TOKENS_CEILING));
+        let r = request_with("hi", &opts(None, None, Some(0))).unwrap();
+        assert_eq!(r.max_tokens, Some(1));
+        // The options payload from the window, unknown keys ignored.
+        let o: ChatOptions =
+            serde_json::from_str(r#"{"overflow":"drop","max_tokens":512,"enter_to_send":true}"#)
+                .unwrap();
+        assert_eq!(o, opts(Some("drop"), None, Some(512)));
+    }
+
+    #[test]
+    fn stream_forwards_status_and_the_early_summary_and_ignores_unknown_fields() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, seen) = overflow_server(|_, sock| {
+            sse(
+                sock,
+                &[
+                    r#"{"id":"chatcmpl-c","model":"local","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+                    r#"{"id":"chatcmpl-c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_status":{"phase":"reading","elapsed_ms":0,"read":0,"input_tokens":6500,"tokens":0,"budget":1229}}"#,
+                    r#"{"id":"chatcmpl-c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_status":{"phase":"writing","elapsed_ms":2000,"read":6500,"input_tokens":6500,"tokens":40,"budget":1229},"artificer_next":"ignored"}"#,
+                    r#"{"id":"chatcmpl-c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_compressed":{"replaced_messages":30,"summary":"FACTS: Ada.","kept_messages":11}}"#,
+                    r#"{"id":"chatcmpl-c","choices":[{"index":0,"delta":{"content":"Ada."},"finish_reason":null}]}"#,
+                    r#"{"id":"chatcmpl-c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11},"finish_reason":"stop","tokens":{"thinking":0,"answer":2,"total":2},"unknown_top":{"a":[1]}}"#,
+                    "[DONE]",
+                ],
+            )
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        let mut items = Vec::new();
+        let turn = stream_turn_with(
+            &c,
+            "what was my name?",
+            &opts(Some("compress"), Some("FACTS: old."), Some(768)),
+            |ev| items.push(channel_item(ev)),
+        )
+        .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["artificer_status"]["phase"], "reading");
+        assert_eq!(items[1]["artificer_status"]["tokens"], 40);
+        assert_eq!(items[2]["artificer_compressed"]["kept_messages"], 11);
+        assert_eq!(items[3], serde_json::json!("Ada."));
+        assert_eq!(turn.content, "Ada.");
+        assert_eq!(
+            turn.compressed,
+            Some(CompressedView {
+                replaced_messages: 30,
+                summary: "FACTS: Ada.".into(),
+                kept_messages: 11
+            })
+        );
+        assert_eq!(turn.trimmed_messages, None);
+        // The server sent no max_tokens: the limit this send asked for.
+        assert_eq!(turn.max_tokens, Some(768));
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["overflow"], "compress");
+        assert_eq!(sent["history_summary"], "FACTS: old.");
+        assert_eq!(sent["max_tokens"], 768);
+        assert_eq!(sent["stream"], true);
+        let j = serde_json::to_value(&turn).unwrap();
+        assert_eq!(j["compressed"]["summary"], "FACTS: Ada.");
+        assert!(j["compress_fallback"].is_null());
+    }
+
+    #[test]
+    fn drop_and_fallback_fields_reach_the_window_on_both_paths() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, _) = overflow_server(|req, sock| {
+            if req.contains(r#""stream":true"#) {
+                sse(
+                    sock,
+                    &[
+                        r#"{"id":"chatcmpl-d","model":"local","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#,
+                        r#"{"id":"chatcmpl-d","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"finish_reason":"stop","trimmed_messages":6,"compress_fallback":"cancelled"}"#,
+                        "[DONE]",
+                    ],
+                );
+            } else {
+                reply(
+                    sock,
+                    "200 OK",
+                    r#"{"id":"chatcmpl-d","object":"chat.completion","created":1,"model":"local","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10},"trimmed_messages":4,"compress_fallback":"small_context","later_field":true}"#,
+                );
+            }
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        let t = stream_turn_with(&c, "hi", &opts(Some("compress"), None, None), |_| {}).unwrap();
+        assert_eq!(t.trimmed_messages, Some(6));
+        assert_eq!(t.compress_fallback.as_deref(), Some("cancelled"));
+        let t = complete_on(&c, "hi", &opts(Some("compress"), None, None)).unwrap();
+        assert_eq!(t.content, "ok");
+        assert_eq!(t.trimmed_messages, Some(4));
+        assert_eq!(t.compress_fallback.as_deref(), Some("small_context"));
+        assert!(t.compressed.is_none());
+    }
+
+    /// F5 notice: the final chunk's `summary_failed` reaches the window.
+    #[test]
+    fn summary_failed_reaches_the_window() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, _) = overflow_server(|_, sock| {
+            sse(
+                sock,
+                &[
+                    r#"{"id":"chatcmpl-f","model":"local","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#,
+                    r#"{"id":"chatcmpl-f","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"finish_reason":"stop","summary_failed":true}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        let t = stream_turn_with(&c, "hi", &opts(Some("compress"), None, None), |_| {}).unwrap();
+        assert_eq!(t.summary_failed, Some(true));
+        assert!(t.compress_fallback.is_none());
+        let j = serde_json::to_value(&t).unwrap();
+        assert_eq!(j["summary_failed"], true);
+    }
+
+    #[test]
+    fn a_413_becomes_the_over_cap_error_on_both_paths() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, _) = overflow_server(|_, sock| {
+            reply(sock, "413 Payload Too Large", "length limit exceeded")
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        // A multibyte message over 1 MiB in bytes (bridge side).
+        let big = "\u{1F600}".repeat(300_000);
+        let e = stream_turn_with(&c, big.as_str(), &opts(Some("drop"), None, None), |_| {})
+            .unwrap_err();
+        assert_eq!(e, BODY_TOO_LARGE);
+        let e = complete_on(&c, big.as_str(), &opts(Some("drop"), None, None)).unwrap_err();
+        assert_eq!(e, BODY_TOO_LARGE);
+        assert!(BODY_TOO_LARGE.contains("prompt too large"));
+    }
+
+    #[test]
+    fn skip_with_no_stream_or_no_compress_phase_is_a_no_op() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *ACTIVE.lock().unwrap() = None;
+        let (port, seen) =
+            overflow_server(|_, sock| reply(sock, "200 OK", r#"{"cancelled":true,"id":null}"#));
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        // No stream (the non-stream path): nothing is posted, never cancel_chat(None).
+        assert!(!skip_active(&c, Duration::from_millis(300)));
+        // A stream whose compress phase is not open (a plain reply, or after "done").
+        *ACTIVE.lock().unwrap() = Some(StreamCancel::new());
+        assert!(!skip_active(&c, Duration::from_millis(300)));
+        *ACTIVE.lock().unwrap() = None;
+        assert!(seen.lock().unwrap().is_empty(), "nothing was posted");
+        // Nothing listening: not acknowledged, no panic.
+        let dead = artificer_client::Client::with_base_url("http://127.0.0.1:9").unwrap();
+        assert!(!skip_active(&dead, Duration::from_millis(200)));
+    }
+
+    // ---- 0.1.2: the Options trigger / summary size, the server's reply cap, and the
+    // context meter's usage and compressed flags (new tests only). ----
+
+    fn limits(at: Option<f64>, summary: Option<f64>, cap: Option<u32>) -> SendLimits {
+        SendLimits {
+            compress_at: at,
+            summary_target: summary,
+            max_reply_tokens: cap,
+        }
+    }
+
+    #[test]
+    fn pr3_trigger_and_summary_size_are_sent_with_overflow_and_range_checked() {
+        let o = opts(Some("compress"), None, None);
+        let j = serde_json::to_value(
+            request_with_limits("hi", &o, &limits(Some(0.7), Some(0.1), None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["compress_at"], 0.7);
+        assert_eq!(j["summary_target"], 0.1);
+        // Drop: the trigger is sent (it moves the drop point too), the summary size is not.
+        let d = opts(Some("drop"), None, None);
+        let j = serde_json::to_value(
+            request_with_limits("hi", &d, &limits(Some(0.6), Some(0.3), None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["compress_at"], 0.6);
+        assert!(j.get("summary_target").is_none());
+        // No limits: exactly request_with.
+        assert_eq!(
+            serde_json::to_value(request_with_limits("hi", &o, &SendLimits::default()).unwrap())
+                .unwrap(),
+            serde_json::to_value(request_with("hi", &o).unwrap()).unwrap()
+        );
+        // The trigger needs overflow (a server before 0.1.2 never gets it).
+        let none = opts(None, None, None);
+        assert!(
+            request_with_limits("hi", &none, &limits(Some(0.8), None, None))
+                .unwrap_err()
+                .contains("needs overflow")
+        );
+        // Ranges: 0.50 to 0.90 and 0.05 to 0.30, both ends inclusive.
+        for at in [0.5, 0.9] {
+            assert!(request_with_limits("hi", &o, &limits(Some(at), None, None)).is_ok());
+        }
+        for at in [0.49, 0.91, f64::NAN] {
+            assert!(request_with_limits("hi", &o, &limits(Some(at), None, None))
+                .unwrap_err()
+                .contains("compress_at must be between 0.50 and 0.90"));
+        }
+        for t in [0.05, 0.3] {
+            assert!(request_with_limits("hi", &o, &limits(None, Some(t), None)).is_ok());
+        }
+        for t in [0.04, 0.31] {
+            assert!(request_with_limits("hi", &o, &limits(None, Some(t), None))
+                .unwrap_err()
+                .contains("summary_target must be between 0.05 and 0.30"));
+        }
+        // The window's payload, unknown keys ignored.
+        let l: SendLimits = serde_json::from_str(
+            r#"{"compress_at":0.7,"summary_target":0.2,"max_reply_tokens":16384,"x":1}"#,
+        )
+        .unwrap();
+        assert_eq!(l, limits(Some(0.7), Some(0.2), Some(16384)));
+    }
+
+    #[test]
+    fn pr3_the_servers_reply_cap_replaces_the_4096_ceiling() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("ARTIFICER_CHAT_MAX_TOKENS").is_some() {
+            return; // the env knob wins by design; nothing to check here
+        }
+        // A 32k thinking model's Long preset (8,192) under the server's n_ctx / 2 (16,384).
+        let o = opts(Some("compress"), None, Some(8192));
+        let r = request_with_limits("hi", &o, &limits(None, None, Some(16384))).unwrap();
+        assert_eq!(r.max_tokens, Some(8192));
+        // An operator cap under the window's value holds it.
+        let r = request_with_limits("hi", &o, &limits(None, None, Some(4096))).unwrap();
+        assert_eq!(r.max_tokens, Some(4096));
+        // No server cap reported (a server before 0.1.2): the 4,096 fallback, as before.
+        let r = request_with_limits("hi", &o, &SendLimits::default()).unwrap();
+        assert_eq!(r.max_tokens, Some(MAX_TOKENS_CEILING));
+        // No window value: the bridge default, whatever the cap.
+        let r = request_with_limits(
+            "hi",
+            &opts(Some("drop"), None, None),
+            &limits(None, None, Some(16384)),
+        )
+        .unwrap();
+        assert_eq!(r.max_tokens, Some(chat_max_tokens()));
+    }
+
+    #[test]
+    fn pr3_usage_and_the_compressed_flags_reach_the_window_with_the_settings_on_the_wire() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, seen) = overflow_server(|_, sock| {
+            sse(
+                sock,
+                &[
+                    r#"{"id":"chatcmpl-m","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_compressed":{"replaced_messages":6,"summary":"S","kept_messages":3,"summary_cut":true,"summary_omitted":false}}"#,
+                    r#"{"id":"chatcmpl-m","model":"local","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#,
+                    r#"{"id":"chatcmpl-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"finish_reason":"stop","usage":{"prompt_tokens":2300,"completion_tokens":110,"total_tokens":2410}}"#,
+                    "[DONE]",
+                ],
+            );
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        let t = stream_turn_limited(
+            &c,
+            "hi",
+            &opts(Some("compress"), None, None),
+            &limits(Some(0.7), Some(0.1), None),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(t.prompt_tokens, Some(2300));
+        assert_eq!(t.total_tokens, Some(2410));
+        assert_eq!(t.summary_cut, Some(true));
+        assert_eq!(t.summary_omitted, Some(false));
+        let j = serde_json::to_value(&t).unwrap();
+        assert_eq!(j["total_tokens"], 2410);
+        assert_eq!(j["summary_cut"], true);
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["compress_at"], 0.7);
+        assert_eq!(sent["summary_target"], 0.1);
+    }
+
+    #[test]
+    fn pr3_no_usage_means_no_meter_count_on_both_paths() {
+        let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, seen) = overflow_server(|req, sock| {
+            if req.contains("\"stream\":true") {
+                sse(
+                    sock,
+                    &[
+                        r#"{"id":"chatcmpl-n","model":"local","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ],
+                );
+            } else {
+                reply(
+                    sock,
+                    "200 OK",
+                    r#"{"id":"o","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":900,"completion_tokens":20,"total_tokens":920},"compressed":{"replaced_messages":2,"summary":"S","kept_messages":1,"summary_omitted":true}}"#,
+                );
+            }
+        });
+        let c =
+            artificer_client::Client::with_base_url(format!("http://127.0.0.1:{port}")).unwrap();
+        let t = stream_turn_limited(
+            &c,
+            "hi",
+            &opts(Some("drop"), None, None),
+            &SendLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!((t.prompt_tokens, t.total_tokens), (None, None));
+        assert_eq!((t.summary_cut, t.summary_omitted), (None, None));
+        let t = complete_on_limited(
+            &c,
+            "hi",
+            &opts(Some("compress"), None, None),
+            &limits(Some(0.8), None, None),
+        )
+        .unwrap();
+        assert_eq!(t.total_tokens, Some(920));
+        assert_eq!(t.summary_omitted, Some(true));
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[1]).unwrap();
+        assert_eq!(sent["compress_at"], 0.8);
+    }
+
+    #[test]
+    fn pr3_model_info_view_copies_the_reply_cap_and_trigger_fields() {
+        let info: artificer_client::LoadedModelInfo = serde_json::from_str(
+            r#"{"id":"q","n_ctx":8192,"overflow":"drop","max_reply_tokens":4096,"compress_at":0.8,"compress_at_tokens":6553,"summary_target":0.2,"summary_target_tokens":1638}"#,
+        )
+        .unwrap();
+        let v = model_info_view(info);
+        assert_eq!(v.overflow.as_deref(), Some("drop"));
+        assert_eq!(v.max_reply_tokens, Some(4096));
+        assert_eq!(v.compress_at_tokens, Some(6553));
+        assert_eq!(v.summary_target_tokens, Some(1638));
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["compress_at"], 0.8);
+        assert_eq!(j["summary_target"], 0.2);
+        // An older server: absent fields serialize as null, which the window reads as unknown.
+        let old: artificer_client::LoadedModelInfo = serde_json::from_str(r#"{"id":"o"}"#).unwrap();
+        let j = serde_json::to_value(model_info_view(old)).unwrap();
+        assert!(j["max_reply_tokens"].is_null() && j["compress_at_tokens"].is_null());
     }
 }

@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +20,18 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::api_types::*;
 use crate::config::RequestLimits;
-use crate::error::err_response;
+use crate::error::{err_response, err_response_code};
 use crate::metrics::ServerMetrics;
 use crate::prompt::{messages_to_prompt, total_content_chars};
 use crate::tools::{parse_tool_calls, resolve_tools, tools_active, ToolMode};
+
+mod overflow;
+
+#[cfg(test)]
+pub(crate) use overflow::request_settings;
+pub(crate) use overflow::{
+    fit_to_room, mcp_messages, server_settings_for, TurnError, CONTEXT_LENGTH_EXCEEDED_TEXT,
+};
 
 pub struct AppState {
     pub engine: Mutex<Engine>,
@@ -31,6 +39,9 @@ pub struct AppState {
     pub model_id: tokio::sync::RwLock<String>,
     /// Load options from process start (context cap, KV type). Reused on swap.
     pub load_opts: EngineLoadOptions,
+    /// Request caps. `serve` sets `max_tokens` to the resolved reply cap at startup
+    /// (`--max-reply-tokens`, else n_ctx/2); an embedder building `AppState` directly keeps
+    /// its own value, and [`AppState::max_reply_tokens`] is never above it.
     pub limits: RequestLimits,
     pub metrics: ServerMetrics,
     /// Active backend snapshot (updated on load/swap). Read by `/health` without
@@ -40,12 +51,157 @@ pub struct AppState {
     pub control: ChatControl,
 }
 
+impl AppState {
+    /// The reply cap a request's `max_tokens` is held to: [`ChatControl::max_reply_tokens`]
+    /// (`--max-reply-tokens`, else n_ctx/2 of the loaded model), never above
+    /// `limits.max_tokens` (`serve` overwrites it with the startup cap; see `limits`).
+    pub fn max_reply_tokens(&self) -> usize {
+        self.control
+            .max_reply_tokens()
+            .min(self.limits.max_tokens)
+            .max(1)
+    }
+}
+
 /// Cancellation registry for the (single, engine-serialized) in-flight generation,
 /// plus per-model facts that `/v1/models` reads without waiting on the engine lock.
 #[derive(Default)]
 pub struct ChatControl {
     active: std::sync::Mutex<Option<(String, Arc<AtomicBool>)>>,
+    /// The overflow request's skip flag (0.1.2): read only by the summary's stop check.
+    skip: std::sync::Mutex<Option<(String, Arc<AtomicBool>)>>,
     template_opens_think: AtomicBool,
+    n_ctx: AtomicUsize,
+    /// The serve flags for overflow and the reply cap (0.1.2), set once at startup.
+    serve: std::sync::RwLock<ServeSettings>,
+}
+
+/// `serve` / `mcp` flags that shape every chat (0.1.2): `None` means the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ServeSettings {
+    /// `--overflow`.
+    pub overflow: Option<crate::compress::Overflow>,
+    /// `--max-reply-tokens`.
+    pub max_reply_tokens: Option<usize>,
+    /// `--compress-at` / `--summary-target` (each defaults on its own).
+    pub compress: crate::compress::CompressSettings,
+    /// `--compress-at` was passed (else `compress.compress_at` is the default).
+    pub compress_at_set: bool,
+    /// `--summary-target` was passed (else `compress.summary_target` is the default).
+    pub summary_target_set: bool,
+}
+
+/// The mode a chat gets with no `overflow` field and no `--overflow`:
+/// compress on the CUDA backend actually in use (not the one requested), drop on
+/// CPU, and drop below [`crate::compress::MIN_COMPRESS_CTX`] even on CUDA.
+pub fn default_overflow(backend: &BackendStatus, n_ctx: usize) -> crate::compress::Overflow {
+    use crate::compress::Overflow;
+    if backend.active == artificer_runtime::BackendKind::Cuda
+        && n_ctx >= crate::compress::MIN_COMPRESS_CTX
+    {
+        Overflow::Compress
+    } else {
+        Overflow::Drop
+    }
+}
+
+/// A chat's effective mode: its own `overflow` field, else `--overflow`, else
+/// [`default_overflow`]. `--overflow compress` is refused at startup below
+/// [`crate::compress::MIN_COMPRESS_CTX`]; after a swap to such a model
+/// (`POST /v1/models/load`) the flag resolves to drop, as the default does there.
+pub fn resolve_overflow(
+    request: Option<crate::compress::Overflow>,
+    flag: Option<crate::compress::Overflow>,
+    backend: &BackendStatus,
+    n_ctx: usize,
+) -> crate::compress::Overflow {
+    use crate::compress::{Overflow, MIN_COMPRESS_CTX};
+    let flag = match flag {
+        Some(Overflow::Compress) if n_ctx < MIN_COMPRESS_CTX => Some(Overflow::Drop),
+        f => f,
+    };
+    request
+        .or(flag)
+        .unwrap_or_else(|| default_overflow(backend, n_ctx))
+}
+
+/// Smallest `--max-reply-tokens`.
+pub const MIN_REPLY_TOKENS: usize = 16;
+
+/// The reply cap for `n_ctx`: `--max-reply-tokens`, else `floor(n_ctx / 2)`. A flag over
+/// half of a later model's context (after `POST /v1/models/load`) is held to that half.
+pub fn reply_cap(flag: Option<usize>, n_ctx: usize) -> usize {
+    let half = n_ctx / 2;
+    flag.map_or(half, |n| n.min(half)).max(1)
+}
+
+/// Check the serve flags against the context the model actually got (after auto-ctx) and
+/// the backend in use: `--overflow compress` needs n_ctx of at least 4,096
+/// `--max-reply-tokens` must be in `16..=n_ctx/2`, and `--compress-at` / `--summary-target`
+/// must pass the rev2 §2.2 rules. The trigger settings are checked only when they are used
+/// (not under `error`) and were passed or the mode is compress; an unpassed `--compress-at`
+/// is the default held to `n_ctx - 256` ([`crate::compress::CompressSettings::clamped`]), so
+/// no flag means no trigger error on a small context. The error is one line.
+pub fn check_serve_settings(
+    s: &ServeSettings,
+    backend: &BackendStatus,
+    n_ctx: usize,
+) -> std::result::Result<(), String> {
+    use crate::compress::{Overflow, MIN_COMPRESS_CTX};
+    if s.overflow == Some(Overflow::Compress) && n_ctx < MIN_COMPRESS_CTX {
+        return Err(format!(
+            "--overflow compress needs a context of at least 4,096 tokens (n_ctx={n_ctx}); \
+             use --overflow drop or error, or a larger --ctx"
+        ));
+    }
+    if let Some(n) = s.max_reply_tokens {
+        let half = n_ctx / 2;
+        if n < MIN_REPLY_TOKENS || n > half {
+            return Err(format!(
+                "--max-reply-tokens must be between {MIN_REPLY_TOKENS} and {half}, half the \
+                 context (got {n}; n_ctx={n_ctx})"
+            ));
+        }
+    }
+    let mode = resolve_overflow(None, s.overflow, backend, n_ctx);
+    let passed = s.compress_at_set || s.summary_target_set;
+    if !passed && mode != Overflow::Compress {
+        return Ok(());
+    }
+    let c = if s.compress_at_set {
+        s.compress
+    } else {
+        s.compress.clamped(n_ctx)
+    };
+    // Passed flags are checked as compress whenever compress can run here, whatever the
+    // server's mode: a request can pick compress with its own field.
+    let as_mode = if passed { Overflow::Compress } else { mode };
+    c.validate_for(as_mode, n_ctx)
+        .map_err(|e| flag_error(&e, s.compress_at_set, s.summary_target_set))
+}
+
+/// A settings error as a startup line: the field it starts with becomes its flag when that
+/// flag was passed, else "the default …" (never name a flag the user didn't give).
+/// A passed `--compress-at` is also named at the end of the no-loop rule.
+fn flag_error(e: &str, compress_at_set: bool, summary_target_set: bool) -> String {
+    let mut out = e.to_owned();
+    for (field, flag, set) in [
+        ("compress_at", "--compress-at", compress_at_set),
+        ("summary_target", "--summary-target", summary_target_set),
+    ] {
+        if let Some(rest) = e.strip_prefix(field) {
+            out = if set {
+                format!("{flag}{rest}")
+            } else {
+                format!("the default {field}{rest}")
+            };
+            break;
+        }
+    }
+    if compress_at_set {
+        out = out.replacen("under compress_at", "under --compress-at", 1);
+    }
+    out
 }
 
 impl ChatControl {
@@ -59,6 +215,47 @@ impl ChatControl {
     pub fn set_model(&self, engine: &Engine) {
         let opens = artificer_runtime::template_opens_think(&engine.model().tokenizer);
         self.template_opens_think.store(opens, Ordering::SeqCst);
+        self.n_ctx
+            .store(engine.model().config.n_ctx as usize, Ordering::SeqCst);
+    }
+
+    /// Context length of the loaded model (for `/v1/models`).
+    pub fn n_ctx(&self) -> usize {
+        self.n_ctx.load(Ordering::SeqCst)
+    }
+
+    /// Store the serve flags (startup, after [`check_serve_settings`]).
+    pub fn configure(&self, s: ServeSettings) {
+        *self.serve.write().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    pub fn serve_settings(&self) -> ServeSettings {
+        *self.serve.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The server's trigger settings for the loaded model: the flags (or defaults) with the
+    /// trigger held to `n_ctx - 256` ([`crate::compress::CompressSettings::clamped`]).
+    pub fn compress_settings(&self) -> crate::compress::CompressSettings {
+        self.serve_settings().compress.clamped(self.n_ctx())
+    }
+
+    /// The reply cap for the loaded model ([`reply_cap`]).
+    pub fn max_reply_tokens(&self) -> usize {
+        reply_cap(self.serve_settings().max_reply_tokens, self.n_ctx())
+    }
+
+    /// The mode for a chat with this `request` field on `backend` ([`resolve_overflow`]).
+    pub fn overflow_for(
+        &self,
+        request: Option<crate::compress::Overflow>,
+        backend: &BackendStatus,
+    ) -> crate::compress::Overflow {
+        resolve_overflow(
+            request,
+            self.serve_settings().overflow,
+            backend,
+            self.n_ctx(),
+        )
     }
 
     pub fn template_opens_think(&self) -> bool {
@@ -71,6 +268,39 @@ impl ChatControl {
         ActiveGuard {
             control: self,
             id: id.to_owned(),
+        }
+    }
+
+    /// [`Self::begin`] for an overflow request, which also takes a Skip (`skip`).
+    fn begin_overflow(
+        &self,
+        id: &str,
+        cancel: Arc<AtomicBool>,
+        skip: Arc<AtomicBool>,
+    ) -> ActiveGuard<'_> {
+        *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_owned(), skip));
+        self.begin(id, cancel)
+    }
+
+    /// The summary phase of request `id` is over: from here `/v1/chat/skip` answers
+    /// `skipped: false` (the Stop registration stays for the reply).
+    fn end_skip(&self, id: &str) {
+        let mut skip = self.skip.lock().unwrap_or_else(|e| e.into_inner());
+        if skip.as_ref().is_some_and(|(cur, _)| cur == id) {
+            *skip = None;
+        }
+    }
+
+    /// Skip compressing for the in-flight overflow request (only if its id matches, when
+    /// given). Sets the skip flag only, never the cancel flag: the reply ignores it.
+    pub fn skip(&self, id: Option<&str>) -> Option<String> {
+        let skip = self.skip.lock().unwrap_or_else(|e| e.into_inner());
+        match skip.as_ref() {
+            Some((cur, flag)) if id.is_none_or(|want| want == cur) => {
+                flag.store(true, Ordering::SeqCst);
+                Some(cur.clone())
+            }
+            _ => None,
         }
     }
 
@@ -101,6 +331,11 @@ impl Drop for ActiveGuard<'_> {
             .unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|(cur, _)| *cur == self.id) {
             *active = None;
+        }
+        drop(active);
+        let mut skip = self.control.skip.lock().unwrap_or_else(|e| e.into_inner());
+        if skip.as_ref().is_some_and(|(cur, _)| *cur == self.id) {
+            *skip = None;
         }
     }
 }
@@ -160,6 +395,17 @@ enum StreamMsg {
         outcome: Outcome,
     },
     DoneMarker,
+    /// Artificer extension chunk (overflow handling): an empty delta plus these
+    /// top-level fields (`artificer_status`, `artificer_compressed`).
+    Ext(serde_json::Map<String, serde_json::Value>),
+    /// [`StreamMsg::Finish`] plus extra top-level fields (`trimmed_messages`, …).
+    FinishWith {
+        choice_reason: Option<&'static str>,
+        usage: Option<Usage>,
+        timings: Option<serde_json::Value>,
+        outcome: Outcome,
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -170,8 +416,42 @@ pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+/// After `POST /v1/models/load`: the serve flags were checked against the startup model,
+/// so say when the new context changes what they do. The reply cap already
+/// follows the new n_ctx ([`reply_cap`]); the trigger is held to `n_ctx - 256`
+/// ([`ChatControl::compress_settings`]) and `--overflow compress` resolves to drop below
+/// 4,096 ([`resolve_overflow`]).
+fn note_swap_settings(control: &ChatControl, backend: &BackendStatus) {
+    let n_ctx = control.n_ctx();
+    let serve = control.serve_settings();
+    let used = control.compress_settings();
+    if used != serve.compress {
+        tracing::warn!(
+            "compress_at {:.2} would leave under {} tokens for the reply at n_ctx={n_ctx}; \
+             using {:.3}",
+            serve.compress.compress_at,
+            crate::compress::REPLY_RESERVE,
+            used.compress_at
+        );
+    }
+    if serve.overflow == Some(crate::compress::Overflow::Compress)
+        && n_ctx < crate::compress::MIN_COMPRESS_CTX
+    {
+        tracing::warn!("--overflow compress needs a context of at least 4,096 tokens (n_ctx={n_ctx}); this model uses drop");
+    }
+    tracing::info!(
+        "overflow: {}, max reply tokens: {}, compress_at: {:.2}",
+        control.overflow_for(None, backend).as_str(),
+        control.max_reply_tokens(),
+        used.compress_at
+    );
+}
+
 pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let id = state.model_id.read().await.clone();
+    let backend = state.backend.read().await.clone();
+    let n_ctx = state.control.n_ctx();
+    let compress = state.control.compress_settings();
     Json(ModelList {
         object: "list",
         data: vec![ModelCard {
@@ -180,6 +460,15 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoRespons
             created: now_secs(),
             owned_by: "local",
             template_opens_think: state.control.template_opens_think(),
+            n_ctx,
+            overflow_modes: ["compress", "drop", "error"],
+            backend: backend.active.as_str(),
+            overflow: state.control.overflow_for(None, &backend).as_str(),
+            max_reply_tokens: state.max_reply_tokens(),
+            compress_at: compress.compress_at,
+            compress_at_tokens: compress.trigger_tokens(n_ctx),
+            summary_target: compress.summary_target,
+            summary_target_tokens: compress.target_tokens(n_ctx, None),
         }],
     })
 }
@@ -242,6 +531,7 @@ pub async fn load_model(
         *id = model_id.clone();
     }
     drop(engine);
+    note_swap_settings(&state.control, &status);
 
     tracing::info!(
         "model swap ready in {:.2}s (id={})",
@@ -363,10 +653,30 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    // Artificer overflow handling (compress / drop) runs only when asked for; without
+    // these fields the request is served exactly as before.
+    if req.overflow.is_some() || req.history_summary.is_some() || req.summary_budget.is_some() {
+        return overflow::chat_completions(state, req).await;
+    }
     if let Err(msg) = validate_request(&req, &state.limits) {
         return err_response(StatusCode::BAD_REQUEST, msg);
     }
+    // No `overflow` field: the server's default mode applies over the trigger (0.1.2);
+    // under it the request is served below exactly as before.
+    let req = match overflow::route_default(&state, req).await {
+        overflow::Routed::Done(resp) => return resp,
+        overflow::Routed::Plain(req) => *req,
+    };
+    plain_chat_completions(state, req).await
+}
 
+/// The plain route (no overflow handling): a checked request the server default left
+/// alone. Its own entry point so its streaming and non-stream error branches can be tested
+/// directly.
+pub(crate) async fn plain_chat_completions(
+    state: Arc<AppState>,
+    req: ChatCompletionRequest,
+) -> Response {
     let (tools, tool_mode) = match resolve_tools(
         &req.tools,
         &req.tool_choice,
@@ -381,7 +691,7 @@ pub async fn chat_completions(
         Some(m) => m,
         None => state.model_id.read().await.clone(),
     };
-    let cfg = build_generate_config(&req, &state.limits);
+    let cfg = build_generate_config(&req, state.max_reply_tokens());
     let stream = req.stream.unwrap_or(false);
     let created = now_secs();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
@@ -409,7 +719,7 @@ pub async fn chat_completions(
     let state_bg = Arc::clone(&state);
     let id_bg = id.clone();
     let tool_mode_bg = tool_mode.clone();
-    let cfg_bg = cfg.clone();
+    let mut cfg_bg = cfg.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let guard = state_bg.metrics.begin_request();
         let mut engine = state_bg.engine.blocking_lock();
@@ -429,6 +739,7 @@ pub async fn chat_completions(
                     return Err((StatusCode::BAD_REQUEST, e));
                 }
             };
+        fit_to_room(&engine, &prompt, &mut cfg_bg);
         match engine.generate_prompt_cancellable(
             &prompt,
             &cfg_bg,
@@ -443,7 +754,7 @@ pub async fn chat_completions(
                 if out.finish_reason == FinishReason::Cancelled {
                     tracing::info!(tokens = out.completion_tokens.len(), "completion cancelled");
                 }
-                Ok(out)
+                Ok((out, cfg_bg.max_tokens))
             }
             Err(e) => {
                 guard.fail();
@@ -453,13 +764,13 @@ pub async fn chat_completions(
     })
     .await;
 
-    let out = match joined {
-        Ok(Ok(out)) => out,
+    let (out, max_tokens) = match joined {
+        Ok(Ok(x)) => x,
         Ok(Err((code, msg))) => return err_response(code, msg),
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let outcome = Outcome::from_output(&out, cfg.max_tokens);
+    let outcome = Outcome::from_output(&out, max_tokens);
     let (message, choice_reason) = build_assistant_message(&out.text, &outcome, &tool_mode);
 
     Json(ChatCompletionResponse {
@@ -475,6 +786,9 @@ pub async fn chat_completions(
         usage: Usage::from_output(&out),
         timings: Some(timings_json(&out.timings)),
         outcome,
+        compressed: None,
+        trimmed_messages: None,
+        compress_fallback: None,
     })
     .into_response()
 }
@@ -483,6 +797,22 @@ pub async fn chat_completions(
 pub(crate) struct CancelRequest {
     #[serde(default)]
     id: Option<String>,
+}
+
+/// `POST /v1/chat/skip` (0.1.2) — skip compressing for the in-flight overflow request: the
+/// summary stops and the turn falls back to Drop. Only the summary reads this; a Skip that
+/// lands after the summary (or on a request without `overflow`) never stops a reply.
+/// Body (optional): `{"id": "chatcmpl-…"}`.
+pub async fn skip_chat(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<CancelRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let skipped = state.control.skip(req.id.as_deref());
+    if let Some(id) = &skipped {
+        tracing::info!(%id, "compress skip requested");
+    }
+    Json(serde_json::json!({ "skipped": skipped.is_some(), "id": skipped }))
 }
 
 /// `POST /v1/chat/cancel` — stop the in-flight completion (stream or not) within one
@@ -528,8 +858,10 @@ fn build_assistant_message(
     )
 }
 
-fn build_generate_config(req: &ChatCompletionRequest, limits: &RequestLimits) -> GenerateConfig {
-    let max_tokens = req.max_tokens.clamp(1, limits.max_tokens);
+/// The request's generation settings, with `max_tokens` held to the reply cap
+/// ([`ChatControl::max_reply_tokens`]); each route then fits it to the room left.
+fn build_generate_config(req: &ChatCompletionRequest, cap: usize) -> GenerateConfig {
+    let max_tokens = req.max_tokens.clamp(1, cap.max(1));
     let temperature = req.temperature.unwrap_or(0.7).clamp(0.0, 2.0);
     let top_p = req.top_p.unwrap_or(0.95).clamp(0.0, 1.0);
     let top_k = req.top_k.unwrap_or(40).clamp(0, 100_000);
@@ -592,6 +924,7 @@ fn stream_chat(
         let mut engine = state_bg.engine.blocking_lock();
         let cancel = Arc::new(AtomicBool::new(false));
         let _active = state_bg.control.begin(&id_bg, Arc::clone(&cancel));
+        let mut cfg = cfg;
         let max_tokens = cfg.max_tokens;
         let send_error = |msg: String| {
             let _ = tx.blocking_send(StreamMsg::Finish {
@@ -621,6 +954,8 @@ fn stream_chat(
             };
 
         let _ = tx.blocking_send(StreamMsg::Role);
+        fit_to_room(&engine, &prompt, &mut cfg);
+        let max_tokens = cfg.max_tokens;
 
         // A dropped SSE receiver (client disconnect / aborted fetch) or
         // `POST /v1/chat/cancel` stops decoding before the next token, and prefill
@@ -684,6 +1019,16 @@ fn stream_chat(
         let _ = tx.blocking_send(StreamMsg::DoneMarker);
     });
 
+    sse_response(rx, id, model_id, created)
+}
+
+/// The SSE response for one completion's [`StreamMsg`] channel.
+fn sse_response(
+    rx: mpsc::Receiver<StreamMsg>,
+    id: String,
+    model_id: String,
+    created: u64,
+) -> Response {
     let stream = stream::unfold(
         (rx, id, model_id, created),
         |(mut rx, id, model_id, created)| async move {
@@ -760,6 +1105,40 @@ fn stream_chat(
                     );
                     Event::default().data(data.to_string())
                 }
+                StreamMsg::Ext(extra) => {
+                    let mut data = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": null
+                        }]
+                    });
+                    data.as_object_mut().expect("object").extend(extra);
+                    Event::default().data(data.to_string())
+                }
+                StreamMsg::FinishWith {
+                    choice_reason,
+                    usage,
+                    timings,
+                    outcome,
+                    extra,
+                } => {
+                    let mut data = final_chunk_json(
+                        &id,
+                        created,
+                        &model_id,
+                        choice_reason,
+                        usage.as_ref(),
+                        timings,
+                        &outcome,
+                    );
+                    data.as_object_mut().expect("object").extend(extra);
+                    Event::default().data(data.to_string())
+                }
                 StreamMsg::DoneMarker => Event::default().data("[DONE]"),
             };
             Some((Ok::<Event, Infallible>(event), (rx, id, model_id, created)))
@@ -814,11 +1193,11 @@ fn validate_request(req: &ChatCompletionRequest, limits: &RequestLimits) -> Resu
     if req.messages.len() > limits.max_messages {
         return Err(format!("too many messages (max {})", limits.max_messages));
     }
-    let chars = total_content_chars(&req.messages);
-    if chars > limits.max_prompt_chars {
+    let bytes = total_content_chars(&req.messages);
+    if bytes > limits.max_prompt_chars {
         return Err(format!(
-            "prompt too large ({} chars, max {})",
-            chars, limits.max_prompt_chars
+            "prompt too large ({} bytes, max {})",
+            bytes, limits.max_prompt_chars
         ));
     }
     for m in &req.messages {
@@ -1087,7 +1466,7 @@ mod tests {
         assert_eq!(last["max_tokens"], 8);
         assert!(last["choices"][0]["finish_reason"].is_null());
         assert!(!last["error"]["message"].as_str().unwrap().is_empty());
-        assert_eq!(last["error"]["type"], "server_error");
+        assert_eq!(last["error"]["type"], "invalid_request_error");
         assert!(last.get("usage").is_none());
     }
 
@@ -1272,5 +1651,34 @@ mod tests {
         eprintln!("hang-up: stopped after {n} tokens in {:?}", t0.elapsed());
         assert!(n < 400, "hang-up did not cancel: {n} tokens");
         assert!(t0.elapsed() < std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod prompt_cap_bytes_tests {
+    use super::*;
+
+    fn req(contents: &[&str]) -> ChatCompletionRequest {
+        let messages: Vec<serde_json::Value> = contents
+            .iter()
+            .map(|c| serde_json::json!({"role": "user", "content": c}))
+            .collect();
+        serde_json::from_value(serde_json::json!({ "messages": messages })).unwrap()
+    }
+
+    #[test]
+    fn http_prompt_cap_counts_utf8_bytes_and_says_so() {
+        let limits = RequestLimits {
+            max_prompt_chars: 10,
+            ..Default::default()
+        };
+        // Five 2-byte characters: exactly 10 bytes, at the cap.
+        assert!(validate_request(&req(&["ééééé"]), &limits).is_ok());
+        // Six characters, 12 bytes: over, though only 6 characters.
+        let err = validate_request(&req(&["éééééé"]), &limits).unwrap_err();
+        assert_eq!(err, "prompt too large (12 bytes, max 10)");
+        // Summed across messages: 4 + 9 bytes, 7 characters.
+        let err = validate_request(&req(&["abcd", "€€€"]), &limits).unwrap_err();
+        assert_eq!(err, "prompt too large (13 bytes, max 10)");
     }
 }

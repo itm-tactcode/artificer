@@ -207,6 +207,18 @@
           "markdownDescription": "Enables the load_local_weights command without any pre-configured scope."
         },
         {
+          "description": "Enables the load_overflow_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-overflow-settings",
+          "markdownDescription": "Enables the load_overflow_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-settings",
+          "markdownDescription": "Enables the load_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the loaded_model command without any pre-configured scope.",
           "type": "string",
           "const": "allow-loaded-model",
@@ -247,6 +259,24 @@
           "type": "string",
           "const": "allow-runtime-probe",
           "markdownDescription": "Enables the runtime_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_overflow_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-overflow-settings",
+          "markdownDescription": "Enables the save_overflow_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-settings",
+          "markdownDescription": "Enables the save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skip_compress command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skip-compress",
+          "markdownDescription": "Enables the skip_compress command without any pre-configured scope."
         },
         {
           "description": "Enables the smoke_prompt command without any pre-configured scope.",
@@ -291,6 +321,18 @@
           "markdownDescription": "Denies the load_local_weights command without any pre-configured scope."
         },
         {
+          "description": "Denies the load_overflow_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-overflow-settings",
+          "markdownDescription": "Denies the load_overflow_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-settings",
+          "markdownDescription": "Denies the load_settings command without any pre-configured scope."
+        },
+        {
           "description": "Denies the loaded_model command without any pre-configured scope.",
           "type": "string",
           "const": "deny-loaded-model",
@@ -331,6 +373,24 @@
           "type": "string",
           "const": "deny-runtime-probe",
           "markdownDescription": "Denies the runtime_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_overflow_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-overflow-settings",
+          "markdownDescription": "Denies the save_overflow_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-settings",
+          "markdownDescription": "Denies the save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skip_compress command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skip-compress",
+          "markdownDescription": "Denies the skip_compress command without any pre-configured scope."
         },
         {
           "description": "Denies the smoke_prompt command without any pre-configured scope.",

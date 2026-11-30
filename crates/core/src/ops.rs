@@ -132,6 +132,11 @@ pub fn softmax_inplace(x: &mut [f32]) {
 }
 
 /// Classic RoPE on interleaved pairs within each head.
+///
+/// Same as [`apply_rope_ff`] with no frequency factors (the exact same code path). The
+/// forward passes call [`apply_rope_ff`] directly; this factor-free entry point is kept for
+/// the existing reference / CUDA parity tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn apply_rope(
     q_or_k: &mut [f32],
     n_heads: usize,
@@ -140,14 +145,41 @@ pub fn apply_rope(
     freq_base: f32,
     n_rot: usize,
 ) {
+    apply_rope_ff(q_or_k, n_heads, head_dim, pos, freq_base, n_rot, None);
+}
+
+/// Classic (NORM) RoPE on interleaved pairs within each head, with optional per-pair
+/// frequency factors (llama.cpp `rope_freqs.weight`, Llama 3.x "llama3" scaling).
+///
+/// For pair `j = i / 2` (`i` even, `i < n_rot`):
+/// `theta = pos * freq_base^(-i / n_rot)`, divided by `freq_factors[j]` when given —
+/// ggml `rope_cache_init` + `rope_yarn` with `freq_scale = 1`, `ext_factor = 0`,
+/// `attn_factor = 1`. With `None` the arithmetic is exactly the factor-free RoPE
+/// (bit-identical to [`apply_rope`]). `freq_factors` must hold at least `n_rot / 2`
+/// values (the loader checks the tensor length).
+pub fn apply_rope_ff(
+    q_or_k: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    n_rot: usize,
+    freq_factors: Option<&[f32]>,
+) {
     debug_assert_eq!(q_or_k.len(), n_heads * head_dim);
     let n_rot = n_rot.min(head_dim);
+    if let Some(ff) = freq_factors {
+        debug_assert!(ff.len() >= n_rot / 2, "freq_factors {} < n_rot/2", ff.len());
+    }
     for h in 0..n_heads {
         let base = h * head_dim;
         let head = &mut q_or_k[base..base + head_dim];
         for i in (0..n_rot).step_by(2) {
             let freq = 1.0 / freq_base.powf((i as f32) / (n_rot as f32));
-            let val = pos as f32 * freq;
+            let mut val = pos as f32 * freq;
+            if let Some(ff) = freq_factors {
+                val /= ff[i / 2];
+            }
             let c = val.cos();
             let s = val.sin();
             let x0 = head[i];
@@ -475,5 +507,244 @@ mod tests {
         let mut x = ref_x();
         let w = vec![1.0f32; 5];
         assert!(qk_rmsnorm_inplace(&mut x, &w, 2, 8, 1e-6).is_err());
+    }
+}
+
+/// RoPE frequency factors (`rope_freqs.weight`, Llama 3.x). New tests only; the factor-free
+/// tests above are untouched.
+#[cfg(test)]
+mod rope_ff_tests {
+    use super::{apply_rope, apply_rope_ff};
+
+    /// Verbatim copy of the pre-factor `apply_rope` body (a8b4892c), frozen here so the
+    /// `None` path is checked against the old arithmetic, not just against itself.
+    fn legacy_apply_rope(
+        q_or_k: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        n_rot: usize,
+    ) {
+        let n_rot = n_rot.min(head_dim);
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let head = &mut q_or_k[base..base + head_dim];
+            for i in (0..n_rot).step_by(2) {
+                let freq = 1.0 / freq_base.powf((i as f32) / (n_rot as f32));
+                let val = pos as f32 * freq;
+                let c = val.cos();
+                let s = val.sin();
+                let x0 = head[i];
+                let x1 = head[i + 1];
+                head[i] = x0 * c - x1 * s;
+                head[i + 1] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    /// Deterministic pseudo-random inputs in [-2, 2).
+    fn lcg_vec(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+            })
+            .collect()
+    }
+
+    fn assert_bits(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what}[{i}]: {x} vs {y}");
+        }
+    }
+
+    const SHAPES: &[(usize, usize, usize, usize)] = &[
+        // (n_heads, head_dim, n_rot, pos)
+        (2, 8, 8, 0),
+        (2, 8, 8, 3),
+        (4, 64, 32, 7),
+        (24, 128, 128, 1),
+        (8, 128, 128, 4095),
+        (24, 128, 128, 131_071),
+        (32, 64, 64, 1_000_000),
+        (3, 16, 16, 16_777_217),
+    ];
+
+    #[test]
+    fn rope_ff_all_ones_bit_identical_to_none() {
+        for (k, &(n_heads, head_dim, n_rot, pos)) in SHAPES.iter().enumerate() {
+            for &base in &[10_000.0f32, 500_000.0] {
+                let x = lcg_vec(n_heads * head_dim, k as u64 + 1);
+                let ones = vec![1.0f32; n_rot / 2];
+                let mut a = x.clone();
+                apply_rope_ff(&mut a, n_heads, head_dim, pos, base, n_rot, Some(&ones));
+                let mut b = x.clone();
+                apply_rope_ff(&mut b, n_heads, head_dim, pos, base, n_rot, None);
+                let what = format!("h{n_heads} d{head_dim} rot{n_rot} pos{pos} base{base}");
+                assert_bits(&a, &b, &format!("ones vs None {what}"));
+            }
+        }
+    }
+
+    #[test]
+    fn rope_ff_none_bit_identical_to_legacy_and_wrapper() {
+        for (k, &(n_heads, head_dim, n_rot, pos)) in SHAPES.iter().enumerate() {
+            for &base in &[10_000.0f32, 500_000.0] {
+                let x = lcg_vec(n_heads * head_dim, 100 + k as u64);
+                let mut want = x.clone();
+                legacy_apply_rope(&mut want, n_heads, head_dim, pos, base, n_rot);
+                let mut a = x.clone();
+                apply_rope_ff(&mut a, n_heads, head_dim, pos, base, n_rot, None);
+                let mut b = x.clone();
+                apply_rope(&mut b, n_heads, head_dim, pos, base, n_rot);
+                let what = format!("h{n_heads} d{head_dim} rot{n_rot} pos{pos} base{base}");
+                assert_bits(&a, &want, &format!("None vs legacy {what}"));
+                assert_bits(&b, &want, &format!("apply_rope vs legacy {what}"));
+            }
+        }
+    }
+
+    // x[k] = (k + 1) / 8 * (-1)^k, exact in f32 (same as tools/rope_ff_reference.py).
+    fn ref_x(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|k| (k + 1) as f32 / 8.0 * if k % 2 == 0 { 1.0 } else { -1.0 })
+            .collect()
+    }
+
+    fn assert_close(got: &[f32], want: &[f64], tol: f64, what: &str) {
+        assert_eq!(got.len(), want.len());
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((*g as f64 - w).abs() < tol, "{what}[{i}]: got {g} want {w}");
+        }
+    }
+
+    /// Expected values from `python3 tools/rope_ff_reference.py` (float64).
+    #[test]
+    fn rope_ff_matches_f64_reference() {
+        let ff4 = [1.0f32, 1.5, 4.0, 8.0];
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, usize, usize, usize, f32, &[f32], f64, [f64; 16]); 3] = [
+            (
+                "full_pos3",
+                8,
+                8,
+                3,
+                500_000.0,
+                &ff4,
+                1e-6,
+                [
+                    -0.088469060060,
+                    0.265138125158,
+                    0.411510425386,
+                    -0.470408513740,
+                    0.625795143417,
+                    -0.749336665642,
+                    0.875019943436,
+                    -0.999982549143,
+                    -0.937341548601,
+                    1.396250629818,
+                    1.483824502647,
+                    -1.392440248393,
+                    1.626855240890,
+                    -1.748275443169,
+                    1.875039886846,
+                    -1.999962605334,
+                ],
+            ),
+            (
+                "full_pos1000",
+                8,
+                8,
+                1000,
+                500_000.0,
+                &ff4,
+                // f32 angle at pos 1000: |err| ~ pos * 2^-24 ≈ 6e-5 rad.
+                2e-4,
+                [
+                    0.277017269669,
+                    -0.037234826506,
+                    0.343271164948,
+                    -0.522292932477,
+                    0.846017904735,
+                    -0.487215255167,
+                    0.881628486025,
+                    -0.994161059703,
+                    1.666275886492,
+                    0.227265637735,
+                    1.279332312825,
+                    -1.582382328441,
+                    2.130399833555,
+                    -1.079129996426,
+                    1.888254209925,
+                    -1.987491141792,
+                ],
+            ),
+            (
+                "partial_pos7",
+                8,
+                4,
+                7,
+                10_000.0,
+                &[2.0, 8.0],
+                1e-6,
+                [
+                    -0.204752892834,
+                    0.190266268361,
+                    0.379360588796,
+                    -0.496699651367,
+                    0.625000000000,
+                    -0.750000000000,
+                    0.875000000000,
+                    -1.000000000000,
+                    -1.491992807814,
+                    0.775939727963,
+                    1.388072196137,
+                    -1.487911482015,
+                    1.625000000000,
+                    -1.750000000000,
+                    1.875000000000,
+                    -2.000000000000,
+                ],
+            ),
+        ];
+        for (name, head_dim, n_rot, pos, base, ff, tol, want) in cases {
+            let mut x = ref_x(2 * head_dim);
+            apply_rope_ff(&mut x, 2, head_dim, pos, base, n_rot, Some(ff));
+            assert_close(&x, &want, tol, name);
+        }
+    }
+
+    /// Non-unit factors change the rotated pairs (only those with ff != 1) and never touch
+    /// dims past `n_rot`.
+    #[test]
+    fn rope_ff_only_scaled_pairs_change() {
+        let (n_heads, head_dim, n_rot, pos) = (2usize, 16usize, 8usize, 37usize);
+        let ff = [1.0f32, 3.0, 1.0, 32.0];
+        let x = lcg_vec(n_heads * head_dim, 7);
+        let mut a = x.clone();
+        apply_rope_ff(&mut a, n_heads, head_dim, pos, 500_000.0, n_rot, Some(&ff));
+        let mut b = x.clone();
+        apply_rope_ff(&mut b, n_heads, head_dim, pos, 500_000.0, n_rot, None);
+        for h in 0..n_heads {
+            for d in 0..head_dim {
+                let k = h * head_dim + d;
+                let scaled = d < n_rot && ff[d / 2] != 1.0;
+                if scaled {
+                    assert_ne!(a[k].to_bits(), b[k].to_bits(), "h{h} d{d} should change");
+                } else {
+                    assert_eq!(a[k].to_bits(), b[k].to_bits(), "h{h} d{d} should match");
+                }
+                if d >= n_rot {
+                    assert_eq!(a[k].to_bits(), x[k].to_bits(), "h{h} d{d} must not rotate");
+                }
+            }
+        }
     }
 }

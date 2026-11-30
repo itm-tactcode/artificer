@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use artificer_runtime::{Engine, GenerateConfig};
+use artificer_runtime::{BackendStatus, Engine, FinishReason, GenerateConfig};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,10 +21,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api_types::ChatMessage;
+use crate::compress::{CompressSettings, Overflow};
 use crate::error::{err_response, Result, ServerError};
 use crate::metrics::ServerMetrics;
 use crate::prompt::{messages_to_prompt, total_content_chars};
-use crate::routes::{AppState, CancelOnDrop};
+use crate::routes::{
+    fit_to_room, mcp_messages, resolve_overflow, AppState, CancelOnDrop, ServeSettings, TurnError,
+    CONTEXT_LENGTH_EXCEEDED_TEXT,
+};
 use crate::tools::ToolMode;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -104,7 +108,10 @@ pub fn handle_rpc(state: &McpState, req: JsonRpcRequest) -> Option<JsonRpcRespon
         "initialize" => Some(JsonRpcResponse::result(id, initialize_result())),
         "notifications/initialized" | "initialized" => JsonRpcResponse::is_notification_ack(),
         "ping" => Some(JsonRpcResponse::result(id, json!({}))),
-        "tools/list" => Some(JsonRpcResponse::result(id, tools_list_result())),
+        "tools/list" => Some(JsonRpcResponse::result(
+            id,
+            tools_list_for(Some(state.max_tokens)),
+        )),
         "tools/call" => {
             let params = req.params.unwrap_or(json!({}));
             Some(tools_call(state, id, params))
@@ -145,7 +152,48 @@ fn initialize_result() -> Value {
     })
 }
 
+/// `tools/list` with the static schema (no reply cap known).
+#[cfg(test)]
 fn tools_list_result() -> Value {
+    tools_list_for(None)
+}
+
+/// `tools/list`. With the server's reply cap, each `max_tokens` gets `"maximum"` and says
+/// "default 1024, max N for this model"; `chat` takes `overflow`
+/// (`compress`, `drop` or `error`).
+fn tools_list_for(max_reply_tokens: Option<usize>) -> Value {
+    let mut v = tools_schema();
+    if let Some(tools) = v["tools"].as_array_mut() {
+        for tool in tools {
+            let is_chat = tool["name"] == "chat";
+            let props = &mut tool["inputSchema"]["properties"];
+            if is_chat {
+                props["overflow"] = json!({
+                    "type": "string",
+                    "enum": ["compress", "drop", "error"],
+                    "description": OVERFLOW_ARG_DESCRIPTION
+                });
+            }
+            if let Some(max) = max_reply_tokens {
+                props["max_tokens"]["maximum"] = json!(max);
+                props["max_tokens"]["description"] = json!(format!(
+                    "Max new tokens (default {}, max {max} for this model)",
+                    artificer_core::DEFAULT_MAX_TOKENS
+                ));
+            }
+        }
+    }
+    v
+}
+
+/// The `chat` tool's `overflow` argument (wording for review, 0.1.2).
+const OVERFLOW_ARG_DESCRIPTION: &str = "What to do when the chat reaches the overflow \
+     trigger (80% of the context by default): compress (summarize older turns), drop (remove \
+     the oldest turns) or error (refuse with context_length_exceeded once the chat no longer \
+     fits). Default: the server's --overflow, else compress on CUDA and drop on CPU (drop \
+     below a 4,096-token context).";
+
+fn tools_schema() -> Value {
     json!({
         "tools": [
             {
@@ -275,14 +323,25 @@ fn tools_call(state: &McpState, id: Option<Value>, params: Value) -> JsonRpcResp
         }
     };
 
+    tool_result(id, result)
+}
+
+/// A tool call's text and why generation stopped, or an error message.
+type ToolOutcome = std::result::Result<(String, FinishReason), String>;
+
+/// The `tools/call` result. A finished call is `isError: false` (a cancelled one too: its
+/// partial text is a valid answer) with `_meta["artificer/finish_reason"]` set to `stop`,
+/// `length` or `cancelled`, so a client can tell a cut-off answer from a complete one.
+fn tool_result(id: Option<Value>, result: ToolOutcome) -> JsonRpcResponse {
     match result {
-        Ok(text) => JsonRpcResponse::result(
+        Ok((text, finish)) => JsonRpcResponse::result(
             id,
             json!({
                 "content": [
                     { "type": "text", "text": text }
                 ],
-                "isError": false
+                "isError": false,
+                "_meta": { "artificer/finish_reason": finish_reason_str(finish) }
             }),
         ),
         Err(e) => JsonRpcResponse::result(
@@ -297,7 +356,40 @@ fn tools_call(state: &McpState, id: Option<Value>, params: Value) -> JsonRpcResp
     }
 }
 
-fn call_chat(state: &McpState, args: &Value) -> std::result::Result<String, String> {
+fn finish_reason_str(finish: FinishReason) -> &'static str {
+    match finish {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::Cancelled => "cancelled",
+    }
+}
+
+/// The `chat` tool's `overflow` argument, when sent.
+fn overflow_arg(args: &Value) -> std::result::Result<Option<Overflow>, String> {
+    match args.get("overflow") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Overflow::parse(s).map(Some),
+        Some(_) => Err("overflow must be a string".into()),
+    }
+}
+
+/// A refused or failed MCP turn as tool error text; a code leads (`context_length_exceeded:`).
+/// If the message already starts with the desktop words, those are not repeated after the code.
+fn turn_error_text(e: TurnError) -> String {
+    match e.code {
+        Some(code) => {
+            let msg = e
+                .message
+                .strip_prefix(CONTEXT_LENGTH_EXCEEDED_TEXT)
+                .and_then(|s| s.strip_prefix(": "))
+                .unwrap_or(&e.message);
+            format!("{code}: {msg}")
+        }
+        None => e.message,
+    }
+}
+
+fn call_chat(state: &McpState, args: &Value) -> ToolOutcome {
     let messages_val = args
         .get("messages")
         .ok_or_else(|| "chat requires arguments.messages".to_string())?;
@@ -311,14 +403,27 @@ fn call_chat(state: &McpState, args: &Value) -> std::result::Result<String, Stri
     }
 
     check_prompt_size(&raw, state.max_prompt_chars)?;
+    let requested = overflow_arg(args)?;
 
-    let cfg = gen_cfg_from_args(args, state.max_tokens);
+    let mut cfg = gen_cfg_from_args(args, state.max_tokens);
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_string())?;
 
-    let prompt = messages_to_prompt(&engine.model().tokenizer, &raw, &[], &ToolMode::None)?;
+    let n_ctx = engine.model().config.n_ctx as usize;
+    let mode = resolve_overflow(requested, state.serve.overflow, &state.backend, n_ctx);
+    let messages = mcp_messages(
+        &mut engine,
+        &raw,
+        mode,
+        &crate::routes::server_settings_for(state.serve.compress.clamped(n_ctx), mode, n_ctx),
+        &cfg,
+        &|| false,
+    )
+    .map_err(turn_error_text)?;
+    let prompt = messages_to_prompt(&engine.model().tokenizer, &messages, &[], &ToolMode::None)?;
+    fit_to_room(&engine, &prompt.0, &mut cfg);
 
     let guard = state.metrics.begin_request();
     let out = match engine.generate_prompt(&prompt.0, &cfg) {
@@ -334,10 +439,10 @@ fn call_chat(state: &McpState, args: &Value) -> std::result::Result<String, Stri
             return Err(e.to_string());
         }
     };
-    Ok(out.text.trim().to_owned())
+    Ok((out.text.trim().to_owned(), out.finish_reason))
 }
 
-fn call_complete(state: &McpState, args: &Value) -> std::result::Result<String, String> {
+fn call_complete(state: &McpState, args: &Value) -> ToolOutcome {
     let prompt_text = args
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -354,13 +459,13 @@ fn call_complete(state: &McpState, args: &Value) -> std::result::Result<String, 
         tool_call_id: None,
         name: None,
     }];
-    let cfg = gen_cfg_from_args(args, state.max_tokens);
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_string())?;
 
     let prompt = messages_to_prompt(&engine.model().tokenizer, &messages, &[], &ToolMode::None)?;
+    let cfg = complete_config(state, &engine, &prompt.0, args);
 
     let guard = state.metrics.begin_request();
     let out = match engine.generate_prompt(&prompt.0, &cfg) {
@@ -376,7 +481,20 @@ fn call_complete(state: &McpState, args: &Value) -> std::result::Result<String, 
             return Err(e.to_string());
         }
     };
-    Ok(out.text.trim().to_owned())
+    Ok((out.text.trim().to_owned(), out.finish_reason))
+}
+
+/// stdio `complete`'s config: the reply cap (`--max-reply-tokens`, else half the context)
+/// and the room the prompt leaves, as on HTTP `/mcp`.
+fn complete_config(
+    state: &McpState,
+    engine: &Engine,
+    prompt: &artificer_core::RenderedPrompt,
+    args: &Value,
+) -> GenerateConfig {
+    let mut cfg = gen_cfg_from_args(args, state.max_tokens);
+    fit_to_room(engine, prompt, &mut cfg);
+    cfg
 }
 
 fn gen_cfg_from_args(args: &Value, max_tokens_cap: usize) -> GenerateConfig {
@@ -435,11 +553,26 @@ pub struct McpState {
     pub metrics: ServerMetrics,
     pub max_tokens: usize,
     pub max_messages: usize,
+    /// Max total UTF-8 bytes of prompt text (the name is historical; it counts bytes).
     pub max_prompt_chars: usize,
+    /// `artificer mcp --overflow` / `--max-reply-tokens` (0.1.2).
+    serve: ServeSettings,
+    /// The backend the model loaded on (the overflow default keys off `active`).
+    backend: BackendStatus,
+}
+
+/// `artificer mcp` flags (0.1.2). `None` means the default, as on `serve`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpOptions {
+    /// `--overflow`: compress on CUDA, drop on CPU (drop under 4,096) when unset.
+    pub overflow: Option<Overflow>,
+    /// `--max-reply-tokens`: `n_ctx / 2` when unset.
+    pub max_reply_tokens: Option<usize>,
 }
 
 impl McpState {
     pub fn from_engine(engine: Engine, model_id: String) -> Self {
+        let backend = engine.backend_status().clone();
         Self {
             engine: std::sync::Mutex::new(engine),
             model_id,
@@ -447,7 +580,35 @@ impl McpState {
             max_tokens: artificer_core::MAX_TOKENS_CEILING as usize,
             max_messages: 256,
             max_prompt_chars: 200_000,
+            serve: ServeSettings::default(),
+            backend,
         }
+    }
+
+    /// Check `opts` against the loaded model and apply them: the reply cap becomes
+    /// `max_tokens`. The error is the one-line startup failure.
+    pub fn configure(&mut self, opts: McpOptions) -> std::result::Result<(), String> {
+        let n_ctx = self
+            .engine
+            .get_mut()
+            .map(|e| e.model().config.n_ctx as usize)
+            .map_err(|_| "engine lock poisoned".to_string())?;
+        let serve = ServeSettings {
+            overflow: opts.overflow,
+            max_reply_tokens: opts.max_reply_tokens,
+            compress: CompressSettings::default(),
+            compress_at_set: false,
+            summary_target_set: false,
+        };
+        crate::routes::check_serve_settings(&serve, &self.backend, n_ctx)?;
+        self.serve = serve;
+        self.max_tokens = crate::routes::reply_cap(serve.max_reply_tokens, n_ctx);
+        tracing::info!(
+            overflow = resolve_overflow(None, serve.overflow, &self.backend, n_ctx).as_str(),
+            max_reply_tokens = self.max_tokens,
+            "MCP chat settings"
+        );
+        Ok(())
     }
 }
 
@@ -569,7 +730,10 @@ fn handle_rpc_from_app(
         "initialize" => Some(JsonRpcResponse::result(id, initialize_result())),
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(JsonRpcResponse::result(id, json!({}))),
-        "tools/list" => Some(JsonRpcResponse::result(id, tools_list_result())),
+        "tools/list" => Some(JsonRpcResponse::result(
+            id,
+            tools_list_for(Some(state.max_reply_tokens())),
+        )),
         "resources/list" => Some(JsonRpcResponse::result(id, json!({ "resources": [] }))),
         "prompts/list" => Some(JsonRpcResponse::result(id, prompts_list_result())),
         "prompts/get" => {
@@ -618,26 +782,7 @@ fn tools_call_app(
         }
     };
 
-    match result {
-        Ok(text) => JsonRpcResponse::result(
-            id,
-            json!({
-                "content": [
-                    { "type": "text", "text": text }
-                ],
-                "isError": false
-            }),
-        ),
-        Err(e) => JsonRpcResponse::result(
-            id,
-            json!({
-                "content": [
-                    { "type": "text", "text": e }
-                ],
-                "isError": true
-            }),
-        ),
-    }
+    tool_result(id, result)
 }
 
 /// The same total-content count as /v1/chat/completions (including tool-call strings).
@@ -645,9 +790,10 @@ fn check_prompt_size(messages: &[ChatMessage], cap: usize) -> std::result::Resul
     check_prompt_len(total_content_chars(messages), cap)
 }
 
-fn check_prompt_len(chars: usize, cap: usize) -> std::result::Result<(), String> {
-    if chars > cap {
-        Err(format!("prompt too large ({chars} chars, max {cap})"))
+/// `bytes` and `cap` are UTF-8 bytes (see [`crate::RequestLimits::max_prompt_chars`]).
+fn check_prompt_len(bytes: usize, cap: usize) -> std::result::Result<(), String> {
+    if bytes > cap {
+        Err(format!("prompt too large ({bytes} bytes, max {cap})"))
     } else {
         Ok(())
     }
@@ -658,7 +804,7 @@ fn call_chat_app(
     args: &Value,
     generation_id: &str,
     cancel: Arc<AtomicBool>,
-) -> std::result::Result<String, String> {
+) -> ToolOutcome {
     let messages_val = args
         .get("messages")
         .ok_or_else(|| "chat requires arguments.messages".to_string())?;
@@ -674,7 +820,8 @@ fn call_chat_app(
         ));
     }
     check_prompt_size(&raw, state.limits.max_prompt_chars)?;
-    generate_app(state, &raw, args, generation_id, cancel)
+    let requested = overflow_arg(args)?;
+    generate_app(state, &raw, args, Some(requested), generation_id, cancel)
 }
 
 fn call_complete_app(
@@ -682,7 +829,7 @@ fn call_complete_app(
     args: &Value,
     generation_id: &str,
     cancel: Arc<AtomicBool>,
-) -> std::result::Result<String, String> {
+) -> ToolOutcome {
     let prompt_text = args
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -699,22 +846,44 @@ fn call_complete_app(
         tool_call_id: None,
         name: None,
     }];
-    generate_app(state, &messages, args, generation_id, cancel)
+    generate_app(state, &messages, args, None, generation_id, cancel)
 }
 
 /// One cancellable engine operation for either MCP tool. Register only after the engine
 /// lock is held, so cancelling a queued call cannot replace the active generation's flag.
+/// `overflow` is `Some(request field)` for `chat`, which follows the server's overflow
+/// default; `complete` (`None`) has no history to compress or drop.
 fn generate_app(
     state: &AppState,
     messages: &[ChatMessage],
     args: &Value,
+    overflow: Option<Option<Overflow>>,
     generation_id: &str,
     cancel: Arc<AtomicBool>,
-) -> std::result::Result<String, String> {
-    let cfg = gen_cfg_from_args(args, state.limits.max_tokens);
+) -> ToolOutcome {
+    let mut cfg = gen_cfg_from_args(args, state.max_reply_tokens());
+    let backend = state.backend.blocking_read().clone();
     let mut engine = state.engine.blocking_lock();
     let _active = state.control.begin(generation_id, Arc::clone(&cancel));
+    let owned;
+    let messages = match overflow {
+        Some(requested) => {
+            let mode = state.control.overflow_for(requested, &backend);
+            let compress = crate::routes::server_settings_for(
+                state.control.compress_settings(),
+                mode,
+                state.control.n_ctx(),
+            );
+            owned = mcp_messages(&mut engine, messages, mode, &compress, &cfg, &|| {
+                cancel.load(Ordering::SeqCst)
+            })
+            .map_err(turn_error_text)?;
+            &owned[..]
+        }
+        None => messages,
+    };
     let prompt = messages_to_prompt(&engine.model().tokenizer, messages, &[], &ToolMode::None)?;
+    fit_to_room(&engine, &prompt.0, &mut cfg);
 
     let guard = state.metrics.begin_request();
     match engine.generate_prompt_cancellable(
@@ -728,7 +897,7 @@ fn generate_app(
                 o.prompt_tokens.len() as u64,
                 o.completion_tokens.len() as u64,
             );
-            Ok(o.text.trim().to_owned())
+            Ok((o.text.trim().to_owned(), o.finish_reason))
         }
         Err(e) => {
             guard.fail();
@@ -802,5 +971,254 @@ mod tests {
         );
         let result = resp.result.unwrap();
         assert_eq!(result["messages"][0]["content"]["text"], "hello");
+    }
+}
+
+#[cfg(test)]
+mod tests_0_1_2 {
+    use super::*;
+
+    fn msgs(contents: &[&str]) -> Vec<ChatMessage> {
+        contents
+            .iter()
+            .map(|c| ChatMessage {
+                role: "user".into(),
+                content: Some((*c).to_owned()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_prompt_cap_counts_utf8_bytes_and_says_so() {
+        // `complete` checks the prompt string's byte length.
+        assert!(check_prompt_len("ééééé".len(), 10).is_ok());
+        assert_eq!(
+            check_prompt_len("éééééé".len(), 10).unwrap_err(),
+            "prompt too large (12 bytes, max 10)"
+        );
+        // `chat` sums message bytes: 5 + 6 = 11 bytes, 8 characters.
+        assert!(check_prompt_size(&msgs(&["ééééé"]), 10).is_ok());
+        assert_eq!(
+            check_prompt_size(&msgs(&["abcde", "日本"]), 10).unwrap_err(),
+            "prompt too large (11 bytes, max 10)"
+        );
+    }
+
+    #[test]
+    fn tool_result_marks_finish_reason_and_keeps_errors_unmarked() {
+        for (finish, want) in [
+            (FinishReason::Stop, "stop"),
+            (FinishReason::Length, "length"),
+            (FinishReason::Cancelled, "cancelled"),
+        ] {
+            let resp =
+                serde_json::to_value(tool_result(Some(json!(7)), Ok(("partial".into(), finish))))
+                    .unwrap();
+            let result = &resp["result"];
+            assert_eq!(result["isError"], false, "{resp}");
+            assert_eq!(result["content"][0]["text"], "partial", "{resp}");
+            assert_eq!(result["_meta"]["artificer/finish_reason"], want, "{resp}");
+        }
+        let resp = serde_json::to_value(tool_result(Some(json!(8)), Err("boom".into()))).unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(resp["result"].get("_meta").is_none(), "{resp}");
+    }
+}
+
+/// 0.1.2: the `chat` tool's `overflow` argument and the reply cap in `tools/list`.
+#[cfg(test)]
+mod pr2_tests {
+    use super::*;
+
+    #[test]
+    fn tools_list_carries_the_overflow_enum_and_the_reply_cap() {
+        let v = tools_list_for(Some(512));
+        let tools = v["tools"].as_array().unwrap();
+        let chat = tools.iter().find(|t| t["name"] == "chat").unwrap();
+        let props = &chat["inputSchema"]["properties"];
+        assert_eq!(
+            props["overflow"]["enum"],
+            json!(["compress", "drop", "error"])
+        );
+        for t in tools {
+            let m = &t["inputSchema"]["properties"]["max_tokens"];
+            assert_eq!(m["maximum"], 512, "{t}");
+            assert_eq!(
+                m["description"],
+                "Max new tokens (default 1024, max 512 for this model)"
+            );
+        }
+        let complete = tools.iter().find(|t| t["name"] == "complete").unwrap();
+        assert!(complete["inputSchema"]["properties"]
+            .get("overflow")
+            .is_none());
+        // Without a known cap the schema has no maximum.
+        let v = tools_list_for(None);
+        assert!(v["tools"][0]["inputSchema"]["properties"]["max_tokens"]
+            .get("maximum")
+            .is_none());
+    }
+
+    #[test]
+    fn the_overflow_argument_is_parsed_like_the_request_field() {
+        assert_eq!(overflow_arg(&json!({})), Ok(None));
+        assert_eq!(overflow_arg(&json!({"overflow": null})), Ok(None));
+        assert_eq!(
+            overflow_arg(&json!({"overflow": "error"})),
+            Ok(Some(Overflow::Error))
+        );
+        assert!(overflow_arg(&json!({"overflow": "trim"})).is_err());
+        assert!(overflow_arg(&json!({"overflow": 1})).is_err());
+    }
+
+    #[test]
+    fn the_mcp_cap_clamps_max_tokens() {
+        assert_eq!(
+            gen_cfg_from_args(&json!({"max_tokens": 9000}), 300).max_tokens,
+            300
+        );
+        assert_eq!(gen_cfg_from_args(&json!({}), 300).max_tokens, 300);
+        assert_eq!(
+            gen_cfg_from_args(&json!({"max_tokens": 20}), 300).max_tokens,
+            20
+        );
+    }
+}
+
+/// stdio `complete` gets the reply cap and the room left, as
+/// HTTP `/mcp` does.
+#[cfg(test)]
+mod pr2_followup_tests {
+    use super::*;
+
+    #[test]
+    fn stdio_complete_is_held_to_the_reply_cap_and_the_room_left() {
+        let Some(p) = crate::test_common::test_model("tiny-vicuna-1b.q4_k_m.gguf") else {
+            return;
+        };
+        let mut s = McpState::from_engine(Engine::load(&p).unwrap(), "t".into());
+        s.configure(McpOptions {
+            overflow: None,
+            max_reply_tokens: None,
+        })
+        .unwrap();
+        let engine = s.engine.lock().unwrap();
+        let prompt_for = |text: &str| {
+            let m = vec![ChatMessage {
+                role: "user".into(),
+                content: Some(text.to_owned()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }];
+            messages_to_prompt(&engine.model().tokenizer, &m, &[], &ToolMode::None)
+                .unwrap()
+                .0
+        };
+        // Default cap: half of the 2,048 context.
+        let short = prompt_for("Say OK.");
+        let cfg = complete_config(&s, &engine, &short, &json!({"max_tokens": 9000}));
+        assert_eq!(cfg.max_tokens, 1024);
+        // A long prompt: the room it leaves.
+        let long = prompt_for(&"hello ".repeat(1500));
+        let n = long.encode(&engine.model().tokenizer, true).unwrap().len();
+        assert!(n > 1024 && n < 2048, "{n}");
+        let cfg = complete_config(&s, &engine, &long, &json!({"max_tokens": 9000}));
+        assert_eq!(cfg.max_tokens, 2048 - n);
+        drop(engine);
+        // --max-reply-tokens.
+        s.configure(McpOptions {
+            overflow: None,
+            max_reply_tokens: Some(64),
+        })
+        .unwrap();
+        let engine = s.engine.lock().unwrap();
+        let cfg = complete_config(&s, &engine, &short, &json!({"max_tokens": 9000}));
+        assert_eq!(cfg.max_tokens, 64);
+    }
+
+    #[test]
+    fn the_chat_overflow_description_names_the_small_context_default() {
+        assert!(OVERFLOW_ARG_DESCRIPTION.ends_with(
+            "Default: the server's --overflow, else compress on CUDA and drop on CPU (drop \
+             below a 4,096-token context)."
+        ));
+    }
+
+    fn call(s: &McpState, args: Value) -> Value {
+        let req: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "chat", "arguments": args}
+        }))
+        .unwrap();
+        serde_json::to_value(handle_rpc(s, req).unwrap()).unwrap()
+    }
+
+    fn pairs(n: usize, words: usize) -> Vec<Value> {
+        let mut v = vec![json!({"role": "system", "content": "You are terse."})];
+        for i in 0..n {
+            let w = |t: &str| {
+                (0..words)
+                    .map(|k| format!("{t}{i}w{k}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            v.push(json!({"role": "user", "content": w("u")}));
+            v.push(json!({"role": "assistant", "content": w("a")}));
+        }
+        v.push(json!({"role": "user", "content": "Say OK."}));
+        v
+    }
+
+    #[test]
+    fn stdio_chat_takes_the_overflow_paths() {
+        // stdio `artificer mcp` chat through `mcp_messages`: default drop over the
+        // trigger, error refusal, latest-too-long, a chat with no user turn, row 3.
+        let Some(p) = crate::test_common::test_model("tiny-vicuna-1b.q4_k_m.gguf") else {
+            return;
+        };
+        let mut s = McpState::from_engine(Engine::load(&p).unwrap(), "t".into());
+        s.configure(McpOptions {
+            overflow: None,
+            max_reply_tokens: None,
+        })
+        .unwrap();
+        let long = pairs(13, 100);
+        let r = call(
+            &s,
+            json!({"messages": long, "max_tokens": 2, "temperature": 0}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let r = call(
+            &s,
+            json!({"messages": long, "max_tokens": 2, "overflow": "error"}),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.starts_with("context_length_exceeded: the chat"), "{t}");
+        let huge = "hello ".repeat(9000);
+        let r = call(
+            &s,
+            json!({"messages": [{"role": "user", "content": huge}], "max_tokens": 2}),
+        );
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("the latest message is too long"), "{t}");
+        let r = call(
+            &s,
+            json!({"messages": [{"role": "system", "content": "Say OK."}], "max_tokens": 2}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let r = call(
+            &s,
+            json!({"messages": long, "max_tokens": 2, "overflow": "compress"}),
+        );
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            t.starts_with("compress needs a context of at least 4,096"),
+            "{t}"
+        );
     }
 }

@@ -1446,10 +1446,11 @@ extern "C" __global__ void ho_relu_sqr(float* __restrict__ x, int n) {
         x[i] = __fmul_rn(r, r);
     }
 }
-// ops::apply_rope (interleaved pairs) on `rows` rows (stride row_stride) at positions pos0 + r.
-// One thread per (row, head, pair).
+// ops::apply_rope_ff (interleaved pairs) on `rows` rows (stride row_stride) at positions pos0 + r.
+// `ff` = per-pair frequency factors (rope_freqs.weight, >= n_rot/2 floats) or NULL; with NULL the
+// arithmetic is exactly the factor-free RoPE (ops::apply_rope). One thread per (row, head, pair).
 extern "C" __global__ void ho_rope(float* __restrict__ x, int rows, int row_stride, int n_head, int head_dim,
-                                   int pos0, float freq_base, int n_rot) {
+                                   int pos0, float freq_base, int n_rot, const float* __restrict__ ff) {
     int pairs = (n_rot + 1) / 2;
     int total = rows * n_head * pairs;
     for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += gridDim.x * blockDim.x) {
@@ -1459,6 +1460,7 @@ extern "C" __global__ void ho_rope(float* __restrict__ x, int rows, int row_stri
         float e = __fdiv_rn((float)i, (float)n_rot);
         float freq = __fdiv_rn(1.0f, (float)pow((double)freq_base, (double)e));
         float val = __fmul_rn((float)(pos0 + r), freq);
+        if (ff != nullptr) val = __fdiv_rn(val, ff[p]);
         float c = (float)cos((double)val), s = (float)sin((double)val);
         float* hp = x + (size_t)r * row_stride + (size_t)h * head_dim;
         float x0 = hp[i], x1 = hp[i + 1];

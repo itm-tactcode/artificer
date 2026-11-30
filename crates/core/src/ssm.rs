@@ -523,6 +523,170 @@ pub(crate) fn mamba2_mix_host(
     Ok(())
 }
 
+/// [`mamba2_mix_host`] for `rows` consecutive tokens of one SSM layer (batched CPU prefill).
+///
+/// Bit-identical to calling [`mamba2_mix_host`] once per row in order:
+/// - the causal conv runs as a block: a window of the stored `d_conv - 1` inputs followed by
+///   the block's `rows` inputs, and row `m` runs the same [`causal_conv1d_step`] on window rows
+///   `m .. m + d_conv - 1` (exactly the state the per-token shift would hold), so the rows are
+///   independent and spread over the matmul pool; the conv state ends as the last `d_conv - 1`
+///   inputs, as after the per-token shifts;
+/// - the selective scan stays sequential over rows (`h_t` depends on `h_{t-1}`), with the same
+///   per-row dt softplus, [`selective_scan_step`], SwiGLU and grouped RMSNorm.
+///
+/// `zx` row `m` is `zx[m * zx_stride ..]` (`[z | xBC | dt]`), `xbc_out` and `y` rows likewise;
+/// `window` is reusable workspace.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mamba2_mix_host_rows(
+    cache: &mut SsmCache,
+    layer_idx: usize,
+    cfg: &ModelConfig,
+    rows: usize,
+    zx: &[f32],
+    zx_stride: usize,
+    xbc_out: &mut [f32],
+    xbc_stride: usize,
+    y: &mut [f32],
+    y_stride: usize,
+    tmp: &mut [f32],
+    window: &mut Vec<f32>,
+    n_threads: usize,
+) -> Result<()> {
+    let ssm = cfg
+        .ssm
+        .ok_or_else(|| CoreError::Other("mamba2_mix_host_rows without SsmConfig".into()))?;
+    let slot = cache
+        .slot(layer_idx)
+        .ok_or_else(|| CoreError::Other(format!("layer {layer_idx} is not SSM")))?;
+    let d_inner = ssm.d_inner as usize;
+    let d_state = ssm.d_state as usize;
+    let n_head = ssm.n_head as usize;
+    let head_dim = ssm.head_dim() as usize;
+    let n_group = ssm.n_group as usize;
+    let d_conv = ssm.d_conv as usize;
+    let conv_dim = ssm.conv_dim() as usize;
+    let d_in = ssm.d_in_proj() as usize;
+    let rms_eps = cfg.rms_eps;
+    if rows == 0 {
+        return Ok(());
+    }
+    let last = rows - 1;
+    if zx_stride < d_in
+        || xbc_stride < conv_dim
+        || y_stride < d_inner
+        || zx.len() < last * zx_stride + d_in
+        || xbc_out.len() < last * xbc_stride + conv_dim
+        || y.len() < last * y_stride + d_inner
+        || tmp.len() < n_head
+        || d_conv == 0
+    {
+        return Err(CoreError::Shape(format!(
+            "ssm mix rows: rows={rows} zx {}/{zx_stride} xbc {}/{xbc_stride} y {}/{y_stride}",
+            zx.len(),
+            xbc_out.len(),
+            y.len()
+        )));
+    }
+
+    let SsmCache {
+        statics,
+        conv: conv_states,
+        ssm: ssm_states,
+        ..
+    } = cache;
+    let statics = &statics[slot];
+    let conv_state = &mut conv_states[slot];
+    let n_hist = d_conv - 1;
+
+    // 3) Causal conv as a block: window = [stored n_hist inputs | the block's inputs].
+    window.clear();
+    window.extend_from_slice(&conv_state[..n_hist * conv_dim]);
+    for m in 0..rows {
+        let o = m * zx_stride + d_inner;
+        window.extend_from_slice(&zx[o..o + conv_dim]);
+    }
+    {
+        let win: &[f32] = window;
+        let w_f32 = &statics.conv_w;
+        let bias = &statics.conv_b;
+        let dst = SyncRows(xbc_out.as_mut_ptr());
+        let conv_rows = |start: usize, len: usize| -> Result<()> {
+            for m in start..start + len {
+                let st = &win[m * conv_dim..(m + n_hist) * conv_dim];
+                let inp = &win[(m + n_hist) * conv_dim..(m + n_hist + 1) * conv_dim];
+                // SAFETY: rows `m` are disjoint across jobs and in bounds (checked above).
+                let out = unsafe { dst.row(m, xbc_stride, conv_dim) };
+                causal_conv1d_step(d_conv, conv_dim, w_f32, bias, st, inp, out);
+            }
+            Ok(())
+        };
+        crate::quant::parallel_items(rows, n_threads, &conv_rows)?;
+    }
+    // Conv state = the last n_hist inputs (what the per-token shifts leave).
+    let tail = window.len() - n_hist * conv_dim;
+    conv_state[..n_hist * conv_dim].copy_from_slice(&window[tail..]);
+
+    // 5..8) Per row, in order: dt softplus, one scan step, SwiGLU, grouped RMSNorm.
+    let ssm_state = &mut ssm_states[slot];
+    let heads_per_group = n_head / n_group;
+    let group_dim = d_inner / n_group;
+    for m in 0..rows {
+        let zr = &zx[m * zx_stride..m * zx_stride + d_in];
+        let (z, rest) = zr.split_at(d_inner);
+        let dt = &rest[conv_dim..conv_dim + n_head];
+        let xr = &xbc_out[m * xbc_stride..m * xbc_stride + conv_dim];
+        let (x_ssm, rest) = xr.split_at(d_inner);
+        let (b_all, c_all) = rest.split_at(n_group * d_state);
+        let dt_sp = &mut tmp[..n_head];
+        for h in 0..n_head {
+            dt_sp[h] = softplus(dt[h] + statics.dt_b[h]);
+        }
+        let yr = &mut y[m * y_stride..m * y_stride + d_inner];
+        selective_scan_step(
+            ssm_state,
+            x_ssm,
+            b_all,
+            c_all,
+            yr,
+            dt_sp,
+            &statics.a,
+            &statics.d,
+            n_head,
+            head_dim,
+            d_state,
+            heads_per_group,
+        );
+        swiglu_mul(z, yr);
+        let sn = &statics.norm;
+        for g in 0..n_group {
+            let base = g * group_dim;
+            grouped_rmsnorm_inplace(
+                &mut yr[base..base + group_dim],
+                &sn[base..base + group_dim],
+                rms_eps,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Row pointer for the parallel conv rows of [`mamba2_mix_host_rows`].
+#[derive(Clone, Copy)]
+struct SyncRows(*mut f32);
+// SAFETY: each job writes only its own rows; the farm joins before the borrow ends.
+unsafe impl Send for SyncRows {}
+// SAFETY: as above.
+unsafe impl Sync for SyncRows {}
+
+impl SyncRows {
+    /// # Safety
+    /// Row `m` must be in bounds and written by this caller only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, m: usize, stride: usize, len: usize) -> &mut [f32] {
+        std::slice::from_raw_parts_mut(self.0.add(m * stride), len)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Causal conv1d (depthwise) — d_conv==4 fast path with AVX
 // ---------------------------------------------------------------------------
@@ -1297,7 +1461,7 @@ fn scale_mul_fast(x: &mut [f32], w: &[f32], scale: f32) {
     }
 }
 
-fn add_inplace_fast(a: &mut [f32], b: &[f32]) {
+pub(crate) fn add_inplace_fast(a: &mut [f32], b: &[f32]) {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {

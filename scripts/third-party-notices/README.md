@@ -21,6 +21,6 @@ python3 scripts/third-party-notices/gen.py . THIRD-PARTY-NOTICES.md
   SPDX standard MPL-2.0 text. `SOURCES.tsv` records the URL, ref and sha256 of every file; `gen.py` checks the
   sha256s. `fetch_upstream.py NAME VERSION ...` (needs `gh`) adds or refreshes crate rows.
 
-Rules applied (Lawyer checklist, 2026-11-13): OR expressions (`A/B` is `A OR B`) name the license used; MIT without
+Rules applied: OR expressions (`A/B` is `A OR B`) name the license used; MIT without
 a copyright line anywhere gets `Copyright (c) <authors per Cargo.toml>`; MPL-2.0 crates get source links and the
 MPL-2.0 text once; each full license text is reproduced once.

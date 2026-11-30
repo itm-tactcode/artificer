@@ -123,9 +123,9 @@ def crate_dir(n, v):
     return None
 
 LIC_RE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT|AUTHORS)", re.I)
-# Attribution files: reproduced per crate, never classified or folded into a shared license text (Lawyer review item 15).
+# Attribution files: reproduced per crate, never classified or folded into a shared license text.
 ATTR_RE = re.compile(r"^(COPYRIGHT|AUTHORS|NOTICE)|THIRD[-_]PARTY", re.I)
-# License files below a crate's top level that the scan above does not see (Lawyer checklist 2026-11-14, items 2-3):
+# License files below a crate's top level that the scan above does not see:
 # rfd's second MIT notice and the Wayland protocols' COPYING. Their copyright lines join the crate's own.
 EXTRA_FILES = {
     ("rfd", "0.17.2"): ["src/backend/xdg_desktop_portal/window_identifier/LICENSE"],
@@ -167,7 +167,7 @@ for n, v in sorted(all_reg):
         rec["files"][f] = open(fp, encoding="utf-8", errors="replace").read()
     info[(n, v)] = rec
 
-# Upstream license files (Lawyer checklist 2026-11-13, item 3): fetched once at the version tag (or the published
+# Upstream license files: fetched once at the version tag (or the published
 # commit) and vendored with URL + sha256 in SOURCES.tsv. Merged into the crate's files, tagged with their URL.
 upstream_src = defaultdict(list)   # (name, version) -> [(file, url, ref, ref_kind)]
 upstream_meta = {}                 # non-crate rows (WebView2 SDK, SPDX texts)
@@ -190,7 +190,7 @@ for ln in open(os.path.join(upstream_dir, "SOURCES.tsv")):
         upstream_meta[(n, v, f)] = (url, data.decode("utf-8", errors="replace"))
 SPDX_TEXT = {f[:-4]: t for (n, v, f), (u, t) in upstream_meta.items() if n == "spdx"}
 SPDX_URL = {f[:-4]: u for (n, v, f), (u, t) in upstream_meta.items() if n == "spdx"}
-# Crates with no license file in the package or upstream: the standard SPDX text (Lawyer item 3).
+# Crates with no license file in the package or upstream: the standard SPDX text.
 for k, rec in info.items():
     if rec["dir"] and not rec["files"] and rec.get("license") in SPDX_TEXT:
         rec["files"][f"SPDX {rec['license']}"] = SPDX_TEXT[rec["license"]]
@@ -242,7 +242,7 @@ def copyright_lines(text):
             out.append(s)
     return out
 
-# Stated elections for OR-licensed crates (Lawyer review items 5 and 9). Others: see license_used().
+# Stated elections for OR-licensed crates. Others: see license_used().
 ELECT = {
     "brotli-decompressor": ("BSD-3-Clause", "elected from BSD-3-Clause OR MIT; the upstream LICENSE is BSD-3-Clause with the Dropbox copyright"),
     "r-efi": ("MIT", "elected from MIT OR Apache-2.0 OR LGPL-2.1-or-later; the LGPL text is not reproduced"),
@@ -251,7 +251,7 @@ ELECT = {
     "memchr": ("MIT", "elected from Unlicense OR MIT"),
     "wasi": ("Apache-2.0", "elected from Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; its LICENSE-MIT has no copyright line"),
 }
-# Copyright lines not found by the file scan, with where they come from (Lawyer review items 3, 6, 7).
+# Copyright lines not found by the file scan, with where they come from.
 OVERRIDE = {
     ("atomic-waker", "1.1.2"): ["Copyright (c) 2016 Alex Crichton", "Copyright (c) 2017 The Tokio Authors",
                                 "(from the crate's LICENSE-THIRD-PARTY: code derived from futures-rs)"],
@@ -271,9 +271,9 @@ NOTE_AFTER = {
                                 "Apache-2.0 OR MIT per Cargo.toml, texts from the Tauri repository at tag "
                                 "tauri-plugin-v2.7.2 (as for zmij, from upstream)"],
 }
-# MIT-only crates whose line must come from the vendored source; flagged if the source has none (Lawyer item 4).
+# MIT-only crates whose line must come from the vendored source; flagged if the source has none.
 FROM_SOURCE = {"zmij", "r-efi"}
-# Lawyer-approved attribution wording (2026-11-04) for crates whose source has no copyright notice. Used verbatim,
+# Approved attribution wording for crates whose source has no copyright notice. Used verbatim,
 # never rendered as a "Copyright (c)" line, and not flagged.
 ATTRIB_TEXT = {("zmij", "1.0.23"): "zmij 1.0.23, by David Tolnay (author per Cargo.toml `authors`; the upstream "
                "LICENSE-MIT carries no copyright notice). Used under the MIT License, full text in the License texts section."}
@@ -314,7 +314,7 @@ def license_used(name, expr, has_mit_line):
     return " AND ".join(used), "; ".join(notes), flag
 
 flags = []
-review = []   # resolved by a Lawyer rule but worth a look
+review = []   # resolved by a license rule but worth a look
 groups = defaultdict(list)
 texts = defaultdict(dict)  # lic -> hash -> (text, [crates])
 mit_copy = {}
@@ -335,7 +335,7 @@ for k in sorted(all_reg):
     if r["license"]:
         unusual = ids(r["license"]) - COMMON
         if norm_expr(r["license"]) == "MPL-2.0":
-            pass  # listed with source links in the MPL-2.0 section (Lawyer item 2)
+            pass  # listed with source links in the MPL-2.0 section
         elif COPYLEFT.search(r["license"]):
             alt = " OR " in norm_expr(r["license"])
             flags.append((crate, f"copyleft term in `{expr}`" + (" (permissive alternative offered via OR)" if alt else "")))
@@ -372,7 +372,7 @@ for k in sorted(all_reg):
         else:
             fb = ", ".join(r["authors"]) or "unknown"
             lines.append(f"Copyright (c) {fb} (from Cargo.toml `authors`; the vendored source has no copyright line)")
-            flags.append((crate, "MIT-only and no copyright line in the vendored source: attribution taken from Cargo.toml `authors`, needs counsel OK (Lawyer Q3)"))
+            flags.append((crate, "MIT-only and no copyright line in the vendored source: attribution taken from Cargo.toml `authors`, needs counsel OK"))
     has_mit = bool(mit_copy.get(crate))
     used, note, flag = license_used(k[0], norm_expr(r["license"]), has_mit or (k[0] in FROM_SOURCE and bool(lines)))
     if flag:
@@ -422,8 +422,8 @@ def scope(k):
     if not s: s.append("dev/other")
     return ",".join(s)
 
-# ggml / llama.cpp provenance (Founder: YES, 2026-11-04). Text exact as ruled. Copyright line verified against the local
-# llama.cpp checkout at 8642541b (LICENSE line 3). Files (Eng1 audit): adapted: crates/core/src/quant/q4k_repack.rs,
+# ggml / llama.cpp provenance. Text exact as ruled. Copyright line verified against the local
+# llama.cpp checkout at 8642541b (LICENSE line 3). Files: adapted: crates/core/src/quant/q4k_repack.rs,
 # q50_repack.rs, q50.rs, q6k.rs; spec/layout: q8k.rs, dequant.rs, backend/cuda_kernels.cu; method: forward/moe.rs.
 GGML_TEXT = ("Portions of Artificer's CPU quantization code (Q4_K×8 and Q5_0×4 weight repacking and SIMD quantized dot-product "
              "kernels) are adapted from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp), Copyright (c) 2023-2026 The ggml "
@@ -457,7 +457,7 @@ n_cli = sum(1 for k in all_reg if "cli:" in cli_targets.get(k, ""))
 n_desk = sum(1 for k in all_reg if "desktop:" in cli_targets.get(k, ""))
 mpl = sorted(k for k in all_reg if norm_expr(info[k]["license"]) == "MPL-2.0")
 w("# Third-party notices\n")
-w("> Covers every binary in the Artificer 0.1.1 release: the `artificer` command-line binary and the desktop app "
+w("> Covers every binary in the Artificer 0.1.2 release: the `artificer` command-line binary and the desktop app "
   "(`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by "
   "`scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for "
   "`artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and "
@@ -664,7 +664,7 @@ for lic in order:
         w(f"Used by: {', '.join('`'+u+'`' for u in users)}\n")
         w("```text\n" + text.strip().replace("```", "'''") + "\n```\n")
 
-# Coverage (Lawyer item 7): every shipped crate must appear in the per-crate table and in the crates-by-license tables.
+# Coverage: every shipped crate must appear in the per-crate table and in the crates-by-license tables.
 in_tables = {k for ks in groups.values() for k in ks}
 missing = sorted((all_reg - in_tables) | (all_reg - set(attrib)))
 w("## Coverage check\n")

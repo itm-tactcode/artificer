@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build desktop/icons/icon.ico and icon.icns from the locked Artificer app icons.
 
-Sources are desktop/icons/src/artificer-<n>.png: byte copies of the locked set in logo-final/app-icons/
-(16 / 32 / 48 are the locked pixel icons from logo-final/; 64 and up are renders of the 06 silhouette).
+Sources are desktop/icons/src/artificer-<n>.png: byte copies of the locked icon set.
+(16 / 32 / 48 are the locked pixel icons; 64 and up are renders of the 06 silhouette).
 Each PNG is stored in the container byte for byte: nothing is decoded, resized or re-encoded, so the
 output is deterministic and the small sizes are never derived from a larger one.
 

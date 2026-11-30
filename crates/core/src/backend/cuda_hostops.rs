@@ -16,7 +16,7 @@
 //! | `act` (SiLU·, GELU·, ReLU²) | `ho_glu`, `ho_relu_sqr` | `ops::{silu,gelu,relu_sqr}_inplace` + mul | ReLU² exact, SiLU/GELU ≤ 1 ulp |
 //! | `scale` | `ho_scale` | `ops::scale_inplace` | bit-identical |
 //! | `softcap` | `ho_softcap` | `ops::softcap_inplace` | ≤ 1 ulp |
-//! | `rope` | `ho_rope` | `ops::apply_rope` | ≤ 1 ulp (pow/cos/sin in f64) |
+//! | `rope`, `rope_ff` | `ho_rope` | `ops::apply_rope`, `ops::apply_rope_ff` | ≤ 1 ulp (pow/cos/sin in f64; factor divide `__fdiv_rn` = IEEE `/`) |
 //! | `embed` (F32/F16/BF16/Q4_0/Q5_0/Q8_0/Q4_K/Q6_K) | `ho_embed` | `quant::dequantize` (+ √d) | bit-identical |
 //! | `ssm_mix` (Mamba-2 conv+scan+gate+group-norm) | `ho_ssm_conv_tiled`, `ho_ssm_scan_tiled[_ns4]`, `ho_ssm_gate_norm_rows` (prefill); `ho_ssm_conv_rows`, `ho_ssm_scan_rows` (decode / `ARTIFICER_SSM_NAIVE=1`); `ho_ssm_conv`, `ho_ssm_scan`, `ho_ssm_gate_norm` (row loop) | `ssm::mamba2_mix_host` | ≤ ~1e-5 rel (reduction order); all device variants bit-identical to each other |
 //!
@@ -180,6 +180,40 @@ fn embed_table(cb: &CudaBackend, model: &LlamaModel) -> Result<Option<DevPtr>> {
         TensorType::F32,
         bytes.len() / 4,
     )?))
+}
+
+/// `ho_rope` launch shared by `rope` (`ff = NULL`) and `rope_ff` (resident factors).
+#[allow(clippy::too_many_arguments)]
+fn rope_launch(
+    cb: &CudaBackend,
+    x: DevPtr,
+    rows: usize,
+    row_stride: usize,
+    n_head: usize,
+    head_dim: usize,
+    pos0: usize,
+    freq_base: f32,
+    n_rot: usize,
+    ff: DevPtr,
+) -> Result<bool> {
+    let n_rot = n_rot.min(head_dim);
+    if rows == 0 || n_head == 0 || n_rot == 0 {
+        return Ok(true);
+    }
+    need(x, (rows - 1) * row_stride + n_head * head_dim, "rope x")?;
+    let total = rows * n_head * n_rot.div_ceil(2);
+    let args = LaunchArgs::new()
+        .ptr(x)
+        .i32(rows as i32)
+        .i32(row_stride as i32)
+        .i32(n_head as i32)
+        .i32(head_dim as i32)
+        .i32(pos0 as i32)
+        .f32(freq_base)
+        .i32(n_rot as i32)
+        .ptr(ff);
+    go(cb, "ho_rope", grid_for(total), BLOCK, args)?;
+    Ok(true)
 }
 
 impl DeviceHostOps for CudaHostOps {
@@ -352,23 +386,53 @@ impl DeviceHostOps for CudaHostOps {
         if !enabled() {
             return Ok(false);
         }
-        let n_rot = n_rot.min(head_dim);
-        if rows == 0 || n_head == 0 || n_rot == 0 {
-            return Ok(true);
+        rope_launch(
+            cb,
+            x,
+            rows,
+            row_stride,
+            n_head,
+            head_dim,
+            pos0,
+            freq_base,
+            n_rot,
+            DevPtr::NULL,
+        )
+    }
+
+    fn rope_ff(
+        &self,
+        cb: &CudaBackend,
+        model: &LlamaModel,
+        x: DevPtr,
+        rows: usize,
+        row_stride: usize,
+        n_head: usize,
+        head_dim: usize,
+        pos0: usize,
+        freq_base: f32,
+        n_rot: usize,
+        freq_factors: Option<&WeightTensor>,
+    ) -> Result<bool> {
+        if !enabled() {
+            return Ok(false);
         }
-        need(x, (rows - 1) * row_stride + n_head * head_dim, "rope x")?;
-        let total = rows * n_head * n_rot.div_ceil(2);
-        let args = LaunchArgs::new()
-            .ptr(x)
-            .i32(rows as i32)
-            .i32(row_stride as i32)
-            .i32(n_head as i32)
-            .i32(head_dim as i32)
-            .i32(pos0 as i32)
-            .f32(freq_base)
-            .i32(n_rot as i32);
-        go(cb, "ho_rope", grid_for(total), BLOCK, args)?;
-        Ok(true)
+        let ff = match freq_factors {
+            None => DevPtr::NULL,
+            Some(w) => {
+                // The kernel reads ff[p] for p < ceil(n_rot / 2); the loader guarantees an even
+                // n_rot and n_rot / 2 values, so anything shorter is declined (host path).
+                let pairs = n_rot.min(head_dim).div_ceil(2);
+                if w.n_elements() < pairs {
+                    return Ok(false);
+                }
+                // Uploaded once (dequant F32 = copy) and cached for the backend's lifetime.
+                cb.resident_f32(model, w)?
+            }
+        };
+        rope_launch(
+            cb, x, rows, row_stride, n_head, head_dim, pos0, freq_base, n_rot, ff,
+        )
     }
 
     fn embed(
@@ -2301,6 +2365,208 @@ mod tests {
             "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf",
             10,
             &[1, 1061, 4268, 2534, 1317, 4832, 1058],
+        );
+    }
+
+    // ---- RoPE frequency factors (rope_freqs.weight, Llama 3.x). New tests only. ----
+
+    /// Llama 3.2 style factors for `n_rot` (same formula as convert_hf_to_gguf.py `llama3`:
+    /// factor 32, low 1, high 4, original context 8192, base 500000).
+    fn llama3_factors(n_rot: usize) -> Vec<f32> {
+        let (base, factor, lo, hi, old) = (500_000.0f64, 32.0f64, 1.0f64, 4.0f64, 8192.0f64);
+        (0..n_rot / 2)
+            .map(|j| {
+                let freq = 1.0 / base.powf((2 * j) as f64 / n_rot as f64);
+                let wl = 2.0 * std::f64::consts::PI / freq;
+                if wl < old / hi {
+                    1.0
+                } else if wl > old / lo {
+                    factor as f32
+                } else {
+                    let smooth = (old / wl - lo) / (hi - lo);
+                    (1.0 / ((1.0 - smooth) / factor + smooth)) as f32
+                }
+            })
+            .collect()
+    }
+
+    /// `ho_rope` with a factor vector vs `ops::apply_rope_ff` (<= 1e-6 rel, same bar as the
+    /// factor-free RoPE), a NULL `ff` bit-identical to the factor-free launch, and all-ones
+    /// factors bit-identical to NULL (`x / 1.0f == x`).
+    #[test]
+    fn hostops_rope_freq_factors_match_host() {
+        let Some(cb) = dev() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let ops = &OPS;
+        let mut r = Lcg(29);
+        for &(n_head, head_dim, n_rot, pos0, base) in &[
+            // Llama-3.2-3B: 24 q heads / 8 kv heads, head_dim 128, base 500000.
+            (24usize, 128usize, 128usize, 0usize, 500_000.0f32),
+            (8, 128, 128, 4095, 500_000.0),
+            (24, 128, 128, 131_000, 500_000.0),
+            (4, 128, 64, 1000, 10_000.0),
+            (8, 16, 16, 7, 10_000.0),
+        ] {
+            let rows = 3;
+            let stride = n_head * head_dim + 8;
+            let x = r.vec(rows * stride, 4.0);
+            let ff = llama3_factors(n_rot);
+            let dff = up(&cb, &ff);
+            let ffp = dff.ptr().prefix(n_rot / 2);
+            let tag = format!("h{n_head} d{head_dim} rot{n_rot} pos{pos0}");
+
+            // factors vs host
+            let dx = up(&cb, &x);
+            assert!(rope_launch(
+                &cb,
+                dx.ptr(),
+                rows,
+                stride,
+                n_head,
+                head_dim,
+                pos0,
+                base,
+                n_rot,
+                ffp
+            )
+            .unwrap());
+            let got = down(&cb, dx.ptr(), rows * stride);
+            let mut want = x.clone();
+            for row in 0..rows {
+                let s = &mut want[row * stride..row * stride + n_head * head_dim];
+                crate::ops::apply_rope_ff(s, n_head, head_dim, pos0 + row, base, n_rot, Some(&ff));
+            }
+            let e = max_rel(&got, &want);
+            eprintln!("rope_ff {tag}: max rel err {e:.2e}");
+            assert!(e <= 1e-6, "rope_ff {tag}: rel err {e}");
+            for row in 0..rows {
+                let a = row * stride + n_head * head_dim;
+                assert_bits(&got[a..a + 8], &x[a..a + 8], &format!("rope_ff pad {tag}"));
+            }
+
+            // NULL ff == the factor-free hook, bit for bit
+            let (da, db) = (up(&cb, &x), up(&cb, &x));
+            assert!(ops
+                .rope(
+                    &cb,
+                    da.ptr(),
+                    rows,
+                    stride,
+                    n_head,
+                    head_dim,
+                    pos0,
+                    base,
+                    n_rot
+                )
+                .unwrap());
+            assert!(rope_launch(
+                &cb,
+                db.ptr(),
+                rows,
+                stride,
+                n_head,
+                head_dim,
+                pos0,
+                base,
+                n_rot,
+                DevPtr::NULL
+            )
+            .unwrap());
+            let (a, b) = (
+                down(&cb, da.ptr(), rows * stride),
+                down(&cb, db.ptr(), rows * stride),
+            );
+            assert_bits(&b, &a, &format!("rope NULL ff {tag}"));
+
+            // all-ones ff == NULL ff, bit for bit
+            let ones = up(&cb, &vec![1.0f32; n_rot / 2]);
+            let dc = up(&cb, &x);
+            assert!(rope_launch(
+                &cb,
+                dc.ptr(),
+                rows,
+                stride,
+                n_head,
+                head_dim,
+                pos0,
+                base,
+                n_rot,
+                ones.ptr().prefix(n_rot / 2)
+            )
+            .unwrap());
+            assert_bits(
+                &down(&cb, dc.ptr(), rows * stride),
+                &a,
+                &format!("rope ones {tag}"),
+            );
+        }
+        cb.sync().unwrap();
+    }
+
+    /// `rope_ff` through the real Llama-3.2-3B `rope_freqs.weight` (resident upload) vs the
+    /// host `apply_rope_ff` with the loaded f32 factors; `None` factors = the plain hook.
+    #[test]
+    fn hostops_rope_ff_llama32_tensor_matches_host() {
+        let Some(path) = model_path("Llama-3.2-3B-Instruct-Q4_K_M.gguf") else {
+            return;
+        };
+        let Some(cb) = dev() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let model = LlamaModel::load(&path).unwrap();
+        let ffw = model
+            .rope_freqs_tensor()
+            .expect("rope_freqs.weight")
+            .clone();
+        let ffh = model.rope_freq_factors().unwrap().to_vec();
+        let c = &model.config;
+        let (n_head, head_dim, n_rot) = (c.n_head as usize, c.head_dim as usize, c.n_rot as usize);
+        assert_eq!((n_head, c.n_head_kv, head_dim, n_rot), (24, 8, 128, 128));
+        let base = c.rope_freq_base;
+        let mut r = Lcg(41);
+        for &pos0 in &[0usize, 17, 2885, 100_000] {
+            let rows = 2;
+            let stride = n_head * head_dim;
+            let x = r.vec(rows * stride, 4.0);
+            let dx = up(&cb, &x);
+            let ops = &OPS;
+            assert!(ops
+                .rope_ff(
+                    &cb,
+                    &model,
+                    dx.ptr(),
+                    rows,
+                    stride,
+                    n_head,
+                    head_dim,
+                    pos0,
+                    base,
+                    n_rot,
+                    Some(&ffw)
+                )
+                .unwrap());
+            let got = down(&cb, dx.ptr(), rows * stride);
+            let mut want = x.clone();
+            for row in 0..rows {
+                let s = &mut want[row * stride..(row + 1) * stride];
+                crate::ops::apply_rope_ff(s, n_head, head_dim, pos0 + row, base, n_rot, Some(&ffh));
+            }
+            let e = max_rel(&got, &want);
+            eprintln!("rope_ff llama32 pos{pos0}: max rel err {e:.2e}");
+            assert!(e <= 1e-6, "rope_ff llama32 pos{pos0}: rel err {e}");
+        }
+        cb.sync().unwrap();
+    }
+
+    #[test]
+    fn hostops_e2e_llama32_rope_freqs_zero_host_fallback() {
+        e2e(
+            "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+            10,
+            &[128000, 791, 6864, 315, 9822, 374],
         );
     }
 }

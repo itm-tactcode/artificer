@@ -1,0 +1,17 @@
+/* Artificer 0.1.2 (P6). Existing tokens only: no new
+   colours or fonts. Loaded after chrome.css and empty-state.css. */
+
+/* P3: the state-4 line/detail/RETRY block as a card at the end of a transcript with turns.
+   The only new style of the states. */
+.empty-state.retry-card {
+  align-self: stretch;
+  max-width: none;
+  text-align: center;
+  padding: 0.9rem 1rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+.retry-card .empty-state-line { font-size: 0.9rem; }
+
+/* P5/P6: the keyed-server line uses the existing .health-hint; keep hidden meaning hidden. */
+.health-hint[hidden] { display: none; }

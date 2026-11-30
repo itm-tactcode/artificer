@@ -59,21 +59,97 @@ impl CpuFeatures {
             ..self
         }
     }
+
+    /// Same CPU capped at `level` (`ARTIFICER_SIMD`): `Avx2` reports AVX-512 (and VNNI) absent,
+    /// `Scalar` reports every SIMD feature absent. `Native` is the identity.
+    fn capped_at(self, level: SimdCap) -> Self {
+        match level {
+            SimdCap::Native => self,
+            SimdCap::Avx2 => CpuFeatures {
+                avx512f: false,
+                avx512_vnni: false,
+                ..self
+            },
+            SimdCap::Scalar => CpuFeatures {
+                avx2: false,
+                fma: false,
+                f16c: false,
+                avx512f: false,
+                avx512_vnni: false,
+            },
+        }
+    }
+
+    /// Name of the integer-dot kernel family this feature set selects: `"vnni"` (AVX-512 VNNI),
+    /// `"avx2"` (AVX2 + FMA + F16C) or `"scalar"`.
+    pub fn kernel_path(self) -> &'static str {
+        if self.avx512_vnni_avx2_fma_f16c() {
+            "vnni"
+        } else if self.avx2_fma_f16c() {
+            "avx2"
+        } else {
+            "scalar"
+        }
+    }
+}
+
+/// DEV/TEST-ONLY env var (never a user option): `ARTIFICER_SIMD=scalar` or `avx2` caps the kernel
+/// dispatch below what the CPU has, so the parity tests can run the scalar, AVX2 and AVX-512 VNNI
+/// paths on one machine (`native` or unset = everything detected). Read once, at first use.
+pub(crate) const SIMD_CAP_ENV: &str = "ARTIFICER_SIMD";
+
+/// Kernel dispatch cap parsed from [`SIMD_CAP_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdCap {
+    Native,
+    Avx2,
+    Scalar,
+}
+
+/// Parse an `ARTIFICER_SIMD` value (trimmed, case-insensitive). Unknown values are `Native`.
+pub(crate) fn simd_cap_from(v: Option<&str>) -> SimdCap {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("scalar") | Some("none") => SimdCap::Scalar,
+        Some("avx2") => SimdCap::Avx2,
+        _ => SimdCap::Native,
+    }
 }
 
 /// Runtime CPU features, detected once. Setting `ARTIFICER_DISABLE_FMA=1` (read once, at first use)
 /// reports FMA and F16C as absent, so every kernel that enables either falls back to its non-FMA
-/// or scalar path; it exists to test those fallbacks on a CPU that has FMA.
+/// or scalar path; it exists to test those fallbacks on a CPU that has FMA. `ARTIFICER_SIMD`
+/// ([`SIMD_CAP_ENV`], dev/test only) caps the detected set at AVX2 or scalar the same way.
 pub(crate) fn cpu_features() -> CpuFeatures {
     static FEAT: OnceLock<CpuFeatures> = OnceLock::new();
     *FEAT.get_or_init(|| {
         let feat = detect_cpu_features();
-        if std::env::var_os("ARTIFICER_DISABLE_FMA").is_some_and(|v| v == "1") {
+        let feat = if std::env::var_os("ARTIFICER_DISABLE_FMA").is_some_and(|v| v == "1") {
             feat.without_fma_f16c()
         } else {
             feat
+        };
+        let cap = std::env::var(SIMD_CAP_ENV).ok();
+        let feat = feat.capped_at(simd_cap_from(cap.as_deref()));
+        if let Some(v) = cap.as_deref().filter(|v| !v.trim().is_empty()) {
+            // Once per process, like the batched-prefill kill switch notice.
+            eprintln!(
+                "[artificer] {SIMD_CAP_ENV}={v} (testing only): CPU kernel path {}",
+                feat.kernel_path()
+            );
         }
+        feat
     })
+}
+
+/// Name of the integer-dot kernel family in use (`"vnni"`, `"avx2"` or `"scalar"`), after the
+/// `ARTIFICER_DISABLE_FMA` / `ARTIFICER_SIMD` test overrides.
+pub fn simd_kernel_path() -> &'static str {
+    cpu_features().kernel_path()
+}
+
+/// Kernel family the CPU itself supports (no overrides): what `ARTIFICER_SIMD=native` gives.
+pub fn simd_kernel_path_detected() -> &'static str {
+    detect_cpu_features().kernel_path()
 }
 
 fn detect_cpu_features() -> CpuFeatures {
@@ -555,6 +631,33 @@ mod tests {
         } else {
             assert_eq!(feat, detect_cpu_features());
         }
+    }
+
+    #[test]
+    fn simd_cap_parsing_and_capping() {
+        assert_eq!(simd_cap_from(None), SimdCap::Native);
+        for v in ["", "native", "vnni", "avx512", "bogus"] {
+            assert_eq!(simd_cap_from(Some(v)), SimdCap::Native, "{v:?}");
+        }
+        assert_eq!(simd_cap_from(Some(" AVX2 ")), SimdCap::Avx2);
+        assert_eq!(simd_cap_from(Some("scalar")), SimdCap::Scalar);
+        assert_eq!(simd_cap_from(Some("none")), SimdCap::Scalar);
+        let all = CpuFeatures {
+            avx2: true,
+            fma: true,
+            f16c: true,
+            avx512f: true,
+            avx512_vnni: true,
+        };
+        assert_eq!(all.kernel_path(), "vnni");
+        assert_eq!(all.capped_at(SimdCap::Native), all);
+        let a2 = all.capped_at(SimdCap::Avx2);
+        assert!(a2.avx2_fma_f16c() && !a2.avx512f && !a2.avx512_vnni);
+        assert_eq!(a2.kernel_path(), "avx2");
+        let sc = all.capped_at(SimdCap::Scalar);
+        assert!(!sc.avx2 && !sc.fma && !sc.f16c && !sc.avx512f && !sc.avx512_vnni);
+        assert_eq!(sc.kernel_path(), "scalar");
+        assert_eq!(SIMD_CAP_ENV, "ARTIFICER_SIMD");
     }
 
     #[test]

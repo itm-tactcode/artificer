@@ -268,7 +268,13 @@ impl ModelConfig {
             .unwrap_or(10_000.0) as f32;
 
         check_plain_rope(meta, p)?;
-        check_no_rope_freq_factors(model.tensors().iter().map(|t| t.name.as_str()))?;
+        check_rope_freq_factors(
+            &arch_s,
+            RopeType::for_arch(&arch_s),
+            n_rot,
+            head_dim,
+            model.tensors(),
+        )?;
 
         let moe = read_moe_config(meta, p, &arch_s)?;
 
@@ -520,6 +526,71 @@ pub(crate) fn check_no_rope_freq_factors<'a>(
                 ),
             });
         }
+    }
+    Ok(())
+}
+
+/// Name of the one RoPE frequency-factor tensor the engine implements (llama.cpp
+/// `LLM_TENSOR_ROPE_FREQS`, global, written by `convert_hf_to_gguf.py` for Llama 3.x
+/// `rope_scaling.rope_type = "llama3"`).
+pub const ROPE_FREQS_TENSOR: &str = "rope_freqs.weight";
+
+/// RoPE frequency-factor guard used at load (narrows [`check_no_rope_freq_factors`]).
+///
+/// Accepts exactly one case: a global `rope_freqs.weight` on a `llama` GGUF with NORM RoPE,
+/// stored as F32 with shape `[n_rot / 2]`, `n_rot` even and `<= head_dim`. That tensor is then
+/// applied by [`crate::ops::apply_rope_ff`] (CPU) and `ho_rope` (CUDA) as per-pair divisors
+/// of the RoPE angle, as llama.cpp does. Everything else that carries freq factors is still
+/// refused: LongRoPE `rope_factors_long/short`, per-block `blk.N.rope_freqs`, NEOX RoPE with
+/// factors, any other architecture with factors, and a wrong dtype or length.
+pub(crate) fn check_rope_freq_factors(
+    arch_str: &str,
+    rope_type: RopeType,
+    n_rot: u32,
+    head_dim: u32,
+    tensors: &[gguf::TensorInfo],
+) -> Result<()> {
+    // Every other factor tensor (LongRoPE, per-block) keeps the original refusal.
+    check_no_rope_freq_factors(
+        tensors
+            .iter()
+            .map(|t| t.name.as_str())
+            .filter(|&n| n != ROPE_FREQS_TENSOR),
+    )?;
+    let Some(t) = tensors.iter().find(|t| t.name == ROPE_FREQS_TENSOR) else {
+        return Ok(());
+    };
+    let refuse = |why: String| -> Result<()> {
+        Err(CoreError::BadMetadata {
+            key: ROPE_FREQS_TENSOR.to_owned(),
+            msg: format!(
+                "RoPE frequency factors are not supported here (tensor `{ROPE_FREQS_TENSOR}` is \
+                 present; {why}). Only Llama 3.x style factors are implemented: a global F32 \
+                 `{ROPE_FREQS_TENSOR}` of n_rot/2 values on a `llama` model with NORM RoPE. \
+                 Refusing to load rather than produce silently wrong output"
+            ),
+        })
+    };
+    if arch_str != "llama" {
+        return refuse(format!("architecture `{arch_str}` is not `llama`"));
+    }
+    if rope_type != RopeType::Norm {
+        return refuse(format!("RoPE type is {rope_type:?}, not Norm"));
+    }
+    if n_rot == 0 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+        return refuse(format!(
+            "rope dimension count {n_rot} must be even, non-zero and <= head_dim {head_dim}"
+        ));
+    }
+    if t.tensor_type != gguf::TensorType::F32 {
+        return refuse(format!("dtype is {}, expected F32", t.tensor_type));
+    }
+    let want = u64::from(n_rot / 2);
+    if t.shape.as_slice() != [want] {
+        return refuse(format!(
+            "shape is {:?}, expected [{want}] (n_rot / 2 with n_rot = {n_rot})",
+            t.shape
+        ));
     }
     Ok(())
 }
@@ -1213,5 +1284,169 @@ mod qwen2moe_config_tests {
             .filter(|(k, _)| *k != "qwen2moe.expert_count")
             .collect();
         assert!(ModelConfig::from_gguf(&gguf_from(&kv)).is_err());
+    }
+}
+
+/// `rope_freqs.weight` support (Llama 3.x). New tests only; the original guard test in
+/// `moe_rope_tests` still pins [`check_no_rope_freq_factors`] refusing every factor tensor.
+#[cfg(test)]
+mod rope_freqs_guard_tests {
+    use super::{check_plain_rope, check_rope_freq_factors, RopeType, ROPE_FREQS_TENSOR};
+    use gguf::{Metadata, MetadataValue, TensorInfo, TensorType};
+
+    fn t(name: &str, shape: &[u64], ty: TensorType) -> TensorInfo {
+        TensorInfo {
+            name: name.to_owned(),
+            shape: shape.to_vec(),
+            tensor_type: ty,
+            offset: 0,
+        }
+    }
+
+    /// Llama-3.2-3B-like tensor list: tied embeddings (no `output.weight`), global factors.
+    fn llama32(extra: &[TensorInfo]) -> Vec<TensorInfo> {
+        let mut v = vec![
+            t("token_embd.weight", &[3072, 128_256], TensorType::Q6_K),
+            t(ROPE_FREQS_TENSOR, &[64], TensorType::F32),
+            t("blk.0.attn_q.weight", &[3072, 3072], TensorType::Q4_K),
+            t("blk.0.attn_k.weight", &[3072, 1024], TensorType::Q4_K),
+            t("output_norm.weight", &[3072], TensorType::F32),
+        ];
+        v.extend_from_slice(extra);
+        v
+    }
+
+    fn refused(r: super::Result<()>, needle: &str) {
+        let e = r.expect_err("must refuse").to_string();
+        assert!(
+            e.contains("RoPE frequency factors are not supported"),
+            "{e}"
+        );
+        assert!(e.contains(needle), "{needle:?} not in {e}");
+    }
+
+    #[test]
+    fn rope_freqs_global_llama_norm_f32_accepted() {
+        check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &llama32(&[])).unwrap();
+        // Partial rotary is fine as long as the length is n_rot / 2.
+        let v = [t(ROPE_FREQS_TENSOR, &[16], TensorType::F32)];
+        check_rope_freq_factors("llama", RopeType::Norm, 32, 64, &v).unwrap();
+        // No factor tensor at all: plain models still load (any arch, any RoPE type).
+        let plain = [t("token_embd.weight", &[64, 32], TensorType::F32)];
+        check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &plain).unwrap();
+        check_rope_freq_factors("qwen2", RopeType::Neox, 128, 128, &plain).unwrap();
+        check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &[]).unwrap();
+    }
+
+    #[test]
+    fn rope_freqs_longrope_factors_refused() {
+        for bad in ["rope_factors_long.weight", "rope_factors_short.weight"] {
+            let v = llama32(&[t(bad, &[64], TensorType::F32)]);
+            refused(
+                check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &v),
+                bad,
+            );
+            // Also without the global rope_freqs alongside.
+            let v = [t(bad, &[48], TensorType::F32)];
+            refused(
+                check_rope_freq_factors("phi3", RopeType::Neox, 96, 96, &v),
+                bad,
+            );
+        }
+    }
+
+    #[test]
+    fn rope_freqs_per_block_refused() {
+        let v = llama32(&[t("blk.3.rope_freqs.weight", &[64], TensorType::F32)]);
+        refused(
+            check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &v),
+            "blk.3.rope_freqs.weight",
+        );
+        let v = [t("blk.0.rope_freqs.weight", &[64], TensorType::F32)];
+        refused(
+            check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &v),
+            "blk.0.rope_freqs.weight",
+        );
+    }
+
+    #[test]
+    fn rope_freqs_with_neox_refused() {
+        refused(
+            check_rope_freq_factors("llama", RopeType::Neox, 128, 128, &llama32(&[])),
+            "Neox",
+        );
+    }
+
+    #[test]
+    fn rope_freqs_on_non_llama_arch_refused() {
+        // Norm arches mapped to Architecture::Llama, NEOX arches and others alike.
+        for (arch, rt) in [
+            ("deci", RopeType::Norm),
+            ("llama4", RopeType::Norm),
+            ("internlm2", RopeType::Norm),
+            ("deepseek", RopeType::Norm),
+            ("qwen2", RopeType::Neox),
+            ("olmoe", RopeType::Neox),
+            ("phi3", RopeType::Neox),
+        ] {
+            refused(
+                check_rope_freq_factors(arch, rt, 128, 128, &llama32(&[])),
+                &format!("architecture `{arch}`"),
+            );
+        }
+    }
+
+    #[test]
+    fn rope_freqs_wrong_length_or_dtype_refused() {
+        for shape in [&[63u64][..], &[128], &[0], &[64, 1], &[32, 2]] {
+            let v = [t(ROPE_FREQS_TENSOR, shape, TensorType::F32)];
+            refused(
+                check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &v),
+                "expected [64]",
+            );
+        }
+        for ty in [TensorType::F16, TensorType::BF16, TensorType::Q8_0] {
+            let v = [t(ROPE_FREQS_TENSOR, &[64], ty)];
+            refused(
+                check_rope_freq_factors("llama", RopeType::Norm, 128, 128, &v),
+                "expected F32",
+            );
+        }
+        // n_rot odd, zero or wider than the head.
+        for (n_rot, head_dim) in [(127u32, 128u32), (0, 128), (256, 128)] {
+            let v = [t(
+                ROPE_FREQS_TENSOR,
+                &[u64::from(n_rot / 2)],
+                TensorType::F32,
+            )];
+            refused(
+                check_rope_freq_factors("llama", RopeType::Norm, n_rot, head_dim, &v),
+                "must be even",
+            );
+        }
+    }
+
+    /// Llama 3.x GGUFs from `convert_hf_to_gguf.py` carry no `rope.scaling.*` keys (llama3
+    /// scaling lives entirely in `rope_freqs.weight`), so the plain-RoPE metadata guard is
+    /// unchanged: Llama-3.2-like metadata passes, and a `llama3` scaling type (which llama.cpp
+    /// itself rejects as an unknown type) or a non-unit factor is still refused.
+    #[test]
+    fn llama32_rope_metadata_passes_plain_rope_guard_unchanged() {
+        use MetadataValue::*;
+        let mut m = Metadata::new();
+        m.insert("llama.rope.freq_base".into(), F32(500_000.0));
+        m.insert("llama.rope.dimension_count".into(), U32(128));
+        m.insert("llama.context_length".into(), U32(131_072));
+        check_plain_rope(&m, "llama").unwrap();
+
+        let mut m2 = m.clone();
+        m2.insert("llama.rope.scaling.type".into(), String("llama3".into()));
+        let e = check_plain_rope(&m2, "llama").unwrap_err().to_string();
+        assert!(e.contains("type = \"llama3\""), "{e}");
+
+        let mut m3 = m.clone();
+        m3.insert("llama.rope.scaling.factor".into(), F32(32.0));
+        let e = check_plain_rope(&m3, "llama").unwrap_err().to_string();
+        assert!(e.contains("factor = 32"), "{e}");
     }
 }

@@ -465,13 +465,32 @@ pub fn render_chat_prompt(
     messages: &[ChatMessage],
     add_generation_prompt: bool,
 ) -> Result<RenderedPrompt> {
+    render_chat_prompt_with(tokenizer, messages, add_generation_prompt, None)
+}
+
+/// [`render_chat_prompt`] with `enable_thinking` set in the Jinja context when `Some`.
+/// Templates that read it (Qwen3, Nemotron) then write their own think-on or think-off
+/// generation cue; templates that don't read it render the same bytes either way. `None`
+/// leaves the variable undefined, exactly as [`render_chat_prompt`] does.
+pub fn render_chat_prompt_with(
+    tokenizer: &Tokenizer,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+) -> Result<RenderedPrompt> {
     if messages.is_empty() {
         return Err(CoreError::Other("chat messages must not be empty".into()));
     }
 
     // Exact mode first; conservative (specials broken) if the markers don't pair up.
     for escape in [None, Some(tokenizer)] {
-        let marked = render_marked(tokenizer, messages, add_generation_prompt, escape);
+        let marked = render_marked(
+            tokenizer,
+            messages,
+            add_generation_prompt,
+            enable_thinking,
+            escape,
+        );
         let (marked, source, template_error) = marked?;
         if escape.is_some() || markers_balanced(&marked) {
             let mode = if escape.is_none() {
@@ -525,6 +544,7 @@ fn render_marked(
     tokenizer: &Tokenizer,
     messages: &[ChatMessage],
     add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
     escape: Option<&Tokenizer>,
 ) -> Result<(String, TemplateSource, Option<String>)> {
     let marked: Vec<MarkedMessage> = messages
@@ -538,7 +558,13 @@ fn render_marked(
 
     let mut template_error = None;
     if let Some(ref tmpl) = tokenizer.chat_template {
-        match render_jinja(tmpl, tokenizer, &marked, add_generation_prompt) {
+        match render_jinja(
+            tmpl,
+            tokenizer,
+            &marked,
+            add_generation_prompt,
+            enable_thinking,
+        ) {
             Ok(s) => return Ok((s, TemplateSource::GgufJinja, None)),
             Err(e) => {
                 // Loud: the GGUF ships a template we could not render, so the model
@@ -607,6 +633,7 @@ fn render_jinja(
     tokenizer: &Tokenizer,
     messages: &[MarkedMessage],
     add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
 ) -> Result<String> {
     let env = jinja_env(template)?;
 
@@ -624,13 +651,19 @@ fn render_jinja(
         .get_template("chat")
         .map_err(|e| CoreError::Tokenizer(format!("chat_template: {e}")))?;
 
+    let base = context! {
+        messages => msgs,
+        bos_token => tokenizer.bos_token_str(),
+        eos_token => tokenizer.eos_token_str(),
+        add_generation_prompt => add_generation_prompt,
+    };
+    // Unset stays undefined (not `none`), so `is defined` checks behave as before.
+    let ctx = match enable_thinking {
+        None => base,
+        Some(on) => context! { enable_thinking => on, ..base },
+    };
     let rendered = tmpl
-        .render(context! {
-            messages => msgs,
-            bos_token => tokenizer.bos_token_str(),
-            eos_token => tokenizer.eos_token_str(),
-            add_generation_prompt => add_generation_prompt,
-        })
+        .render(ctx)
         .map_err(|e| CoreError::Tokenizer(format!("chat_template render: {e}")))?;
 
     Ok(rendered)
@@ -733,6 +766,74 @@ mod tests {
             .copied()
             .filter(|id| specials.contains(id))
             .collect()
+    }
+
+    /// Generation cue of Qwen3's GGUF template (think-off only when the flag is false).
+    const QWEN3_CUE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}";
+    /// Generation cue of Nemotron-3-Nano's GGUF template (thinking defaults on).
+    const NEMOTRON_CUE: &str = "{%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{%- if add_generation_prompt %}{%- if enable_thinking %}{{- '<|im_start|>assistant\n<think>\n' }}{%- else %}{{- '<|im_start|>assistant\n<think></think>' }}{%- endif %}{%- endif %}";
+
+    #[test]
+    fn enable_thinking_false_renders_each_templates_own_think_off_cue() {
+        let msgs = [msg("system", "S"), msg("user", "U")];
+        let mut tok = bpe_tok();
+        tok.chat_template = Some(QWEN3_CUE.into());
+        let off = render_chat_prompt_with(&tok, &msgs, true, Some(false))
+            .unwrap()
+            .text();
+        assert!(
+            off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "{off:?}"
+        );
+        let unset = render_chat_prompt(&tok, &msgs, true).unwrap().text();
+        assert!(unset.ends_with("<|im_start|>assistant\n"), "{unset:?}");
+
+        tok.chat_template = Some(NEMOTRON_CUE.into());
+        let off = render_chat_prompt_with(&tok, &msgs, true, Some(false))
+            .unwrap()
+            .text();
+        assert!(
+            off.ends_with("<|im_start|>assistant\n<think></think>"),
+            "{off:?}"
+        );
+        let unset = render_chat_prompt(&tok, &msgs, true).unwrap().text();
+        assert!(
+            unset.ends_with("<|im_start|>assistant\n<think>\n"),
+            "{unset:?}"
+        );
+    }
+
+    #[test]
+    fn enable_thinking_unset_renders_exactly_like_render_chat_prompt() {
+        let msgs = [
+            msg("system", "S"),
+            msg("user", "U"),
+            msg("assistant", " A "),
+            msg("user", "V"),
+        ];
+        for tmpl in [Some(CHATML), Some(QWEN3_CUE), Some(NEMOTRON_CUE), None] {
+            let mut tok = if tmpl.is_some() { bpe_tok() } else { spm_tok() };
+            tok.chat_template = tmpl.map(Into::into);
+            for gen in [true, false] {
+                let a = render_chat_prompt(&tok, &msgs, gen).unwrap();
+                let b = render_chat_prompt_with(&tok, &msgs, gen, None).unwrap();
+                assert_eq!(a.text(), b.text());
+                assert_eq!(a.source(), b.source());
+            }
+        }
+    }
+
+    #[test]
+    fn enable_thinking_false_is_byte_identical_on_templates_without_the_flag() {
+        // ChatML (Llama/tiny-vicuna style templates don't read it) and the Vicuna fallback.
+        let msgs = [msg("system", "S"), msg("user", "U")];
+        for tmpl in [Some(CHATML), None] {
+            let mut tok = if tmpl.is_some() { bpe_tok() } else { spm_tok() };
+            tok.chat_template = tmpl.map(Into::into);
+            let a = render_chat_prompt(&tok, &msgs, true).unwrap();
+            let b = render_chat_prompt_with(&tok, &msgs, true, Some(false)).unwrap();
+            assert_eq!(a.text(), b.text());
+        }
     }
 
     #[test]

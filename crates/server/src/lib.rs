@@ -10,6 +10,7 @@
 //! Stdio MCP: [`serve_mcp_stdio`] / CLI `artificer mcp`.
 
 mod api_types;
+mod compress;
 mod config;
 mod error;
 #[cfg(test)]
@@ -22,6 +23,12 @@ mod security;
 #[cfg(test)]
 #[path = "../../runtime/tests/common/mod.rs"]
 mod test_common;
+#[cfg(test)]
+mod tests_0_1_2;
+#[cfg(test)]
+mod tests_overflow_pr2;
+#[cfg(test)]
+mod tests_pr7a;
 mod tools;
 
 use std::sync::Arc;
@@ -35,11 +42,27 @@ use tokio::sync::Mutex;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+/// `serve --overflow` / `mcp --overflow` and the request's `overflow` field.
+pub use compress::Overflow as OverflowMode;
 pub use config::{is_loopback_host, ApiKey, RequestLimits, ServerConfig};
 pub use error::{Result, ServerError};
-pub use mcp::{serve_stdio as serve_mcp_stdio, McpState};
+pub use mcp::{serve_stdio as serve_mcp_stdio, McpOptions, McpState};
 use metrics::ServerMetrics;
-use routes::{cancel_chat, chat_completions, health, list_models, load_model, AppState};
+use routes::{cancel_chat, chat_completions, health, list_models, load_model, skip_chat, AppState};
+
+/// The `host:port` string [`bind`] resolves. A bare IPv6 literal gets brackets (`::` becomes
+/// `[::]:port`, not the unparsable `:::port`), and `localhost` binds `127.0.0.1`, the default
+/// and the address the desktop app probes, instead of whichever address the resolver lists
+/// first (often `::1`). Everything else is `"{host}:{port}"` unchanged.
+pub fn bind_addr(host: &str, port: u16) -> String {
+    if host.eq_ignore_ascii_case("localhost") {
+        format!("127.0.0.1:{port}")
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
 
 /// Bind `host:port` for the HTTP server, before any model is loaded.
 ///
@@ -51,7 +74,7 @@ use routes::{cancel_chat, chat_completions, health, list_models, load_model, App
 /// Safe to call from any thread, including from inside another tokio runtime: the bind runs on
 /// a short-lived helper thread with its own current-thread runtime.
 pub fn bind(host: &str, port: u16) -> std::io::Result<std::net::TcpListener> {
-    let addr = format!("{host}:{port}");
+    let addr = bind_addr(host, port);
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -74,7 +97,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
     cfg.check_bind_security()
         .map_err(ServerError::InsecureBind)?;
     let listener = bind(&cfg.host, cfg.port).map_err(|source| ServerError::Bind {
-        addr: format!("{}:{}", cfg.host, cfg.port),
+        addr: bind_addr(&cfg.host, cfg.port),
         source,
     })?;
     serve_with_listener(listener, cfg, std::future::pending::<()>()).await
@@ -103,7 +126,7 @@ where
             cfg.host
         );
     }
-    if cfg.permissive_cors && !cfg.is_loopback_bind() {
+    if cfg.permissive_cors && !cfg.is_loopback_host() {
         tracing::warn!("permissive CORS enabled on non-loopback bind");
     }
     listener.set_nonblocking(true)?;
@@ -161,13 +184,43 @@ where
         template_opens_think = control.template_opens_think(),
         "chat template probed"
     );
+    // The overflow and reply-cap flags are checked against the context the model actually
+    // got (after auto-ctx) and the backend in use (0.1.2).
+    let defaults = compress::CompressSettings::default();
+    let serve_settings = routes::ServeSettings {
+        overflow: cfg.overflow_default,
+        max_reply_tokens: cfg.max_reply_tokens,
+        compress: compress::CompressSettings {
+            compress_at: cfg.compress_at.unwrap_or(defaults.compress_at),
+            summary_target: cfg.summary_target.unwrap_or(defaults.summary_target),
+        },
+        compress_at_set: cfg.compress_at.is_some(),
+        summary_target_set: cfg.summary_target.is_some(),
+    };
+    routes::check_serve_settings(&serve_settings, &backend, control.n_ctx())
+        .map_err(ServerError::Other)?;
+    control.configure(serve_settings);
+    let mut limits = cfg.limits.clone();
+    limits.max_tokens = control.max_reply_tokens();
+    tracing::info!(
+        "overflow: {} ({}), max reply tokens: {}, compress_at: {:.2}, summary_target: {:.2}",
+        control.overflow_for(None, &backend).as_str(),
+        if cfg.overflow_default.is_some() {
+            "--overflow".to_owned()
+        } else {
+            format!("default for {}", backend.active)
+        },
+        limits.max_tokens,
+        serve_settings.compress.compress_at,
+        serve_settings.compress.summary_target,
+    );
     let state = Arc::new(AppState {
         control,
         backend: tokio::sync::RwLock::new(backend),
         engine: Mutex::new(engine),
         model_id: tokio::sync::RwLock::new(cfg.model_id.clone()),
         load_opts,
-        limits: cfg.limits.clone(),
+        limits,
         metrics: ServerMetrics::default(),
     });
 
@@ -177,6 +230,7 @@ where
         .route("/v1/models/load", post(load_model))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/chat/cancel", post(cancel_chat))
+        .route("/v1/chat/skip", post(skip_chat))
         .route("/mcp", post(mcp::mcp_http))
         .layer(DefaultBodyLimit::max(cfg.limits.max_body_bytes));
     let mut app = security::apply(routes, security)
@@ -192,18 +246,15 @@ where
         );
     }
 
-    // The configured address, as before; with port 0 the OS-assigned one.
-    let addr = if cfg.port == 0 {
-        local.to_string()
-    } else {
-        format!("{}:{}", cfg.host, cfg.port)
-    };
+    // The address actually bound (OS-assigned port for port 0, 127.0.0.1 for `localhost`).
+    let addr = local.to_string();
     tracing::info!("OpenAI-compatible server listening on http://{addr}");
     tracing::info!("  GET  /health");
     tracing::info!("  GET  /v1/models");
     tracing::info!("  POST /v1/models/load");
     tracing::info!("  POST /v1/chat/completions  (tools / tool_calls supported)");
     tracing::info!("  POST /v1/chat/cancel       (stop the in-flight completion)");
+    tracing::info!("  POST /v1/chat/skip         (skip compressing; never stops a reply)");
     tracing::info!("  POST /mcp                  (MCP JSON-RPC)");
 
     axum::serve(listener, app)
@@ -237,11 +288,22 @@ where
     rt.block_on(serve_with_listener(listener, cfg, shutdown))
 }
 
-/// Load model and run MCP over stdio (blocking). Used by `artificer mcp`.
+/// Load model and run MCP over stdio (blocking), with the default overflow and reply cap.
 pub fn serve_mcp_stdio_blocking(
     model_path: impl AsRef<std::path::Path>,
     model_id: impl Into<String>,
     load_opts: artificer_runtime::EngineLoadOptions,
+) -> Result<()> {
+    serve_mcp_stdio_blocking_with(model_path, model_id, load_opts, McpOptions::default())
+}
+
+/// [`serve_mcp_stdio_blocking`] with the `artificer mcp` flags (`--overflow`,
+/// `--max-reply-tokens`), checked against the loaded model before serving.
+pub fn serve_mcp_stdio_blocking_with(
+    model_path: impl AsRef<std::path::Path>,
+    model_id: impl Into<String>,
+    load_opts: artificer_runtime::EngineLoadOptions,
+    opts: McpOptions,
 ) -> Result<()> {
     let model_path = model_path.as_ref();
     tracing::info!("loading model {} for MCP ...", model_path.display());
@@ -258,7 +320,8 @@ pub fn serve_mcp_stdio_blocking(
         engine.model().config.n_embd,
         engine.model().config.n_ctx
     );
-    let state = McpState::from_engine(engine, model_id.into());
+    let mut state = McpState::from_engine(engine, model_id.into());
+    state.configure(opts).map_err(ServerError::Other)?;
     serve_mcp_stdio(state)
 }
 
@@ -368,5 +431,56 @@ mod tests {
         server.join().unwrap().unwrap();
         // The port is free again.
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod bind_addr_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn bind_addr_brackets_ipv6_and_maps_localhost() {
+        for (host, want) in [
+            ("::", "[::]:8080"),
+            ("[::]", "[::]:8080"),
+            ("::1", "[::1]:8080"),
+            ("[::1]", "[::1]:8080"),
+            ("fe80::1", "[fe80::1]:8080"),
+            ("127.0.0.1", "127.0.0.1:8080"),
+            ("127.0.0.2", "127.0.0.2:8080"),
+            ("0.0.0.0", "0.0.0.0:8080"),
+            ("localhost", "127.0.0.1:8080"),
+            ("box.lan", "box.lan:8080"),
+        ] {
+            assert_eq!(bind_addr(host, 8080), want, "{host}");
+        }
+        for host in ["::", "[::]", "::1", "[::1]", "fe80::1"] {
+            let addr = bind_addr(host, 8080);
+            assert!(addr.parse::<SocketAddr>().is_ok(), "{host}: {addr}");
+        }
+    }
+
+    #[test]
+    fn bind_localhost_listens_on_ipv4_loopback() {
+        let listener = bind("localhost", 0).unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn bind_bare_ipv6_loopback() {
+        for host in ["::1", "[::1]"] {
+            match bind(host, 0) {
+                Ok(listener) => assert!(listener.local_addr().unwrap().is_ipv6(), "{host}"),
+                // A runner without IPv6 can't bind ::1 at all; the format test above still ran.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                    eprintln!("skipping {host}: no IPv6 loopback ({e})");
+                }
+                Err(e) => panic!("{host}: {e}"),
+            }
+        }
     }
 }

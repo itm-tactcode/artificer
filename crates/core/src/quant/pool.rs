@@ -55,6 +55,11 @@ enum JobKind {
         y: *const BlockQ80Ggml,
         y_len: usize,
     },
+    /// Type-erased range task (`parallel_rows_multi` / `parallel_items`): runs `f(row_base,
+    /// n_rows)`, which writes its own disjoint outputs. `weight` / `out` are unused (null).
+    Range {
+        f: *const RangeFn<'static>,
+    },
     /// Test-only job: sleeps, fills its rows with 1.0, then bumps `done`.
     #[cfg(test)]
     TestSleep {
@@ -65,6 +70,9 @@ enum JobKind {
     #[cfg(test)]
     TestPanic,
 }
+
+/// A range task for [`JobKind::Range`]: `f(start, len)` over a disjoint slice of the work.
+pub(crate) type RangeFn<'a> = dyn Fn(usize, usize) -> Result<()> + Sync + 'a;
 
 struct Job {
     weight: *const u8,
@@ -168,6 +176,24 @@ fn worker_loop(state: &'static PoolState) {
 }
 
 fn run_job(job: Job) {
+    if let JobKind::Range { f } = &job.kind {
+        // SAFETY: `parallel_rows_multi` / `parallel_items` keep the closure (and everything it
+        // borrows) alive until `remaining` reaches 0; the closure only touches its own range.
+        let f = unsafe { &**f };
+        if let Err(e) = f(job.row_base, job.n_rows) {
+            // SAFETY: `error` points at the submitter's mutex, which outlives the job.
+            if let Ok(mut g) = unsafe { (*job.error).lock() } {
+                if g.is_none() {
+                    *g = Some(e);
+                }
+            }
+        }
+        // SAFETY: as at the end of this function: the submitter polls `remaining` until 0.
+        unsafe {
+            (*job.remaining).fetch_sub(1, Ordering::Release);
+        }
+        return;
+    }
     // SAFETY: the submitter keeps the job's buffers alive and leaves this row range alone until
     // `remaining` reaches 0; `weight` is the full weight slice.
     let weight = unsafe { std::slice::from_raw_parts(job.weight, job.weight_len) };
@@ -308,6 +334,8 @@ fn run_job(job: Job) {
                 }
             }
         }
+        // Handled (and returned) at the top of this function.
+        JobKind::Range { .. } => {}
         #[cfg(test)]
         JobKind::TestSleep { delay_ms, done } => {
             thread::sleep(std::time::Duration::from_millis(delay_ms));
@@ -338,6 +366,125 @@ impl Drop for WaitForJobs<'_> {
     }
 }
 
+/// Rows per job for `parallel_rows` (and [`parallel_rows_multi`], which must split exactly the
+/// same way: the Q5_0 / Q5_0×4 / Q8_0 multi-row kernels group rows from each job's start, so
+/// the split decides which kernel computes a row). `n_threads` is already capped at the pool.
+fn farm_chunk(k: usize, n: usize, n_threads: usize) -> usize {
+    // Tighter tiles for fat-K (ssm_out / Q6 ffn_down) and large-N Q5/Q8
+    // (ssm_in n=17504, ffn_up n=12544, LM head): more jobs than workers so
+    // weight-row working sets stay L2-friendly and steal is smoother.
+    let mut chunk = n.div_ceil(n_threads);
+    let fat_k = k >= 6144 && chunk > 96;
+    let fat_n = n >= 8192 && chunk > 128;
+    if fat_k || fat_n {
+        // 4× jobs for fat-N Q5 (ssm_in/ffn_up) keeps weight tiles L2-resident;
+        // fat-K stays 2× (Q4/Q6) — finer than that was noisy in benchmarks.
+        let mul = if fat_n { 4 } else { 2 };
+        let n_jobs = n_threads.saturating_mul(mul).max(1);
+        chunk = n.div_ceil(n_jobs);
+        chunk = chunk.max(if fat_k { 48 } else { 32 });
+        // Keep Q5×4 interleave tiles aligned (harmless for other kinds).
+        if fat_n {
+            chunk = (chunk + 3) & !3usize;
+        }
+    }
+    chunk
+}
+
+/// Queue `starts` (each `(start, len)`) as [`JobKind::Range`] jobs running `f`, run
+/// `local` on this thread, then wait for every job. Shared tail of the two range farms below.
+fn farm_ranges(
+    f: &RangeFn<'_>,
+    starts: impl Iterator<Item = (usize, usize)>,
+    local: (usize, usize),
+) -> Result<()> {
+    let pool = global_pool();
+    let remaining = AtomicUsize::new(0);
+    let error: Mutex<Option<CoreError>> = Mutex::new(None);
+    // SAFETY (lifetime erasure): the pointer is only dereferenced by jobs, and `WaitForJobs`
+    // below keeps this frame (and so `f` and its borrows) alive until every job has finished,
+    // on normal return, error or unwinding.
+    let f_ptr: *const RangeFn<'static> = unsafe {
+        std::mem::transmute::<*const RangeFn<'_>, *const RangeFn<'static>>(f as *const _)
+    };
+    let jobs: Vec<Job> = starts
+        .map(|(start, len)| Job {
+            weight: std::ptr::null(),
+            weight_len: 0,
+            k: 0,
+            kind: JobKind::Range { f: f_ptr },
+            out: std::ptr::null_mut(),
+            row_base: start,
+            n_rows: len,
+            remaining: &remaining,
+            error: &error,
+        })
+        .collect();
+    remaining.store(jobs.len(), Ordering::Release);
+    if !jobs.is_empty() {
+        {
+            let mut guard = pool.state.jobs.lock().unwrap();
+            guard.extend(jobs);
+        }
+        pool.state.cv.notify_all();
+    }
+    // Declared after `remaining` and `error`, so it drops (and waits) before they do.
+    let wait = WaitForJobs(&remaining);
+    let local = f(local.0, local.1);
+    drop(wait);
+    local?;
+    if let Some(e) = error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Multi-row matmul farm: runs `f(row_base, n_rows)` over the output rows `0..n` of a weight
+/// with input width `k`, split into exactly the jobs `parallel_rows` would use for the same
+/// `k`, `n` and `n_threads` (so every row is computed by the same kernel as in `matmul_vec`).
+/// `f` writes its own outputs (all activation rows for its weight rows).
+pub(crate) fn parallel_rows_multi(
+    k: usize,
+    n: usize,
+    n_threads: usize,
+    f: &RangeFn<'_>,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    if n_threads <= 1 || n < 64 {
+        return f(0, n);
+    }
+    let pool = global_pool();
+    let n_threads = n_threads.min(n).min(pool.n_workers.max(1));
+    let chunk = farm_chunk(k, n, n_threads);
+    let local_n = chunk.min(n);
+    let starts = (local_n..n)
+        .step_by(chunk)
+        .map(move |s| (s, (s + chunk).min(n) - s));
+    farm_ranges(f, starts, (0, local_n))
+}
+
+/// Even split of `n` independent items over up to `n_threads` threads of the matmul pool
+/// (this thread takes the first share): `f(start, len)` per share. Unlike the matmul farms
+/// there is no small-`n` cutoff, so 2..64 prompt rows still spread across threads.
+pub(crate) fn parallel_items(n: usize, n_threads: usize, f: &RangeFn<'_>) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let pool = global_pool();
+    let n_threads = n_threads.min(n).min(pool.n_workers.max(1)).max(1);
+    if n_threads == 1 {
+        return f(0, n);
+    }
+    let chunk = n.div_ceil(n_threads);
+    let local_n = chunk.min(n);
+    let starts = (local_n..n)
+        .step_by(chunk)
+        .map(move |s| (s, (s + chunk).min(n) - s));
+    farm_ranges(f, starts, (0, local_n))
+}
+
 fn parallel_rows(
     k: usize,
     out: &mut [f32],
@@ -361,24 +508,7 @@ fn parallel_rows(
     }
     let pool = global_pool();
     let n_threads = n_threads.min(n).min(pool.n_workers.max(1));
-    // Tighter tiles for fat-K (ssm_out / Q6 ffn_down) and large-N Q5/Q8
-    // (ssm_in n=17504, ffn_up n=12544, LM head): more jobs than workers so
-    // weight-row working sets stay L2-friendly and steal is smoother.
-    let mut chunk = n.div_ceil(n_threads);
-    let fat_k = k >= 6144 && chunk > 96;
-    let fat_n = n >= 8192 && chunk > 128;
-    if fat_k || fat_n {
-        // 4× jobs for fat-N Q5 (ssm_in/ffn_up) keeps weight tiles L2-resident;
-        // fat-K stays 2× (Q4/Q6) — finer than that was noisy in benchmarks.
-        let mul = if fat_n { 4 } else { 2 };
-        let n_jobs = n_threads.saturating_mul(mul).max(1);
-        chunk = n.div_ceil(n_jobs);
-        chunk = chunk.max(if fat_k { 48 } else { 32 });
-        // Keep Q5×4 interleave tiles aligned (harmless for other kinds).
-        if fat_n {
-            chunk = (chunk + 3) & !3usize;
-        }
-    }
+    let chunk = farm_chunk(k, n, n_threads);
 
     let remaining = AtomicUsize::new(0);
     let error: Mutex<Option<CoreError>> = Mutex::new(None);

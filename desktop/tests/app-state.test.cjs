@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// View states of the first-launch empty state (design addendum empty-state-r1/SPEC.md).
+// View states of the first-launch empty state.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const s = require("../dist/app-state.js");

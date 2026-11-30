@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+mod bearer;
+
 /// Default Artificer serve base URL. `GET /` on that server is 404 by design.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";
 
@@ -154,6 +156,25 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     pub stream: bool,
+    /// Artificer 0.1.2: `"compress"` or `"drop"` when the history passes 80% of the
+    /// context. Not sent when `None` (the server then behaves as before 0.1.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<String>,
+    /// The summary from an earlier `artificer_compressed`, sent with the turns after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_summary: Option<String>,
+    /// The user's summary-budget override (at least 128; needs `overflow`). The server
+    /// uses `min(summary_budget, round(0.20 * n_ctx), room_left)`. Not sent when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_budget: Option<u32>,
+    /// Artificer 0.1.2: the trigger as a share of the context (0.50 to 0.90). Overrides the
+    /// server's `--compress-at` for this request; needs `overflow`. Not sent when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compress_at: Option<f64>,
+    /// Artificer 0.1.2: the summary ceiling as a share of the context (0.05 to 0.30).
+    /// Overrides the server's `--summary-target`; only sent with `overflow: "compress"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_target: Option<f64>,
 }
 
 impl ChatCompletionRequest {
@@ -169,6 +190,11 @@ impl ChatCompletionRequest {
             max_tokens: Some(max_tokens),
             temperature: None,
             stream: false,
+            overflow: None,
+            history_summary: None,
+            summary_budget: None,
+            compress_at: None,
+            summary_target: None,
         }
     }
 }
@@ -218,6 +244,122 @@ pub struct ChatCompletionResponse {
     pub connection_dropped: bool,
 }
 
+/// `artificer_compressed`: the history was summarized for this turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressedInfo {
+    /// Leading non-system messages of the sent list the summary replaces.
+    #[serde(default)]
+    pub replaced_messages: u64,
+    #[serde(default)]
+    pub summary: String,
+    /// Trailing messages of the sent list kept word for word (the latest turn included).
+    #[serde(default)]
+    pub kept_messages: u64,
+}
+
+/// `artificer_status`: progress while the summary is read and written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressStatus {
+    /// `"reading"` or `"writing"`.
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// Input tokens processed so far (a progress hint).
+    #[serde(default)]
+    pub read: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Summary tokens written so far.
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub budget: u64,
+}
+
+/// What the server did about an overflowing history (only with `overflow` set).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatExtras {
+    #[serde(default, deserialize_with = "lenient")]
+    pub compressed: Option<CompressedInfo>,
+    /// Leading non-system messages of the sent list that were not sent to the model
+    /// (Drop, or a Compress fallback).
+    #[serde(default, deserialize_with = "lenient")]
+    pub trimmed_messages: Option<u64>,
+    /// Why Compress fell back to Drop (`"cancelled"` for a Stop, `"skipped"` for a Skip,
+    /// `"empty"`, `"small_context"`, …).
+    #[serde(default, deserialize_with = "lenient")]
+    pub compress_fallback: Option<String>,
+    /// A summary was lost while compressing this turn (F5 notice): some earlier messages
+    /// were left out of the summary, so the model can't see them.
+    #[serde(default, deserialize_with = "lenient")]
+    pub summary_failed: Option<bool>,
+    /// The summary was cut at whole lines to fit (`summary_cut` in `artificer_compressed`).
+    /// Read from the compressed object, not a top-level field.
+    #[serde(skip)]
+    pub summary_cut: Option<bool>,
+    /// No room was left for a summary this turn (`summary_omitted` in
+    /// `artificer_compressed`). Read from the compressed object, not a top-level field.
+    #[serde(skip)]
+    pub summary_omitted: Option<bool>,
+}
+
+/// The `summary_cut` / `summary_omitted` flags of an `artificer_compressed` object, read
+/// next to [`CompressedInfo`] so that type keeps its fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct CompressedFlags {
+    #[serde(default, deserialize_with = "lenient")]
+    summary_cut: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    summary_omitted: Option<bool>,
+}
+
+/// `artificer_compressed` as it arrives: the [`CompressedInfo`] fields plus its flags.
+#[derive(Debug, Clone, Deserialize)]
+struct CompressedWire {
+    #[serde(flatten)]
+    info: CompressedInfo,
+    #[serde(flatten)]
+    flags: CompressedFlags,
+}
+
+impl ChatExtras {
+    fn note_flags(&mut self, flags: &CompressedFlags) {
+        if flags.summary_cut.is_some() {
+            self.summary_cut = flags.summary_cut;
+        }
+        if flags.summary_omitted.is_some() {
+            self.summary_omitted = flags.summary_omitted;
+        }
+    }
+}
+
+/// The [`ChatExtras`] of a non-streamed chat completion body, with the `summary_cut` /
+/// `summary_omitted` flags of its `compressed` object.
+fn extras_from_body(body: &[u8]) -> ChatExtras {
+    let mut extras: ChatExtras = serde_json::from_slice(body).unwrap_or_default();
+    #[derive(Deserialize)]
+    struct Flags {
+        #[serde(default, deserialize_with = "lenient")]
+        compressed: Option<CompressedFlags>,
+    }
+    if let Ok(Flags {
+        compressed: Some(f),
+    }) = serde_json::from_slice::<Flags>(body)
+    {
+        extras.note_flags(&f);
+    }
+    extras
+}
+
+/// One event of a streamed chat completion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChatEvent<'a> {
+    Delta(&'a str),
+    Status(&'a CompressStatus),
+    Compressed(&'a CompressedInfo),
+}
+
 /// `error` object on the final chunk when `finish_reason == "error"`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatErrorInfo {
@@ -232,6 +374,15 @@ pub struct ChatErrorInfo {
 pub struct CancelAck {
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `POST /v1/chat/skip` response (0.1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SkipAck {
+    #[serde(default)]
+    pub skipped: bool,
     #[serde(default)]
     pub id: Option<String>,
 }
@@ -256,6 +407,9 @@ pub struct StreamCancel {
 #[derive(Debug, Default)]
 struct CancelState {
     requested: AtomicBool,
+    /// The server is summarizing (an `artificer_status` other than `done` arrived, and no
+    /// `done`, summary or reply token since). Skip is a no-op otherwise.
+    compressing: AtomicBool,
     finished: AtomicBool,
     dropped: AtomicBool,
     id: Mutex<Option<String>>,
@@ -320,6 +474,49 @@ impl StreamCancel {
             .take()
         {
             let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The server is summarizing this stream's history (see [`Self::skip`]).
+    pub fn is_compressing(&self) -> bool {
+        self.inner.compressing.load(Ordering::SeqCst)
+    }
+
+    /// Track the compress phase from the stream's events: a status other than `done` opens
+    /// it; `done`, the summary or a reply token closes it.
+    pub fn note_event(&self, ev: &ChatEvent<'_>) {
+        let on = matches!(ev, ChatEvent::Status(s) if s.phase != "done");
+        self.inner.compressing.store(on, Ordering::SeqCst);
+    }
+
+    /// Skip compressing: `POST /v1/chat/skip {"id"}` while the server is summarizing. The
+    /// server falls back to Drop and still answers on this same stream, so the connection
+    /// is kept and the call does not count as a Stop ([`Self::is_requested`] stays false).
+    /// Re-sent every 100 ms until acknowledged, for at most `wait`, and only while the
+    /// compress phase is open: with no active compress phase it is a no-op (never a
+    /// cancel), and the server's skip flag is read by the summary only, so a re-send that
+    /// lands late can't stop the reply. Returns whether the server acknowledged it.
+    pub fn skip(&self, client: &Client, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut short = client.clone();
+        short.set_timeout(wait.clamp(Duration::from_millis(200), Duration::from_secs(2)));
+        loop {
+            if self.is_finished() || !self.is_compressing() {
+                return false;
+            }
+            if let Some(id) = self.id() {
+                if short
+                    .skip_chat(Some(&id))
+                    .map(|a| a.skipped)
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -435,6 +632,37 @@ struct Endpoint {
     host: String,
     port: u16,
     host_header: String,
+    /// `Authorization: Bearer` sent on every request (0.1.2, [`Client::set_bearer_token`]).
+    bearer: Option<bearer::Bearer>,
+    /// Called when a request to this endpoint fails to connect, or the connection breaks
+    /// (not for a slow reply). See [`Client::set_connection_error_hook`].
+    on_connection_error: Option<ConnectionErrorHook>,
+}
+
+/// A callback the client runs when it cannot reach, or loses, the server.
+#[derive(Clone)]
+struct ConnectionErrorHook(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for ConnectionErrorHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionErrorHook")
+    }
+}
+
+/// Tell the endpoint's hook about an I/O error. A connect failure always counts; after the
+/// connection is up, a broken connection counts but a plain timeout (a slow reply) does not.
+fn report_connection_error(endpoint: &Endpoint, err: &std::io::Error, connected: bool) {
+    if connected
+        && matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    {
+        return;
+    }
+    if let Some(hook) = &endpoint.on_connection_error {
+        (hook.0)();
+    }
 }
 
 /// Blocking client. No async runtime. HTTP/1.1 over `std::net::TcpStream`.
@@ -442,6 +670,8 @@ struct Endpoint {
 pub struct Client {
     endpoint: Endpoint,
     timeout: Duration,
+    /// TCP connect-phase timeout. `None` means use the request timeout.
+    connect_timeout: Option<Duration>,
 }
 
 impl Default for Client {
@@ -465,6 +695,7 @@ impl Client {
         Ok(Self {
             endpoint: parse_base_url(base_url.as_ref())?,
             timeout: Duration::from_secs(120),
+            connect_timeout: None,
         })
     }
 
@@ -473,8 +704,42 @@ impl Client {
         self.timeout = timeout;
     }
 
+    /// Timeout of the TCP connect phase only. Write and read still use
+    /// [`Self::set_timeout`]. When this is not set, connect uses that same value.
+    pub fn set_connect_timeout(&mut self, timeout: Duration) {
+        self.connect_timeout = Some(timeout);
+    }
+
+    fn connect_timeout(&self) -> Duration {
+        self.connect_timeout.unwrap_or(self.timeout)
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.endpoint.host, self.endpoint.port)
+    }
+
+    /// Send `Authorization: Bearer <token>` on every request from this client (a server
+    /// started with an API key). Only visible ASCII is accepted; the error never shows the
+    /// token, and neither does `Debug`.
+    pub fn set_bearer_token(&mut self, token: &str) -> Result<(), ClientError> {
+        self.endpoint.bearer = Some(bearer::Bearer::new(token).ok_or_else(|| {
+            ClientError::Invalid("the API key must be visible ASCII with no spaces".into())
+        })?);
+        Ok(())
+    }
+
+    /// Run `hook` whenever a request from this client (or a clone) cannot connect to the server
+    /// or loses the connection (refused, reset, aborted, broken pipe). A slow reply that only
+    /// times out does not run it. The desktop uses this to stop sending its API key to a server
+    /// that stopped answering (0.1.2). The hook must be quick and must not call back
+    /// into this client.
+    pub fn set_connection_error_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.endpoint.on_connection_error = Some(ConnectionErrorHook(Arc::new(hook)));
+    }
+
+    /// True when [`Client::set_bearer_token`] set a token.
+    pub fn has_bearer_token(&self) -> bool {
+        self.endpoint.bearer.is_some()
     }
 
     /// `GET /health`.
@@ -587,6 +852,18 @@ impl Client {
         serde_json::from_slice(&resp).map_err(|e| ClientError::Json(e.to_string()))
     }
 
+    /// `POST /v1/chat/skip` (0.1.2): skip compressing for the in-flight overflow request.
+    /// Never stops a reply; a no-op on the server outside the summary.
+    pub fn skip_chat(&self, id: Option<&str>) -> Result<SkipAck, ClientError> {
+        let body = match id {
+            Some(id) => serde_json::json!({ "id": id }),
+            None => serde_json::json!({}),
+        };
+        let payload = serde_json::to_vec(&body).map_err(|e| ClientError::Json(e.to_string()))?;
+        let resp = self.roundtrip("POST", "/v1/chat/skip", Some(&payload))?;
+        serde_json::from_slice(&resp).map_err(|e| ClientError::Json(e.to_string()))
+    }
+
     /// [`Client::chat_completion_stream`] that another thread can stop with
     /// [`StreamCancel::cancel`]. After a Stop the call keeps reading until the server's
     /// final chunk (`finish_reason: "user"` + counts); if the stream is cut after the
@@ -611,6 +888,78 @@ impl Client {
             "/v1/chat/completions",
             &payload,
             &mut on_delta,
+            Some(cancel),
+        )
+    }
+
+    /// [`Client::chat_completion`] that also returns the overflow fields
+    /// ([`ChatExtras`]). With `overflow: "compress"` there is no read timeout: summarizing
+    /// a long chat on CPU can take many minutes, and Stop (`/v1/chat/cancel`) is the way out.
+    pub fn chat_completion_overflow(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<(ChatCompletionResponse, ChatExtras), ClientError> {
+        if request.stream {
+            return Err(ClientError::Invalid(
+                "chat_completion_overflow sends stream=false".into(),
+            ));
+        }
+        if request.messages.is_empty() {
+            return Err(ClientError::Invalid("messages must not be empty".into()));
+        }
+        let payload = serde_json::to_vec(request).map_err(|e| ClientError::Json(e.to_string()))?;
+        let read_timeout = if request.overflow.as_deref() == Some("compress") {
+            None
+        } else {
+            Some(self.timeout)
+        };
+        let (status, body) = exchange_read_timeout(
+            &self.endpoint,
+            self.timeout,
+            read_timeout,
+            self.connect_timeout(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&payload),
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(ClientError::Status {
+                status,
+                body: snippet(&body),
+            });
+        }
+        let resp: ChatCompletionResponse = serde_json::from_slice(&body)
+            .map_err(|e| ClientError::Json(format!("{e}; body={}", snippet(&body))))?;
+        Ok((resp, extras_from_body(&body)))
+    }
+
+    /// [`Client::chat_completion_stream_cancellable`] with every event: reply deltas,
+    /// `artificer_status` progress and the early `artificer_compressed` summary. The read
+    /// timeout applies between chunks; the server sends a status at least every 2 s while
+    /// it summarizes, and an SSE keep-alive every 15 s otherwise.
+    pub fn chat_completion_stream_events(
+        &self,
+        request: &ChatCompletionRequest,
+        cancel: &StreamCancel,
+        mut on_event: impl FnMut(ChatEvent<'_>),
+    ) -> Result<(ChatCompletionResponse, ChatExtras), ClientError> {
+        let _done = FinishOnDrop(cancel);
+        if request.messages.is_empty() {
+            return Err(ClientError::Invalid("messages must not be empty".into()));
+        }
+        let mut wire = request.clone();
+        wire.stream = true;
+        let payload = serde_json::to_vec(&wire).map_err(|e| ClientError::Json(e.to_string()))?;
+        let mut tracked = |ev: ChatEvent<'_>| {
+            cancel.note_event(&ev);
+            on_event(ev);
+        };
+        exchange_sse_events(
+            &self.endpoint,
+            self.timeout,
+            "/v1/chat/completions",
+            &payload,
+            &mut tracked,
             Some(cancel),
         )
     }
@@ -654,7 +1003,14 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, ClientError> {
-        let (status, resp_body) = exchange(&self.endpoint, self.timeout, method, path, body)?;
+        let (status, resp_body) = exchange(
+            &self.endpoint,
+            self.timeout,
+            self.connect_timeout(),
+            method,
+            path,
+            body,
+        )?;
         if !(200..300).contains(&status) {
             return Err(ClientError::Status {
                 status,
@@ -721,6 +1077,8 @@ fn parse_base_url(url: &str) -> Result<Endpoint, ClientError> {
         host_header: format!("{host}:{port}"),
         host,
         port,
+        bearer: None,
+        on_connection_error: None,
     })
 }
 
@@ -753,6 +1111,28 @@ pub(crate) fn build_http_request(
 fn exchange(
     endpoint: &Endpoint,
     timeout: Duration,
+    connect_timeout: Duration,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), ClientError> {
+    exchange_read_timeout(
+        endpoint,
+        timeout,
+        Some(timeout),
+        connect_timeout,
+        method,
+        path,
+        body,
+    )
+}
+
+/// [`exchange`] with its own read timeout (`None`: wait for the server as long as it takes).
+fn exchange_read_timeout(
+    endpoint: &Endpoint,
+    timeout: Duration,
+    read_timeout: Option<Duration>,
+    connect_timeout: Duration,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
@@ -764,20 +1144,87 @@ fn exchange(
     let addr = addrs
         .next()
         .ok_or_else(|| ClientError::Invalid(format!("resolve {addr}: no addresses")))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let req = build_http_request(&endpoint.host_header, method, path, body);
+    // F2 (0.1.2): `timeout` is also a TOTAL deadline for connect + write + read when the read
+    // is bounded. A peer that drips one byte per second no longer keeps a 2 s probe alive for
+    // as long as it keeps dripping. `read_timeout: None` (a compress turn) is still unbounded.
+    // `connect_timeout` is the TCP connect budget only (defaults to `timeout`; a caller may
+    // set a longer one). Write and read still stop at this deadline.
+    let deadline = read_timeout.map(|_| Instant::now() + timeout);
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).inspect_err(|e| {
+        report_connection_error(endpoint, e, false);
+    })?;
+    exchange_on_stream(
+        &mut stream,
+        endpoint,
+        timeout,
+        read_timeout,
+        deadline,
+        method,
+        path,
+        body,
+    )
+    .inspect_err(|err| {
+        if let ClientError::Io(e) = err {
+            report_connection_error(endpoint, e, true);
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_on_stream(
+    stream: &mut TcpStream,
+    endpoint: &Endpoint,
+    timeout: Duration,
+    read_timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), ClientError> {
+    stream.set_read_timeout(read_timeout)?;
+    stream.set_write_timeout(Some(remaining(deadline, timeout)?))?;
+    let req = bearer::with_bearer(
+        build_http_request(&endpoint.host_header, method, path, body),
+        endpoint.bearer.as_ref(),
+    );
     stream.write_all(&req)?;
     stream.flush()?;
-    let buf = read_to_end(&mut stream)?;
+    let buf = read_to_end(stream, read_timeout, deadline)?;
     parse_http_response(&buf)
 }
 
-fn read_to_end(stream: &mut TcpStream) -> Result<Vec<u8>, ClientError> {
+/// Time left before `deadline` (or `fallback` without one); a `TimedOut` error once it is gone.
+fn remaining(deadline: Option<Instant>, fallback: Duration) -> Result<Duration, ClientError> {
+    let Some(deadline) = deadline else {
+        return Ok(fallback);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(deadline_error());
+    }
+    Ok(left)
+}
+
+fn deadline_error() -> ClientError {
+    ClientError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the request took longer than its time limit",
+    ))
+}
+
+fn read_to_end(
+    stream: &mut TcpStream,
+    read_timeout: Option<Duration>,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, ClientError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
+        if let (Some(deadline), Some(per_read)) = (deadline, read_timeout) {
+            // Each read waits at most what is left of the total deadline.
+            let left = remaining(Some(deadline), per_read)?;
+            stream.set_read_timeout(Some(left.min(per_read)))?;
+        }
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -785,6 +1232,9 @@ fn read_to_end(stream: &mut TcpStream) -> Result<Vec<u8>, ClientError> {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(deadline_error());
+                }
                 if buf.is_empty() {
                     return Err(ClientError::Io(e));
                 }
@@ -893,12 +1343,38 @@ fn find_subsequence(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// One `/v1/models` entry: id plus the optional template flag.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LoadedModelInfo {
     pub id: String,
     /// The chat template ends the prompt with `<think>`, so replies start inside the thinking.
     #[serde(default, deserialize_with = "lenient")]
     pub template_opens_think: Option<bool>,
+    /// The loaded model's context length (0.1.2 servers).
+    #[serde(default, deserialize_with = "lenient")]
+    pub n_ctx: Option<u64>,
+    /// `["compress", "drop"]` on servers that take the `overflow` field.
+    #[serde(default, deserialize_with = "lenient")]
+    pub overflow_modes: Option<Vec<String>>,
+    /// `"cpu"` or `"cuda"`.
+    #[serde(default, deserialize_with = "lenient")]
+    pub backend: Option<String>,
+    /// The server's resolved overflow mode for a request with no `overflow` field
+    /// (0.1.2 servers): `"compress"`, `"drop"` or `"error"`.
+    #[serde(default, deserialize_with = "lenient")]
+    pub overflow: Option<String>,
+    /// The server's reply cap (0.1.2 servers): `--max-reply-tokens`, else `n_ctx / 2`.
+    #[serde(default, deserialize_with = "lenient")]
+    pub max_reply_tokens: Option<u64>,
+    /// The server's trigger share (`--compress-at`, default 0.80) and its tokens.
+    #[serde(default, deserialize_with = "lenient")]
+    pub compress_at: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub compress_at_tokens: Option<u64>,
+    /// The server's summary ceiling share (`--summary-target`, default 0.20) and its tokens.
+    #[serde(default, deserialize_with = "lenient")]
+    pub summary_target: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub summary_target_tokens: Option<u64>,
 }
 
 pub(crate) fn model_info_from_list(body: &[u8]) -> Result<Option<LoadedModelInfo>, ClientError> {
@@ -947,6 +1423,7 @@ struct StreamAcc {
     error: Option<ChatErrorInfo>,
     connection_dropped: bool,
     cancel: Option<StreamCancel>,
+    extras: ChatExtras,
 }
 
 impl StreamAcc {
@@ -1028,6 +1505,16 @@ struct SseChunk {
     limit_hit_in_thinking: Option<bool>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    artificer_status: Option<CompressStatus>,
+    #[serde(default, deserialize_with = "lenient")]
+    artificer_compressed: Option<CompressedWire>,
+    #[serde(default, deserialize_with = "lenient")]
+    trimmed_messages: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    compress_fallback: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    summary_failed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1050,10 +1537,23 @@ struct SseDelta {
     tool_calls: Option<serde_json::Value>,
 }
 
+#[cfg(test)]
 fn apply_sse_payload(
     payload: &str,
     acc: &mut StreamAcc,
     on_delta: &mut impl FnMut(&str),
+) -> Result<(), ClientError> {
+    apply_sse_event(payload, acc, &mut |ev| {
+        if let ChatEvent::Delta(text) = ev {
+            on_delta(text);
+        }
+    })
+}
+
+fn apply_sse_event(
+    payload: &str,
+    acc: &mut StreamAcc,
+    on_event: &mut dyn FnMut(ChatEvent<'_>),
 ) -> Result<(), ClientError> {
     let chunk: SseChunk = serde_json::from_str(payload)
         .map_err(|e| ClientError::Json(format!("{e}; sse={}", snippet(payload.as_bytes()))))?;
@@ -1120,6 +1620,23 @@ fn apply_sse_payload(
     if let Some(b) = chunk.limit_hit_in_thinking {
         acc.limit_hit_in_thinking = Some(b);
     }
+    if let Some(st) = chunk.artificer_status {
+        on_event(ChatEvent::Status(&st));
+    }
+    if let Some(CompressedWire { info, flags }) = chunk.artificer_compressed {
+        on_event(ChatEvent::Compressed(&info));
+        acc.extras.compressed = Some(info);
+        acc.extras.note_flags(&flags);
+    }
+    if let Some(n) = chunk.trimmed_messages {
+        acc.extras.trimmed_messages = Some(n);
+    }
+    if let Some(f) = chunk.compress_fallback {
+        acc.extras.compress_fallback = Some(f);
+    }
+    if let Some(b) = chunk.summary_failed {
+        acc.extras.summary_failed = Some(b);
+    }
     if let Some(choice) = chunk.choices.into_iter().next() {
         acc.index = choice.index;
         if let Some(reason) = choice.finish_reason {
@@ -1130,7 +1647,7 @@ fn apply_sse_payload(
                 acc.role = role;
             }
             if let Some(text) = delta.content {
-                on_delta(&text);
+                on_event(ChatEvent::Delta(&text));
                 acc.content.push_str(&text);
                 acc.saw_content = true;
             }
@@ -1347,7 +1864,9 @@ fn connect_tcp(endpoint: &Endpoint, timeout: Duration) -> Result<TcpStream, Clie
     let addr = addrs
         .next()
         .ok_or_else(|| ClientError::Invalid(format!("resolve {addr}: no addresses")))?;
-    let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    let stream = TcpStream::connect_timeout(&addr, timeout).inspect_err(|e| {
+        report_connection_error(endpoint, e, false);
+    })?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
@@ -1372,11 +1891,45 @@ fn exchange_sse_with(
     on_delta: &mut impl FnMut(&str),
     cancel: Option<&StreamCancel>,
 ) -> Result<ChatCompletionResponse, ClientError> {
-    let mut stream = connect_tcp(endpoint, timeout)?;
+    let mut on_event = |ev: ChatEvent<'_>| {
+        if let ChatEvent::Delta(text) = ev {
+            on_delta(text);
+        }
+    };
+    exchange_sse_events(endpoint, timeout, path, body, &mut on_event, cancel).map(|(r, _)| r)
+}
+
+fn exchange_sse_events(
+    endpoint: &Endpoint,
+    timeout: Duration,
+    path: &str,
+    body: &[u8],
+    on_delta: &mut dyn FnMut(ChatEvent<'_>),
+    cancel: Option<&StreamCancel>,
+) -> Result<(ChatCompletionResponse, ChatExtras), ClientError> {
+    let stream = connect_tcp(endpoint, timeout)?;
+    exchange_sse_on(stream, endpoint, path, body, on_delta, cancel).inspect_err(|err| {
+        if let ClientError::Io(e) = err {
+            report_connection_error(endpoint, e, true);
+        }
+    })
+}
+
+fn exchange_sse_on(
+    mut stream: TcpStream,
+    endpoint: &Endpoint,
+    path: &str,
+    body: &[u8],
+    on_delta: &mut dyn FnMut(ChatEvent<'_>),
+    cancel: Option<&StreamCancel>,
+) -> Result<(ChatCompletionResponse, ChatExtras), ClientError> {
     if let Some(c) = cancel {
         c.attach(&stream);
     }
-    let req = build_http_request(&endpoint.host_header, "POST", path, Some(body));
+    let req = bearer::with_bearer(
+        build_http_request(&endpoint.host_header, "POST", path, Some(body)),
+        endpoint.bearer.as_ref(),
+    );
     stream.write_all(&req)?;
     stream.flush()?;
     let mut io = IoBuf::new(stream);
@@ -1423,7 +1976,8 @@ fn exchange_sse_with(
             if acc.id.is_none() {
                 acc.id = Some(c.id().unwrap_or_else(|| "cancelled".into()));
             }
-            return acc.into_response();
+            let extras = std::mem::take(&mut acc.extras);
+            return acc.into_response().map(|r| (r, extras));
         }
     }
     let done = read?;
@@ -1432,7 +1986,8 @@ fn exchange_sse_with(
             "SSE stream ended without a chat completion chunk".into(),
         ));
     }
-    acc.into_response()
+    let extras = std::mem::take(&mut acc.extras);
+    acc.into_response().map(|r| (r, extras))
 }
 
 fn read_sse_body(
@@ -1440,7 +1995,7 @@ fn read_sse_body(
     meta: &RespMeta,
     parser: &mut SseParser,
     acc: &mut StreamAcc,
-    on_delta: &mut impl FnMut(&str),
+    on_delta: &mut dyn FnMut(ChatEvent<'_>),
 ) -> Result<bool, ClientError> {
     if meta.chunked {
         loop {
@@ -1495,14 +2050,14 @@ fn read_sse_body(
 fn dispatch_sse(
     parser: &mut SseParser,
     acc: &mut StreamAcc,
-    on_delta: &mut impl FnMut(&str),
+    on_delta: &mut dyn FnMut(ChatEvent<'_>),
     data: &[u8],
 ) -> Result<bool, ClientError> {
     for payload in parser.push(data)? {
         if payload.trim() == "[DONE]" {
             return Ok(true);
         }
-        apply_sse_payload(&payload, acc, on_delta)?;
+        apply_sse_event(&payload, acc, on_delta)?;
     }
     Ok(false)
 }
@@ -2435,5 +2990,562 @@ mod cancel_tests {
         assert_eq!(r.prefill_ms, Some(2937.546));
         assert_eq!(r.thinking_ms, Some(230.658));
         assert_eq!(r.usage.completion_tokens, 3);
+    }
+}
+
+/// 0.1.2 overflow fields against a scripted local HTTP server (no engine).
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// Status every `gap` for `total`, then compressed, two deltas, the final chunk.
+        /// A cancel during the status phase ends it with the Drop fallback instead.
+        Stream { gap: Duration, total: Duration },
+        /// A JSON body after `delay`.
+        Json { delay: Duration },
+        /// `413 Payload Too Large`, as axum's body limit answers.
+        TooLarge,
+    }
+
+    struct Mock {
+        port: u16,
+        bodies: Arc<Mutex<Vec<String>>>,
+        cancels: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn read_request(sock: &mut std::net::TcpStream) -> String {
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 65536];
+        loop {
+            match sock.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+            if let Some(h) = find_subsequence(&buf, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..h]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= h + 4 + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn chunk(sock: &mut std::net::TcpStream, payload: &str) -> std::io::Result<()> {
+        sock.write_all(&http_chunk(&sse_data(payload)))?;
+        sock.flush()
+    }
+
+    fn json_reply(sock: &mut std::net::TcpStream, status: &str, body: &str) {
+        let _ = sock.write_all(
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    }
+
+    const FINAL_OK: &str = r#"{"id":"chatcmpl-o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11},"finish_reason":"stop","max_tokens":64,"artificer_future":{"x":1}}"#;
+    const COMPRESSED: &str =
+        r#"{"replaced_messages":30,"summary":"FACTS: name Ada.","kept_messages":11}"#;
+
+    fn spawn(mode: Mode) -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let cancels = Arc::new(Mutex::new(Vec::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (b2, c2, k2) = (
+            Arc::clone(&bodies),
+            Arc::clone(&cancels),
+            Arc::clone(&cancelled),
+        );
+        thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { break };
+                let (bodies, cancels, cancelled) =
+                    (Arc::clone(&b2), Arc::clone(&c2), Arc::clone(&k2));
+                thread::spawn(move || {
+                    let req = read_request(&mut sock);
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    if req.starts_with("POST /v1/chat/skip ") {
+                        cancels.lock().unwrap().push(format!("skip {body}"));
+                        cancelled.store(true, Ordering::SeqCst);
+                        json_reply(&mut sock, "200 OK", r#"{"skipped":true,"id":"chatcmpl-o"}"#);
+                        return;
+                    }
+                    if req.starts_with("POST /v1/chat/cancel ") {
+                        cancels.lock().unwrap().push(body);
+                        cancelled.store(true, Ordering::SeqCst);
+                        json_reply(
+                            &mut sock,
+                            "200 OK",
+                            r#"{"cancelled":true,"id":"chatcmpl-o"}"#,
+                        );
+                        return;
+                    }
+                    bodies.lock().unwrap().push(body);
+                    match mode {
+                        Mode::TooLarge => json_reply(
+                            &mut sock,
+                            "413 Payload Too Large",
+                            "Failed to buffer the request body: length limit exceeded",
+                        ),
+                        Mode::Json { delay } => {
+                            thread::sleep(delay);
+                            let b = format!(
+                                r#"{{"id":"chatcmpl-o","object":"chat.completion","created":1,"model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"AB"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}},"compressed":{COMPRESSED},"artificer_future":7}}"#
+                            );
+                            json_reply(&mut sock, "200 OK", &b);
+                        }
+                        Mode::Stream { gap, total } => {
+                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n");
+                            let _ = chunk(
+                                &mut sock,
+                                r#"{"id":"chatcmpl-o","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+                            );
+                            let start = Instant::now();
+                            while start.elapsed() < total && !cancelled.load(Ordering::SeqCst) {
+                                let st = format!(
+                                    r#"{{"id":"chatcmpl-o","choices":[{{"index":0,"delta":{{}},"finish_reason":null}}],"artificer_status":{{"phase":"reading","elapsed_ms":{},"read":10,"input_tokens":6500,"tokens":0,"budget":1229}}}}"#,
+                                    start.elapsed().as_millis()
+                                );
+                                let _ = chunk(&mut sock, &st);
+                                thread::sleep(gap);
+                            }
+                            if cancelled.load(Ordering::SeqCst) {
+                                let _ = chunk(
+                                    &mut sock,
+                                    r#"{"id":"chatcmpl-o","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#,
+                                );
+                                let _ = chunk(
+                                    &mut sock,
+                                    r#"{"id":"chatcmpl-o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"finish_reason":"stop","trimmed_messages":4,"compress_fallback":"cancelled"}"#,
+                                );
+                            } else {
+                                let _ = chunk(
+                                    &mut sock,
+                                    &format!(
+                                        r#"{{"id":"chatcmpl-o","choices":[{{"index":0,"delta":{{}},"finish_reason":null}}],"artificer_compressed":{COMPRESSED}}}"#
+                                    ),
+                                );
+                                for t in ["A", "B"] {
+                                    let _ = chunk(
+                                        &mut sock,
+                                        &format!(
+                                            r#"{{"id":"chatcmpl-o","choices":[{{"index":0,"delta":{{"content":"{t}"}},"finish_reason":null}}]}}"#
+                                        ),
+                                    );
+                                }
+                                let _ = chunk(&mut sock, FINAL_OK);
+                            }
+                            let _ = chunk(&mut sock, "[DONE]");
+                            let _ = sock.write_all(b"0\r\n\r\n");
+                        }
+                    }
+                });
+            }
+        });
+        Mock {
+            port,
+            bodies,
+            cancels,
+        }
+    }
+
+    fn client(mock: &Mock, timeout: Duration) -> Client {
+        let mut c = Client::with_base_url(format!("http://127.0.0.1:{}", mock.port)).unwrap();
+        c.set_timeout(timeout);
+        c
+    }
+
+    fn compress_request(stream: bool) -> ChatCompletionRequest {
+        let mut r = ChatCompletionRequest::user("what was my name?", 64);
+        r.stream = stream;
+        r.overflow = Some("compress".into());
+        r.history_summary = Some("FACTS: earlier.".into());
+        r
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Ev {
+        Delta(String),
+        Status(CompressStatus),
+        Compressed(CompressedInfo),
+    }
+
+    fn collect(events: &Mutex<Vec<Ev>>) -> impl FnMut(ChatEvent<'_>) + '_ {
+        move |ev| {
+            events.lock().unwrap().push(match ev {
+                ChatEvent::Delta(t) => Ev::Delta(t.to_owned()),
+                ChatEvent::Status(s) => Ev::Status(s.clone()),
+                ChatEvent::Compressed(c) => Ev::Compressed(c.clone()),
+            })
+        }
+    }
+
+    fn expected_compressed() -> CompressedInfo {
+        CompressedInfo {
+            replaced_messages: 30,
+            summary: "FACTS: name Ada.".into(),
+            kept_messages: 11,
+        }
+    }
+
+    #[test]
+    fn overflow_fields_are_sent_only_when_set() {
+        let plain = serde_json::to_value(ChatCompletionRequest::user("hi", 8)).unwrap();
+        assert!(plain.get("overflow").is_none());
+        assert!(plain.get("history_summary").is_none());
+        assert!(plain.get("summary_budget").is_none());
+        let j = serde_json::to_value(compress_request(false)).unwrap();
+        assert_eq!(j["overflow"], "compress");
+        assert_eq!(j["history_summary"], "FACTS: earlier.");
+        assert!(j.get("summary_budget").is_none());
+        let mut r = compress_request(false);
+        r.summary_budget = Some(3000);
+        assert_eq!(serde_json::to_value(r).unwrap()["summary_budget"], 3000);
+    }
+
+    #[test]
+    fn stream_forwards_status_then_compressed_before_the_reply_and_ignores_unknown_fields() {
+        // Statuses keep coming for longer than the 1 s read timeout: each chunk resets it.
+        let mock = spawn(Mode::Stream {
+            gap: Duration::from_millis(250),
+            total: Duration::from_millis(2200),
+        });
+        let c = client(&mock, Duration::from_secs(1));
+        let events = Mutex::new(Vec::new());
+        let handle = StreamCancel::new();
+        let (resp, extras) = c
+            .chat_completion_stream_events(&compress_request(false), &handle, collect(&events))
+            .unwrap();
+        let events = events.into_inner().unwrap();
+        let first_other = events
+            .iter()
+            .position(|e| !matches!(e, Ev::Status(_)))
+            .unwrap();
+        assert!(first_other >= 5, "{first_other} statuses");
+        let Ev::Status(s) = &events[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (s.phase.as_str(), s.input_tokens, s.budget),
+            ("reading", 6500, 1229)
+        );
+        assert_eq!(
+            &events[first_other..],
+            &[
+                Ev::Compressed(expected_compressed()),
+                Ev::Delta("A".into()),
+                Ev::Delta("B".into()),
+            ]
+        );
+        assert_eq!(extras.compressed, Some(expected_compressed()));
+        assert_eq!(extras.trimmed_messages, None);
+        assert_eq!(resp.choices[0].message.content.as_deref(), Some("AB"));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        let sent: serde_json::Value =
+            serde_json::from_str(&mock.bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["overflow"], "compress");
+        assert_eq!(sent["history_summary"], "FACTS: earlier.");
+    }
+
+    #[test]
+    fn non_stream_compress_waits_past_the_read_timeout_drop_does_not() {
+        // A scaled-down "90 s with no tokens": the body comes after 3x the timeout.
+        let mock = spawn(Mode::Json {
+            delay: Duration::from_millis(1500),
+        });
+        let c = client(&mock, Duration::from_millis(500));
+        let (resp, extras) = c
+            .chat_completion_overflow(&compress_request(false))
+            .unwrap();
+        assert_eq!(resp.choices[0].message.content.as_deref(), Some("AB"));
+        assert_eq!(extras.compressed, Some(expected_compressed()));
+        assert_eq!(extras.compress_fallback, None);
+
+        let mut drop = compress_request(false);
+        drop.overflow = Some("drop".into());
+        assert!(c.chat_completion_overflow(&drop).is_err());
+        assert!(c.chat_completion_overflow(&compress_request(true)).is_err());
+    }
+
+    #[test]
+    fn skip_cancels_the_summary_keeps_the_stream_and_gets_the_reply() {
+        let mock = spawn(Mode::Stream {
+            gap: Duration::from_millis(50),
+            total: Duration::from_secs(20),
+        });
+        let c = client(&mock, Duration::from_secs(5));
+        let handle = StreamCancel::new();
+        let (h2, c2) = (handle.clone(), c.clone());
+        let skipper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            h2.skip(&c2, Duration::from_secs(2))
+        });
+        let started = Instant::now();
+        let mut text = String::new();
+        let (resp, extras) = c
+            .chat_completion_stream_events(&compress_request(false), &handle, |ev| {
+                if let ChatEvent::Delta(t) = ev {
+                    text.push_str(t)
+                }
+            })
+            .unwrap();
+        assert!(skipper.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(text, "ok");
+        assert_eq!(extras.compress_fallback.as_deref(), Some("cancelled"));
+        assert_eq!(extras.trimmed_messages, Some(4));
+        assert!(extras.compressed.is_none());
+        assert!(!handle.is_requested(), "a Skip is not a Stop");
+        assert!(!resp.connection_dropped);
+        assert_eq!(
+            mock.cancels.lock().unwrap()[0],
+            r#"skip {"id":"chatcmpl-o"}"#
+        );
+        assert!(
+            mock.cancels
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|b| b.starts_with("skip ")),
+            "a Skip never posts /v1/chat/cancel"
+        );
+    }
+
+    #[test]
+    fn skip_with_no_active_compress_phase_is_a_no_op_never_a_cancel() {
+        let mock = spawn(Mode::Json {
+            delay: Duration::ZERO,
+        });
+        let c = client(&mock, Duration::from_secs(5));
+        // Never compressing (a plain reply, or before any status).
+        let h = StreamCancel::new();
+        h.set_id("chatcmpl-o");
+        assert!(!h.skip(&c, Duration::from_millis(300)));
+        // The summary phase closed with done, then the reply's tokens.
+        let reading = CompressStatus {
+            phase: "reading".into(),
+            elapsed_ms: 0,
+            read: 0,
+            input_tokens: 0,
+            tokens: 0,
+            budget: 0,
+        };
+        let done = CompressStatus {
+            phase: "done".into(),
+            ..reading.clone()
+        };
+        h.note_event(&ChatEvent::Status(&reading));
+        assert!(h.is_compressing());
+        h.note_event(&ChatEvent::Status(&done));
+        assert!(!h.is_compressing());
+        assert!(!h.skip(&c, Duration::from_millis(300)));
+        h.note_event(&ChatEvent::Status(&reading));
+        h.note_event(&ChatEvent::Delta("A"));
+        assert!(!h.is_compressing());
+        assert!(!h.skip(&c, Duration::from_millis(300)));
+        assert!(
+            mock.cancels.lock().unwrap().is_empty(),
+            "nothing was posted"
+        );
+    }
+
+    #[test]
+    fn a_413_is_a_status_error_on_both_paths_even_for_a_multibyte_body() {
+        let mock = spawn(Mode::TooLarge);
+        let c = client(&mock, Duration::from_secs(5));
+        // 300k chars of a 4-byte character: 1.2 MB, over the server's 1 MiB body limit,
+        // which axum answers with 413 before any handler (or the overflow handling) runs.
+        let mut r = compress_request(false);
+        r.messages[0].content = Some("😀".repeat(300_000));
+        assert!(serde_json::to_vec(&r).unwrap().len() > 1_048_576);
+        for res in [
+            c.chat_completion_overflow(&r).map(|_| ()),
+            c.chat_completion_stream_events(&r, &StreamCancel::new(), |_| {})
+                .map(|_| ()),
+        ] {
+            match res {
+                Err(ClientError::Status { status: 413, .. }) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn model_info_reads_n_ctx_overflow_modes_and_backend() {
+        let body = br#"{"object":"list","data":[{"id":"m","object":"model","template_opens_think":true,"n_ctx":8192,"overflow_modes":["compress","drop"],"backend":"cuda"}]}"#;
+        let info = model_info_from_list(body).unwrap().unwrap();
+        assert_eq!(info.n_ctx, Some(8192));
+        assert_eq!(
+            info.overflow_modes.as_deref(),
+            Some(&["compress".to_string(), "drop".to_string()][..])
+        );
+        assert_eq!(info.backend.as_deref(), Some("cuda"));
+        let old = br#"{"data":[{"id":"m"}]}"#;
+        let info = model_info_from_list(old).unwrap().unwrap();
+        assert_eq!(
+            (info.n_ctx, info.overflow_modes, info.backend),
+            (None, None, None)
+        );
+        let odd = br#"{"data":[{"id":"m","n_ctx":"big","overflow_modes":3}]}"#;
+        let info = model_info_from_list(odd).unwrap().unwrap();
+        assert_eq!((info.n_ctx, info.overflow_modes), (None, None));
+    }
+
+    #[test]
+    fn sse_extras_parse_and_odd_values_are_ignored() {
+        let mut acc = StreamAcc::default();
+        let mut seen = Vec::new();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_status":{"phase":"writing","elapsed_ms":4100,"tokens":212,"budget":1229}}"#,
+            &mut acc,
+            &mut |e| seen.push(format!("{e:?}")),
+        )
+        .unwrap();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"trimmed_messages":"x","compress_fallback":5,"artificer_compressed":"nope"}"#,
+            &mut acc,
+            &mut |e| seen.push(format!("{e:?}")),
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("writing") && seen[0].contains("212"));
+        assert_eq!(acc.extras, ChatExtras::default());
+    }
+
+    /// F5 notice: `summary_failed` on the final chunk reaches the extras; an odd value is
+    /// ignored like the other extras.
+    #[test]
+    fn summary_failed_on_the_final_chunk_reaches_the_extras() {
+        let mut acc = StreamAcc::default();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"summary_failed":true}"#,
+            &mut acc,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(acc.extras.summary_failed, Some(true));
+        let mut acc = StreamAcc::default();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"summary_failed":"yes"}"#,
+            &mut acc,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(acc.extras, ChatExtras::default());
+    }
+}
+
+/// 0.1.2 (desktop Options and context meter): the trigger and summary-size request
+/// fields, the `/v1/models` reply cap and trigger fields, and the compressed flags.
+#[cfg(test)]
+mod pr3_tests {
+    use super::*;
+
+    #[test]
+    fn trigger_and_summary_share_are_sent_only_when_set() {
+        let plain = serde_json::to_value(ChatCompletionRequest::user("hi", 8)).unwrap();
+        assert!(plain.get("compress_at").is_none());
+        assert!(plain.get("summary_target").is_none());
+        let mut r = ChatCompletionRequest::user("hi", 8);
+        r.overflow = Some("compress".into());
+        r.compress_at = Some(0.7);
+        r.summary_target = Some(0.1);
+        let j = serde_json::to_value(r).unwrap();
+        assert_eq!(j["compress_at"], 0.7);
+        assert_eq!(j["summary_target"], 0.1);
+    }
+
+    #[test]
+    fn model_info_reads_the_reply_cap_and_trigger_fields_leniently() {
+        let body = br#"{"object":"list","data":[{"id":"q","object":"model","n_ctx":32768,"overflow_modes":["compress","drop","error"],"backend":"cuda","overflow":"compress","max_reply_tokens":4096,"compress_at":0.8,"compress_at_tokens":26214,"summary_target":0.2,"summary_target_tokens":6554}]}"#;
+        let info = model_info_from_list(body).unwrap().unwrap();
+        assert_eq!(info.overflow.as_deref(), Some("compress"));
+        assert_eq!(info.max_reply_tokens, Some(4096));
+        assert_eq!(info.compress_at, Some(0.8));
+        assert_eq!(info.compress_at_tokens, Some(26214));
+        assert_eq!(info.summary_target, Some(0.2));
+        assert_eq!(info.summary_target_tokens, Some(6554));
+        // A server before 0.1.2: all absent, nothing fails.
+        let old = br#"{"data":[{"id":"o","n_ctx":8192}]}"#;
+        let info = model_info_from_list(old).unwrap().unwrap();
+        assert_eq!(info.max_reply_tokens, None);
+        assert_eq!(info.compress_at_tokens, None);
+        assert_eq!(info.overflow, None);
+        // Odd values are dropped one by one.
+        let odd = br#"{"data":[{"id":"x","max_reply_tokens":"lots","compress_at":"high","compress_at_tokens":5734,"overflow":3}]}"#;
+        let info = model_info_from_list(odd).unwrap().unwrap();
+        assert_eq!(info.max_reply_tokens, None);
+        assert_eq!(info.compress_at, None);
+        assert_eq!(info.compress_at_tokens, Some(5734));
+        assert_eq!(info.overflow, None);
+    }
+
+    #[test]
+    fn compressed_flags_reach_the_extras_on_the_stream_and_the_summary_is_unchanged() {
+        let mut acc = StreamAcc::default();
+        let mut seen = Vec::new();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_compressed":{"replaced_messages":30,"summary":"FACTS: Ada.","kept_messages":11,"summary_cut":true,"summary_omitted":false,"compress_debug":{"passes":2}}}"#,
+            &mut acc,
+            &mut |e| seen.push(format!("{e:?}")),
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            acc.extras.compressed,
+            Some(CompressedInfo {
+                replaced_messages: 30,
+                summary: "FACTS: Ada.".into(),
+                kept_messages: 11,
+            })
+        );
+        assert_eq!(acc.extras.summary_cut, Some(true));
+        assert_eq!(acc.extras.summary_omitted, Some(false));
+        // Without the flags (an older server) they stay unset; odd values are ignored.
+        let mut acc = StreamAcc::default();
+        apply_sse_event(
+            r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":null}],"artificer_compressed":{"replaced_messages":1,"summary":"S","kept_messages":1,"summary_omitted":"yes"}}"#,
+            &mut acc,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(acc.extras.compressed.is_some());
+        assert_eq!(acc.extras.summary_cut, None);
+        assert_eq!(acc.extras.summary_omitted, None);
+    }
+
+    #[test]
+    fn compressed_flags_reach_the_extras_on_the_non_stream_path() {
+        let body = br#"{"id":"o","object":"chat.completion","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"compressed":{"replaced_messages":4,"summary":"S","kept_messages":2,"summary_cut":false,"summary_omitted":true}}"#;
+        let e = extras_from_body(body);
+        assert_eq!(e.compressed.as_ref().map(|c| c.kept_messages), Some(2));
+        assert_eq!(e.summary_cut, Some(false));
+        assert_eq!(e.summary_omitted, Some(true));
+        let none = extras_from_body(br#"{"trimmed_messages":3}"#);
+        assert_eq!(none.trimmed_messages, Some(3));
+        assert_eq!((none.summary_cut, none.summary_omitted), (None, None));
+        assert_eq!(extras_from_body(b"not json"), ChatExtras::default());
     }
 }

@@ -92,6 +92,33 @@ pub enum Error {
     #[error("array length {len} is unreasonably large at offset {offset}")]
     ArrayTooLarge { len: u64, offset: u64 },
 
+    #[error(
+        "metadata arrays are nested more than {max} levels deep at offset {offset}; \
+         refusing to parse"
+    )]
+    ArrayNestingTooDeep { max: u32, offset: u64 },
+
+    #[error(
+        "array of {len} elements needs at least {min_bytes} bytes but only {remaining} bytes \
+         remaining at offset {offset}"
+    )]
+    ArrayExceedsFile {
+        len: u64,
+        min_bytes: u64,
+        remaining: u64,
+        offset: u64,
+    },
+
+    #[error(
+        "decoded metadata would need more than {limit} bytes of memory (the limit for this \
+         {file_len}-byte file) at offset {offset}; refusing to parse"
+    )]
+    MetadataTooLarge {
+        limit: usize,
+        file_len: usize,
+        offset: u64,
+    },
+
     #[error("cannot compute byte size for tensor type {ty:?} with shape {shape:?}")]
     UncomputableTensorSize {
         ty: crate::types::TensorType,

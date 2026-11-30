@@ -3,7 +3,7 @@
 //! Also folds OpenAI tool / function-call history into text the model can see.
 
 use artificer_core::{
-    render_chat_prompt, ChatMessage as CoreMessage, RenderedPrompt, TemplateSource, Tokenizer,
+    render_chat_prompt_with, ChatMessage as CoreMessage, RenderedPrompt, TemplateSource, Tokenizer,
 };
 
 use crate::api_types::ChatMessage;
@@ -25,11 +25,24 @@ pub fn messages_to_prompt(
     tools: &[Tool],
     mode: &ToolMode,
 ) -> Result<(RenderedPrompt, TemplateSource), String> {
+    messages_to_prompt_with(tokenizer, messages, tools, mode, None)
+}
+
+/// [`messages_to_prompt`] with the template's `enable_thinking` set when `Some`. Chat
+/// requests pass `None`; only the compress summarizer passes `Some(false)`.
+pub fn messages_to_prompt_with(
+    tokenizer: &Tokenizer,
+    messages: &[ChatMessage],
+    tools: &[Tool],
+    mode: &ToolMode,
+    enable_thinking: Option<bool>,
+) -> Result<(RenderedPrompt, TemplateSource), String> {
     let core_msgs = to_core_messages(messages, tools, mode);
     if core_msgs.is_empty() {
         return Err("chat messages must not be empty after formatting".into());
     }
-    let prompt = render_chat_prompt(tokenizer, &core_msgs, true).map_err(|e| e.to_string())?;
+    let prompt = render_chat_prompt_with(tokenizer, &core_msgs, true, enable_thinking)
+        .map_err(|e| e.to_string())?;
     let source = prompt.source();
     if let Some(e) = prompt.template_error() {
         tracing::warn!(error = %e, "chat request served with the built-in Vicuna format: the model's GGUF chat_template failed to render");
@@ -91,7 +104,8 @@ pub fn to_core_messages(
     out
 }
 
-/// Total character count of message contents (for request limits).
+/// Total UTF-8 byte length of message contents and tool-call strings (for request limits).
+/// The name is historical: it counts bytes, not characters.
 pub fn total_content_chars(messages: &[ChatMessage]) -> usize {
     messages
         .iter()

@@ -66,13 +66,22 @@ struct ErrorDetail {
 }
 
 pub fn err_response(status: StatusCode, message: impl Into<String>) -> Response {
+    err_response_code(status, None, message)
+}
+
+/// [`err_response`] with an OpenAI-style `error.code` (e.g. `context_length_exceeded`).
+pub fn err_response_code(
+    status: StatusCode,
+    code: Option<&'static str>,
+    message: impl Into<String>,
+) -> Response {
     (
         status,
         Json(ErrorBody {
             error: ErrorDetail {
                 message: message.into(),
                 type_: "invalid_request_error",
-                code: None,
+                code,
             },
         }),
     )

@@ -21,6 +21,28 @@ pub const MAX_STRING_LEN: u64 = 64 * 1024 * 1024; // 64 MiB
 /// Maximum array element count we accept when parsing metadata.
 pub const MAX_ARRAY_LEN: u64 = 100_000_000;
 
+/// Decoded metadata is held as one 32-byte `MetadataValue` per array element, so a 1-byte `u8`
+/// element costs 32 bytes of RAM. The reader therefore keeps a budget of decoded bytes for the
+/// whole file: `METADATA_BUDGET_PER_FILE_BYTE` times the file size, but never less than
+/// `MIN_METADATA_BUDGET` (small files) and never more than `MAX_METADATA_BUDGET` (an absolute
+/// ceiling). A real 150k-token vocabulary decodes to about 20-30 MB, and real files are mostly
+/// tensor data, so valid models stay far inside it. Typed `f32`/`i32` arrays inflate 8x and
+/// string arrays about 3-5x, so 16x leaves real metadata plenty of room.
+pub const METADATA_BUDGET_PER_FILE_BYTE: usize = 16;
+pub const MIN_METADATA_BUDGET: usize = 64 * 1024 * 1024;
+pub const MAX_METADATA_BUDGET: usize = 256 * 1024 * 1024;
+
+/// Fewest bytes one tensor-info record can occupy in a file: name length (8) + `n_dims` (4) +
+/// one dimension (8) + type (4) + offset (8). Used to bound the tensor table's reservation.
+pub const MIN_TENSOR_INFO_BYTES: usize = 32;
+
+/// Maximum number of array levels in one metadata value: an array is level 1, an array of
+/// arrays is level 2, and so on. Real GGUF files use level 1 only (llama.cpp's reader refuses
+/// arrays of arrays outright). The spec allows nesting, so a few levels stay readable, but the
+/// bound keeps the recursive parser's stack use constant: each level costs a hostile file only
+/// 12 bytes, so without a bound a file of about 1 MB overflows the stack and aborts the process.
+pub const MAX_ARRAY_DEPTH: u32 = 4;
+
 /// GGML tensor element / block types as stored in GGUF.
 ///
 /// Numeric values match the official GGUF specification.
@@ -314,6 +336,20 @@ impl ValueType {
             12 => Self::F64,
             _ => return None,
         })
+    }
+
+    /// Fewest bytes one value of this type occupies in the file.
+    pub fn min_encoded_len(self) -> u64 {
+        match self {
+            Self::U8 | Self::I8 | Self::Bool => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+            // `u64` length prefix.
+            Self::String => 8,
+            // `u32` element type + `u64` length.
+            Self::Array => 12,
+        }
     }
 
     pub fn name(self) -> &'static str {

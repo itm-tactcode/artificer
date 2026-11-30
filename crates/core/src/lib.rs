@@ -31,23 +31,29 @@ pub use backend::{
     create_backend, cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind, CpuBackend,
 };
 pub use chat_template::{
-    render_chat, render_chat_prompt, render_user_chat_prompt, render_user_prompt, ChatMessage,
-    RenderedPrompt, TemplateSource,
+    render_chat, render_chat_prompt, render_chat_prompt_with, render_user_chat_prompt,
+    render_user_prompt, ChatMessage, RenderedPrompt, TemplateSource,
 };
 pub use config::{
     moe_status, Architecture, ContextBudgetReport, FfnActivation, LayerType, LlamaConfig,
     ModelConfig, MoeStatus, NormKind, SsmConfig, EXPERIMENTAL_MOE_FLAG, MOE_FAMILIES,
 };
 pub use error::{CoreError, Result};
-pub use forward::{ForwardScratch, PrefillCancel, PrefillStatus};
+pub use forward::{
+    cpu_batched_prefill_from, cpu_prefill_chunk_scratch_bytes, ChunkDims, ForwardScratch,
+    PrefillCancel, PrefillStatus, CPU_BATCHED_PREFILL_ENV, CPU_PREFILL_CHUNK,
+    CPU_PREFILL_MIN_BATCH,
+};
 pub use kv::{KvCache, KvElem};
-pub use model::{LayerWeights, LlamaModel, WeightTensor};
+pub use model::{LayerWeights, LlamaModel, RopeFreqFactors, WeightTensor};
 pub use profile::{
     dump_stderr as profile_dump, enabled as profile_enabled, env_enabled as profile_env_enabled,
     note_decode_step, reset as profile_reset, set_active as profile_set_active,
 };
 pub use quant::pool_workers;
-pub use quant::simd::{avx2_enabled, avx512_enabled, avx512_vnni_enabled};
+pub use quant::simd::{
+    avx2_enabled, avx512_enabled, avx512_vnni_enabled, simd_kernel_path, simd_kernel_path_detected,
+};
 pub use sample::{sample_greedy, sample_token, Rng, SampleParams, XorShiftRng};
 pub use ssm::SsmCache;
 pub use sysmem::{

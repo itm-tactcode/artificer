@@ -8,6 +8,12 @@ use thiserror::Error;
 
 pub use artificer_core::{cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind};
 
+mod think_split;
+pub use think_split::{
+    final_split_thinking, hide_thinking, hide_thinking_chunks, split_thinking, ThinkHider,
+    ThinkSplit, ThinkState,
+};
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error(transparent)]
@@ -28,7 +34,8 @@ pub struct GenerateConfig {
     pub stop_on_eos: bool,
     /// Optional RNG seed; `None` uses entropy.
     pub seed: Option<u64>,
-    /// Extra stop token ids (in addition to EOS when `stop_on_eos`).
+    /// Extra stop token ids (in addition to EOS when `stop_on_eos`). These, and the chat
+    /// control stops from [`resolve_chat_stop_token_ids`], apply whatever `stop_on_eos` is.
     pub stop_token_ids: Vec<u32>,
     /// Stop when generated text contains any of these substrings (OpenAI `stop`).
     pub stop_strings: Vec<String>,
@@ -428,8 +435,9 @@ impl Engine {
     }
 
     /// Like [`generate_tokens_with_callback`](Self::generate_tokens_with_callback);
-    /// `is_cancelled` is polled during prefill (between CUDA prefill chunks, or before
-    /// every prompt token on the token-by-token path) and before every sampling step.
+    /// `is_cancelled` is polled during prefill (between CUDA prefill chunks, before each
+    /// 64-token chunk and between layers on the batched CPU path, or before every prompt
+    /// token on the token-by-token path) and before every sampling step.
     /// When it returns `true`, generation stops with [`FinishReason::Cancelled`]; a
     /// Stop during prefill returns no completion tokens and
     /// `timings.prefill_tokens` = prompt tokens processed before the Stop.
@@ -466,14 +474,16 @@ impl Engine {
             artificer_core::profile_set_active(false);
         }
         // Whole-prompt prefill (`LlamaModel::prefill`): batched GEMM prefill on CUDA
-        // when supported; token by token (one `forward` per prompt token, logits only on
-        // the last) on CPU, single-token prompts and legacy/unsupported CUDA configs —
-        // identical to the previous per-token loop. It leaves the last token's logits in
+        // when supported; batched 64-token chunks on CPU (bit-identical to the token path;
+        // `ARTIFICER_CPU_BATCHED_PREFILL=0` turns it off); token by token (one `forward`
+        // per prompt token, logits only on the last) for prompts under 4 tokens, MoE
+        // models and legacy/unsupported CUDA configs. It leaves the last token's logits in
         // `self.scratch.logits`; the first sampled token below is drawn from there.
         // Stop during prefill: `is_cancelled` is also polled between prefill
-        // chunks (CUDA batched chunks, or every token on the token-by-token path), so a
-        // cancel ends a long prefill within one chunk with `FinishReason::Cancelled` and no
-        // completion tokens. Caches are cleared at the start of every generation, so a
+        // chunks (CUDA batched chunks; CPU batched chunks and between their layers; or
+        // every token on the token-by-token path), so a cancel ends a long prefill within
+        // one chunk with `FinishReason::Cancelled` and no completion tokens. Caches
+        // (KV and SSM state) are cleared at the start of every generation, so a
         // partially filled cache is never reused.
         let status = self.model.prefill_cancellable(
             prompt_tokens,
@@ -994,6 +1004,13 @@ pub fn resolve_chat_stop_token_ids(tokenizer: &artificer_core::Tokenizer) -> Vec
             if !ids.contains(&id) {
                 ids.push(id);
             }
+        }
+    }
+    // Llama 3.x end-of-turn / end-of-text controls and GGUF eot/eom ids, by name or
+    // metadata (empty for vocabs without them).
+    for id in tokenizer.end_of_generation_ids() {
+        if !ids.contains(&id) {
+            ids.push(id);
         }
     }
     ids

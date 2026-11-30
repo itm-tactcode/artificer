@@ -23,11 +23,16 @@ Repository: <https://github.com/itm-tactcode/artificer>
 - Streaming emits whole UTF-8 characters: a multi-byte character split across tokens (byte-fallback or
   byte-level BPE pieces) is held until it is complete, so CLI, SSE and MCP output has no stray U+FFFD
 - Server: `GET /health`, `GET /v1/models`, `POST /v1/models/load`, `POST /v1/chat/completions` (SSE with
-  `"stream": true`, OpenAI `tools` / `tool_calls`), `POST /v1/chat/cancel`, and MCP at `POST /mcp`
+  `"stream": true`, OpenAI `tools` / `tool_calls`; optional request fields `overflow`, `history_summary` and
+  `summary_budget` for long chats), `POST /v1/chat/cancel`, `POST /v1/chat/skip`, and MCP at `POST /mcp`
 - MCP over stdio (`artificer mcp`), tools `chat` and `complete`
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.1.1
+## New in 0.1.2
+
+0.1.2 adds long-chat compression on the server (experimental), an Options panel and context meter in the desktop app, `artificer run --hide-thinking`, and stricter limits when loading GGUF files. It also ships macOS aarch64 (Apple Silicon) CLI and desktop downloads (CPU only; unsigned). Long-chat memory is experimental for all models: after several automatic compressions the model can lose earlier facts or state wrong values, so restate details that matter. See the [0.1.2 release notes](https://github.com/itm-tactcode/artificer/releases/tag/v0.1.2) and [SECURITY.md](SECURITY.md).
+
+### 0.1.1
 
 0.1.1 is a security update for the local server (`artificer serve` and the server the desktop app starts). The server
 now checks the `Host` and `Origin` headers, requires `Content-Type: application/json` on every `POST`, can require an
@@ -55,7 +60,7 @@ RoPE layout is chosen per architecture and follows llama.cpp `llama_model_rope_t
 
 | Arch | RoPE | CPU | CUDA | Checked against a model |
 |---|---|---|---|---|
-| `llama`, `llama4`, `deci`, `deepseek` (dense), `baichuan`, `internlm2`, `minicpm`, `xverse`, `olmo`, `command-r` | NORM | yes | yes | `llama` (a small llama-architecture GGUF) |
+| `llama`, `llama4`, `deci`, `deepseek` (dense), `baichuan`, `internlm2`, `minicpm`, `xverse`, `olmo`, `command-r` | NORM | yes | yes | `llama` (a small llama-architecture GGUF); Llama-3.2-3B-Instruct Q4_K_M with RoPE frequency factors vs llama.cpp, CPU and CUDA (Linux) |
 | `nemotron_h` (Mamba-2 SSM + attention hybrid) | none | yes | yes | Nemotron-3-Nano 4B |
 | `qwen2`, `qwen3` | NEOX (+ per-head q/k RMSNorm on `qwen3`) | yes | **no** (CPU only) | Qwen3-0.6B and Qwen2.5-0.5B-Instruct Q8_0 vs llama.cpp, CPU |
 | `qwen`, `gemma`, `gemma2` (sliding window), `gemma3`, `nemotron` | NEOX | yes | **no** (CPU only) | no: NEOX per llama.cpp, untested |
@@ -150,7 +155,7 @@ Building from source needs Rust and the committed `Cargo.lock`. The toolchain is
 
 ## Install a release binary
 
-Current releases ship the `artificer` command-line binary and the desktop app for Linux, Windows and macOS. Linux CUDA is the only GPU build; the Windows and macOS downloads run on the CPU. Each release has one CLI binary and one desktop download per platform and a `SHA256SUMS` file with the SHA256 checksum of every asset. The
+0.1.2 ships the `artificer` command-line binary and the desktop app for Linux x86_64, Windows x86_64 and macOS aarch64 (Apple Silicon). There is no macOS x86_64 build. Linux CUDA is the only GPU build; the Windows and macOS downloads run on the CPU. Each release has one CLI binary and one desktop download per platform and a `SHA256SUMS` file with the SHA256 checksum of every asset. The
 release notes record each asset's source commit, Rust toolchain (`rustc -V`) and checksum.
 
 - **Where the assets come from:** the Linux CLI binary is built locally with the optional `cuda` feature. The Windows
@@ -173,22 +178,18 @@ Get-FileHash .\<file> -Algorithm SHA256       # Windows: compare Hash with SHA25
 
 **The binaries are not signed**, so the OS warns the first time:
 
-- **macOS (Gatekeeper, macOS 15 Sequoia and later):** open the file once (macOS blocks it), then go to
-  **System Settings → Privacy & Security** and click **Open Anyway**, and confirm; or remove the quarantine flag
-  with `xattr -d com.apple.quarantine <file>`. Run `chmod +x <file>` if needed.
-- **macOS desktop app:** `Artificer.app` is unsigned (ad-hoc signature only). Same steps: open it once, then
-  **System Settings → Privacy & Security** → **Open Anyway**; or run `xattr -dr com.apple.quarantine Artificer.app`.
+- **macOS (Gatekeeper):** the macOS builds are unsigned, so macOS may block them the first time. Right-click the file or `Artificer.app` and choose **Open**, then confirm; or remove the quarantine flag with `xattr -d com.apple.quarantine <path>` (use `xattr -dr` for `Artificer.app`). On macOS 15 Sequoia and later you can also go to **System Settings → Privacy & Security** and click **Open Anyway**. For the CLI binary, run `chmod +x <file>` if needed.
 - **Windows (SmartScreen):** on the "Windows protected your PC" screen, click **More info**, then **Run anyway**.
 - **Linux:** `chmod +x <file>`; there is no signature check.
 
 **Desktop app.** The desktop app (Tauri 2, `desktop/`) is a release download on all three OS. It runs on
 the CPU only and starts its own local server: pick (or paste the path of) a `.gguf` file and the app runs the Artificer
 server inside the app, on a free port on `127.0.0.1`, with that file; it stops that server when you quit. You do not
-need to start `artificer serve` first. If an Artificer server with a model loaded already answers on
+need to start `artificer serve` first. If an Artificer server with a model loaded (without `--api-key` or `ARTIFICER_API_KEY`) already answers on
 `http://127.0.0.1:8080`, the app uses that one instead and leaves it running when you quit.
 
 - **GPU on Linux:** the desktop app has no GPU option of its own. Start the server on the GPU yourself, on the default
-  port, e.g. `artificer serve path/to/your-model.gguf --backend cuda`; the app finds it on `127.0.0.1:8080` and
+  port, e.g. `artificer serve path/to/your-model.gguf --backend cuda` (without `--api-key` or `ARTIFICER_API_KEY`); the app finds it on `127.0.0.1:8080` and
   reuses it.
 - **Windows tip:** if `artificer serve` stops with
   `error: could not listen on 127.0.0.1:8080 (… (os error 10013)). The port may be reserved by Windows or need more privileges; try --port <N>.`,
@@ -208,16 +209,11 @@ What each OS needs at run time:
 - **Windows x86_64:** a zip with `artificer-desktop.exe` (plus README, licenses, notices). It needs the Microsoft Edge
   WebView2 Runtime, which is preinstalled on Windows 11 and current Windows 10; otherwise install the WebView2 Runtime
   from Microsoft. CPU only.
-- **macOS aarch64:** a zip with the unsigned `Artificer.app` (plus licenses and notices); unzip it, move it to
+- **macOS aarch64 (Apple Silicon):** a zip with the unsigned `Artificer.app` (plus licenses and notices); unzip it, move it to
   Applications and follow the Gatekeeper step above. CPU only.
 
 From a source checkout, `scripts/install.sh` builds the CLI and the desktop app and installs both (Linux; see
 [Build](#build)).
-
-- **Known issue (desktop app and MoE):** the desktop app has no `--experimental-moe` option of its own, and its
-  built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the
-  default port 8080 with a model loaded; the app reuses it. Otherwise the desktop shows the refusal as a model load
-  error.
 
 ## Numerics
 
@@ -242,8 +238,8 @@ The binary is `target/release/artificer`. Local install (Linux): `scripts/instal
 artificer inspect    <MODEL> [--metadata] [--tensors]       GGUF header, metadata, tensor inventory
 artificer run        <MODEL> -p <PROMPT> [options]          one-shot generation (chat template applied; --raw skips it)
 artificer bench      <MODEL> [-p PROMPT] [--runs N] [--warmup N]   prefill / decode tok/s and peak RSS
-artificer serve      <MODEL> [--host H] [--port P] [--model-id ID] [--cpu-fallback] [--api-key KEY]   OpenAI-compatible HTTP + MCP at POST /mcp
-artificer mcp        <MODEL> [--model-id ID]                MCP over stdio (JSON-RPC, newline-delimited; logs on stderr)
+artificer serve      <MODEL> [--host H] [--port P] [--model-id ID] [--cpu-fallback] [--api-key KEY] [--overflow compress|drop|error]   OpenAI-compatible HTTP + MCP at POST /mcp
+artificer mcp        <MODEL> [--model-id ID] [--overflow compress|drop|error]   MCP over stdio (JSON-RPC, newline-delimited; logs on stderr)
 artificer perplexity <MODEL> -f <FILE> [-c N] [--chunks N] [-t N]   perplexity, llama-perplexity method
 ```
 
@@ -255,7 +251,7 @@ Shared options (see `artificer <command> --help`):
 - `--kv-f16`: half-size KV cache
 - `--experimental-moe` (`run`, `bench`, `serve`, `mcp`, `perplexity`): allow experimental MoE families (CPU
   only; prints a one-line warning). `serve` applies it to `POST /v1/models/load` too
-- `run` only: `--max-tokens` (default 1024), `--temperature` (default 0), `--top-k` (40), `--top-p` (0.95),
+- `run` only: `--max-tokens` (default 1024, held to half the context), `--temperature` (default 0), `--top-k` (40), `--top-p` (0.95),
   `--seed`, `--stop` (repeatable), `--raw`
 - `bench`: `--max-tokens` (default 64)
 - `serve --cpu-fallback` (or `ARTIFICER_CPU_FALLBACK=1`): if CUDA cannot start, serve on the CPU and report
@@ -267,6 +263,32 @@ Shared options (see `artificer <command> --help`):
   `ARTIFICER_ALLOWED_ORIGINS`): extra `Host` / `Origin` values to accept; `*` turns that check off. By default only
   loopback names on the server's own port, and no `Origin` or a loopback one, are accepted, and every `POST` must be
   `Content-Type: application/json`. See [SECURITY.md](SECURITY.md)
+- `serve` / `mcp --max-reply-tokens N`: the largest reply in tokens, thinking included, from 16 up to half the
+  context (default: half the context). A request's `max_tokens` is held to it and to the room left in the context;
+  `GET /v1/models` reports it as `max_reply_tokens`
+- `serve --compress-at SHARE` / `--summary-target SHARE` (`serve` only; `artificer mcp` does not take them): the
+  overflow trigger (0.50 to 0.90, default 0.80) and the summary's ceiling (0.05 to 0.30, default 0.20) as shares of
+  the context; a request's `compress_at` / `summary_target` field overrides them
+
+`--overflow` sets the server's default mode, and a request's "overflow"
+field overrides it for that request. When a chat's prompt reaches the
+overflow trigger, used by compress and drop (80% of the context by default; set it from 50% to 90%
+with --compress-at or a request's "compress_at" field), the server either
+compresses older turns into a summary (compress) or removes the oldest
+turns (drop). With error, it does neither and returns
+context_length_exceeded (HTTP 400) once the chat no longer fits.
+By default it compresses on CUDA and drops on CPU; below a 4,096-token
+context, compress is not available and the default is drop. There,
+`--overflow compress` stops the server at startup, and a request that
+sends "overflow": "compress" is refused (HTTP 400) once its chat reaches
+the trigger.
+
+The summary is written by the model and may leave things out. If it is
+still over its target after the allowed passes, it is cut and the
+response is flagged summary_cut. If the user stops (cancels) or skips a
+compress, the oldest turns are removed for that reply and the response
+carries compress_fallback. In every mode, a single message too
+long to fit on its own returns context_length_exceeded.
 
 `perplexity` needs a file of at least 2 × `-c` tokens. It scores the second half of each chunk and prints
 `[k]ppl,` per chunk and `Final estimate: PPL = X +/- Y`.
@@ -275,8 +297,8 @@ The CLI (`run`) and the HTTP API (`POST /v1/chat/completions`) do not strip or h
 model's thinking, through its closing `</think>`, appears in the printed reply and in the response content (when
 the chat template itself opens `<think>`, as Nemotron's does, the opening tag is missing from the output; the
 thinking and the closing `</think>` still appear). Reasoning text is model output and may be inaccurate or
-incomplete; it is not an explanation of how the answer was produced. The desktop app streams
-that block live into a collapsible section, collapsed by default behind a "Thought for Ns · N tokens" header; on its non-streaming fallback path (used only when streaming isn't available) the thinking still appears unfolded. The non-stream response and the final SSE
+incomplete; it is not an explanation of how the answer was produced. The desktop app folds
+that block away behind a collapsed "Thought for Ns · N tokens" header. The non-stream response and the final SSE
 chunk always report thinking tokens and time separately as top-level `tokens.thinking` and `thinking_ms` (prefill
 excluded; `0` when there was no thinking). The OpenAI `usage` object is unchanged (`prompt_tokens`,
 `completion_tokens`, `total_tokens`); thinking tokens are included in `usage.completion_tokens`.
@@ -375,6 +397,26 @@ CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) runs on every 
 
 CUDA tests and model-backed tests are not run in CI; the desktop app's Rust and window-script tests run in all three desktop jobs (macOS on manual dispatch only). Nothing is released or published by CI.
 
+## Known issues
+
+- Long-chat memory is experimental in 0.1.2 for all models. In long chats with several automatic compressions, the model can lose earlier facts, or state wrong or invented values. There are two causes: compression can drop facts, and the answer step doesn't always use facts the summary still holds. Fixing this is planned as the lead item for 0.1.3. Drop mode removes the oldest turns entirely, so the model no longer sees them. If a detail matters, restate it in your message.
+- On some Windows machines port 8080 is reserved, so `artificer serve` stops with `could not listen on 127.0.0.1:8080` (os error 10013). Start it on another port with `--port <N>`, for example `--port 8081`. The desktop app's own server uses a free port, but the app reuses an existing server only on 8080. See also the Windows tip under [Install a release binary](#install-a-release-binary).
+- `--host LOCALHOST` (or another upper-case spelling) is treated as a non-loopback host, so it needs a key or `--allow-insecure-bind`. Use `--host localhost`.
+- If `ARTIFICER_API_KEY` is set where the desktop app starts, the app sends it to the server on `127.0.0.1:8080` when that server asks for a key. The app cannot tell who is answering on that port, so a program on your computer that takes the port could receive the key. Until this is fixed, if that risk matters to you, don't set `ARTIFICER_API_KEY` where the desktop app starts, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). A fix is planned.
+- Some GGUF files with RoPE frequency factors are still refused with "RoPE frequency factors are not supported": per-layer factor tensors (`blk.N.rope_freqs.weight`), Phi-3 LongRoPE, and factors on non-`llama` or NEOX-style models.
+- The 0.1.0 known issues about the desktop app (no Markdown rendering, the view after a context reset, the history cap) and about reasoning text in the CLI and HTTP API still apply.
+- The desktop app has no `--experimental-moe` option of its own, and its built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the default port 8080 with a model loaded (without `--api-key` or `ARTIFICER_API_KEY`); the app reuses it. Otherwise the desktop shows the refusal as a model load error.
+
+## Coming in 0.1.3
+
+These items are planned, not promised: plans, scope and timing may change, and there are no dates.
+
+- Fixing long-chat memory: after several automatic compressions the model can lose earlier facts, or invent values. This is the lead item.
+- CPU speed and cache reuse.
+- Context-meter fixes.
+- Scroll-lock: the chat view stays where you scrolled while a reply streams.
+- Signed releases.
+
 ## License
 
 Licensed under either of
@@ -386,5 +428,3 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work, as
 defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
-
-Product and company names mentioned here are trademarks of their respective owners; Artificer is not affiliated with or endorsed by them.

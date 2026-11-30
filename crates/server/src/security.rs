@@ -116,9 +116,20 @@ impl Security {
         }
         let o = normalize_origin(origin);
         let bound = self.port;
-        let loopback = LOOPBACK_NAMES.iter().any(|name| {
-            o == format!("http://{name}:{bound}") || (bound == 80 && o == format!("http://{name}"))
-        });
+        // A non-standard loopback `--host` (e.g. `127.0.0.2`) is also its own origin, like the
+        // usual loopback names. A non-loopback `--host` is not: it needs `--allowed-origins`.
+        let own_loopback = self
+            .configured_host
+            .as_deref()
+            .filter(|h| is_loopback_host(h));
+        let loopback = LOOPBACK_NAMES
+            .iter()
+            .copied()
+            .chain(own_loopback)
+            .any(|name| {
+                o == format!("http://{name}:{bound}")
+                    || (bound == 80 && o == format!("http://{name}"))
+            });
         loopback || self.extra_origins.contains(&o)
     }
 
@@ -735,6 +746,140 @@ mod tests {
         );
     }
 
+    // ── `POST /v1/chat/skip` (0.1.2) behind the same gates ──
+
+    /// [`live`] with the skip route, as `routes.rs` mounts it, plus `/health`.
+    fn live_skip(cfg: ServerConfig) -> Live {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sec = Arc::new(Security::new(&cfg, port).unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let app = apply(
+                    Router::new()
+                        .route("/health", get(|| async { "ok" }))
+                        .route("/v1/chat/skip", post(|| async { "skipped" })),
+                    sec,
+                );
+                let l = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(l, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        Live {
+            port,
+            stop: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    #[test]
+    fn live_skip_needs_json_content_type_415() {
+        let srv = live_skip(cfg("127.0.0.1"));
+        let p = srv.port;
+        let h = format!("Host: 127.0.0.1:{p}");
+        let post = |ct: &str, body: &str| {
+            status(p, &format!("POST /v1/chat/skip HTTP/1.1\r\n{h}{ct}"), body)
+        };
+        assert_eq!(post("", ""), 415, "bodyless skip");
+        assert_eq!(post("", "{}"), 415);
+        assert_eq!(post("\r\nContent-Type: text/plain", "{}"), 415);
+        assert_eq!(
+            post("\r\nContent-Type: application/x-www-form-urlencoded", "{}"),
+            415
+        );
+        assert_eq!(post(&format!("\r\n{JSON}"), "{}"), 200);
+        assert_eq!(
+            post("\r\nContent-Type: application/json; charset=utf-8", "{}"),
+            200
+        );
+    }
+
+    #[test]
+    fn live_skip_rejects_a_foreign_host_or_origin_403() {
+        let srv = live_skip(cfg("127.0.0.1"));
+        let p = srv.port;
+        let post = |head: &str| {
+            status(
+                p,
+                &format!("POST /v1/chat/skip HTTP/1.1\r\n{head}\r\n{JSON}"),
+                "{}",
+            )
+        };
+        assert_eq!(post(&format!("Host: 127.0.0.1:{p}")), 200);
+        assert_eq!(post("Host: evil.example"), 403, "foreign Host");
+        assert_eq!(
+            post(&format!("Host: evil.example:{p}")),
+            403,
+            "rebinding Host"
+        );
+        assert_eq!(
+            post(&format!(
+                "Host: 127.0.0.1:{p}\r\nOrigin: http://evil.example"
+            )),
+            403,
+            "foreign Origin"
+        );
+        assert_eq!(
+            post(&format!(
+                "Host: 127.0.0.1:{p}\r\nOrigin: http://localhost:{p}"
+            )),
+            200
+        );
+        // A text/plain "simple" request from a foreign page stops at the Origin gate first.
+        assert_eq!(
+            status(
+                p,
+                &format!("POST /v1/chat/skip HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://evil.example\r\nContent-Type: text/plain"),
+                "{}"
+            ),
+            403
+        );
+    }
+
+    #[test]
+    fn live_skip_needs_the_api_key_401() {
+        let mut c = cfg("127.0.0.1");
+        c.api_key = ApiKey::new("s3cret-key");
+        let srv = live_skip(c);
+        let p = srv.port;
+        let h = format!("Host: 127.0.0.1:{p}");
+        let skip = |auth: &str, ct: &str| {
+            status(
+                p,
+                &format!("POST /v1/chat/skip HTTP/1.1\r\n{h}{ct}{auth}"),
+                "{}",
+            )
+        };
+        let json = format!("\r\n{JSON}");
+        assert_eq!(skip("", &json), 401, "missing key");
+        assert_eq!(skip("\r\nAuthorization: Bearer wrong", &json), 401);
+        assert_eq!(skip("\r\nAuthorization: Basic s3cret-key", &json), 401);
+        // 401 comes before the Content-Type check.
+        assert_eq!(skip("", ""), 401);
+        assert_eq!(skip("\r\nAuthorization: Bearer s3cret-key", &json), 200);
+        assert_eq!(skip("\r\nAuthorization: Bearer s3cret-key", ""), 415);
+        // The Host gate still runs first.
+        assert_eq!(
+            status(
+                p,
+                &format!("POST /v1/chat/skip HTTP/1.1\r\nHost: evil.example\r\n{JSON}"),
+                "{}"
+            ),
+            403
+        );
+    }
+
     #[test]
     fn live_401_body_does_not_echo_the_key() {
         let mut c = cfg("127.0.0.1");
@@ -757,5 +902,53 @@ mod tests {
             "{reply}"
         );
         assert!(!reply.contains("s3cret"), "{reply}");
+    }
+}
+
+#[cfg(test)]
+mod own_loopback_origin_tests {
+    use super::*;
+
+    fn sec(host: &str, port: u16) -> Security {
+        let cfg = ServerConfig {
+            host: host.into(),
+            ..ServerConfig::default()
+        };
+        Security::new(&cfg, port).unwrap()
+    }
+
+    #[test]
+    fn a_non_default_loopback_bind_accepts_its_own_origin_only() {
+        let s = sec("127.0.0.2", 5000);
+        for ok in [
+            "http://127.0.0.2:5000",
+            "HTTP://127.0.0.2:5000",
+            "http://127.0.0.1:5000",
+            "http://localhost:5000",
+        ] {
+            assert!(s.origin_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.3:5000",
+            "http://127.0.0.2:5001",
+            "https://127.0.0.2:5000",
+            "http://127.0.0.2",
+        ] {
+            assert!(!s.origin_allowed(bad), "{bad}");
+        }
+        assert!(sec("127.0.0.2", 80).origin_allowed("http://127.0.0.2"));
+    }
+
+    #[test]
+    fn a_non_loopback_bind_still_needs_allowed_origins() {
+        for host in ["0.0.0.0", "::", "192.168.1.20", "box.lan"] {
+            let s = sec(host, 5000);
+            let own = match host {
+                "::" => "http://[::]:5000".to_string(),
+                h => format!("http://{h}:5000"),
+            };
+            assert!(!s.origin_allowed(&own), "{own}");
+            assert!(s.origin_allowed("http://127.0.0.1:5000"), "{host}");
+        }
     }
 }

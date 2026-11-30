@@ -13,7 +13,8 @@ pub struct RequestLimits {
     pub max_body_bytes: usize,
     /// Max chat messages per request.
     pub max_messages: usize,
-    /// Max total characters across all message contents.
+    /// Max total UTF-8 bytes across all message contents (and tool-call strings). The name is
+    /// historical: the limit counts bytes, so non-ASCII text reaches it in fewer characters.
     pub max_prompt_chars: usize,
 }
 
@@ -49,6 +50,15 @@ pub struct ServerConfig {
     pub api_key: Option<ApiKey>,
     /// Allow a non-loopback `host` with no `api_key` (`--allow-insecure-bind`).
     pub allow_insecure_bind: bool,
+    /// `--overflow`: the mode for requests without `overflow`. `None`: compress on CUDA,
+    /// drop on CPU (from the backend actually in use), drop below a 4,096-token context.
+    pub overflow_default: Option<crate::OverflowMode>,
+    /// `--max-reply-tokens`: the reply cap. `None`: `n_ctx / 2`, resolved after auto-ctx.
+    pub max_reply_tokens: Option<usize>,
+    /// `--compress-at`: the trigger share (0.50-0.90). `None`: 0.80.
+    pub compress_at: Option<f64>,
+    /// `--summary-target`: the summary ceiling share (0.05-0.30). `None`: 0.20.
+    pub summary_target: Option<f64>,
 }
 
 /// A bearer token for the HTTP API. `Debug` never prints it.
@@ -105,6 +115,10 @@ impl Default for ServerConfig {
             allowed_origins: Vec::new(),
             api_key: None,
             allow_insecure_bind: false,
+            overflow_default: None,
+            max_reply_tokens: None,
+            compress_at: None,
+            summary_target: None,
         }
     }
 }

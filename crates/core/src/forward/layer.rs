@@ -5,7 +5,7 @@ use crate::error::{CoreError, Result};
 use crate::kv::KvCache;
 use crate::model::{LayerWeights, LlamaModel};
 use crate::ops::{
-    add_inplace, apply_rope, apply_rope_neox, gelu_inplace, mul_inplace, qk_rmsnorm_inplace,
+    add_inplace, apply_rope_ff, apply_rope_neox, gelu_inplace, mul_inplace, qk_rmsnorm_inplace,
     relu_sqr_inplace, scale_inplace, silu_inplace, softcap_inplace, softmax_inplace,
 };
 
@@ -86,26 +86,22 @@ pub(super) fn attention_block(
 
     // Nemotron-H / hybrid: no positional embeddings (paper). Dense arches use RoPE.
     if !cfg.architecture.is_hybrid() && n_rot > 0 && cfg.rope_freq_base > 0.0 {
-        let rope = match cfg.rope_type {
-            RopeType::Norm => apply_rope,
-            RopeType::Neox => apply_rope_neox,
-        };
-        rope(
-            &mut scratch.q,
-            n_head,
-            head_dim,
-            pos,
-            cfg.rope_freq_base,
-            n_rot,
-        );
-        rope(
-            &mut scratch.k,
-            n_head_kv,
-            head_dim,
-            pos,
-            cfg.rope_freq_base,
-            n_rot,
-        );
+        match cfg.rope_type {
+            RopeType::Norm => {
+                // Llama 3.x `rope_freqs.weight` (None for every other model: plain RoPE).
+                let ff = model.rope_freq_factors();
+                let fb = cfg.rope_freq_base;
+                apply_rope_ff(&mut scratch.q, n_head, head_dim, pos, fb, n_rot, ff);
+                apply_rope_ff(&mut scratch.k, n_head_kv, head_dim, pos, fb, n_rot, ff);
+            }
+            RopeType::Neox => {
+                // The loader refuses freq factors with NEOX RoPE.
+                debug_assert!(model.rope_freqs.is_none());
+                let fb = cfg.rope_freq_base;
+                apply_rope_neox(&mut scratch.q, n_head, head_dim, pos, fb, n_rot);
+                apply_rope_neox(&mut scratch.k, n_head_kv, head_dim, pos, fb, n_rot);
+            }
+        }
     }
 
     // Gemma: scale Q by 1/√d and use attention scale 1.0.

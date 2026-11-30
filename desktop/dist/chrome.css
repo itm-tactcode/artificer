@@ -421,7 +421,7 @@ body {
   cursor: default;
 }
 
-/* Empty-state addendum (empty-state.css) gives these a display value, which would beat the
+/* Empty-state (empty-state.css) gives these a display value, which would beat the
    [hidden] attribute app.js toggles; keep hidden meaning hidden. */
 .weights-pathrow[hidden],
 .weights-status[hidden],
@@ -434,3 +434,184 @@ body {
 [data-health-endpoint][hidden] {
   display: none;
 }
+
+/* ---- 0.1.2: Options menu, Enter-to-send hint, compressing row, SKIP, dividers ----------
+   Built from the design mock; the mock's hover and
+   focus classes are the real :hover / :focus-visible here. Every colour is an existing token;
+   the only new one is the focus ring (2px --cyan-soft, the 3:1 fix). */
+:root {
+  --focus-ring: 2px solid var(--cyan-soft);
+}
+.window { position: relative; }
+
+.opt-btn {
+  display: inline-flex; align-items: center; gap: 0.4rem; margin: 0; padding: 0.2rem 0.6rem;
+  font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--text-muted); background: transparent; border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+}
+.opt-btn svg { width: 13px; height: 13px; }
+.opt-btn svg circle { fill: var(--bg-elevated); }
+.opt-btn:hover { color: var(--text); border-color: var(--border-cyan); }
+.opt-btn[aria-expanded="true"] { color: var(--cyan-soft); background: var(--cyan-dim); border-color: var(--border-cyan); }
+.opt-btn:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+
+.opt-pop {
+  position: absolute; top: 50px; right: 0.85rem; width: 320px; z-index: 5;
+  max-height: calc(100% - 58px); overflow-y: auto;
+  background: var(--bg-card); border: 1px solid var(--border-cyan); border-radius: var(--radius);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 229, 255, 0.04);
+}
+.opt-pop::-webkit-scrollbar { width: 0; }
+.opt-pop[hidden] { display: none; }
+.opt-head {
+  display: flex; justify-content: space-between; align-items: center; padding: 0.55rem 0.85rem; border-bottom: 1px solid var(--border);
+  font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan);
+}
+.opt-head .esc { color: var(--text-dim); letter-spacing: 0.04em; text-transform: none; }
+.opt-sec { padding: 0.75rem 0.85rem; border-bottom: 1px solid var(--border); }
+.opt-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.opt-label { font-size: 0.9rem; color: var(--text); line-height: 1.3; }
+.opt-help { margin: 0.35rem 0 0; font-size: 0.8rem; line-height: 1.5; color: var(--text-muted); }
+.opt-help[hidden] { display: none; }
+/* --text-muted (6.3:1): the line carries information. */
+.opt-limit { color: var(--text-muted); font-family: var(--mono); font-size: 0.7rem; }
+kbd {
+  font-family: var(--mono); font-size: 0.68rem; padding: 0.05rem 0.35rem; border: 1px solid var(--border); border-bottom-width: 2px;
+  border-radius: 4px; color: var(--text); background: var(--bg);
+}
+
+.switch { position: relative; flex: 0 0 auto; width: 36px; height: 20px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); padding: 0; cursor: pointer; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-dim); }
+.switch[aria-checked="true"] { background: var(--cyan); border-color: var(--cyan); }
+.switch[aria-checked="true"]::after { left: 19px; background: var(--bg); }
+.switch:focus-visible { outline: var(--focus-ring); outline-offset: 3px; }
+
+.seg { display: flex; margin-top: 0.55rem; border: 1px solid var(--border); border-radius: 8px; overflow: visible; background: var(--bg); }
+.seg button {
+  flex: 1; margin: 0; padding: 0.4rem 0; font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--text-muted); background: transparent; border: 0; border-right: 1px solid var(--border); cursor: pointer;
+}
+.seg button:first-child { border-radius: 7px 0 0 7px; }
+.seg button:last-child { border-right: 0; border-radius: 0 7px 7px 0; }
+.seg button[aria-checked="true"] { color: var(--cyan-soft); background: var(--cyan-dim); box-shadow: inset 0 0 0 1px var(--border-cyan); }
+.seg button:focus-visible { outline: var(--focus-ring); outline-offset: 2px; position: relative; z-index: 1; }
+.field { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.55rem; }
+.field input { width: 7rem; padding: 0.4rem 0.6rem; font-family: var(--mono); font-size: 0.8rem; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+.field input:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.field input.is-custom { border-color: var(--border-cyan); }
+.field input[aria-invalid="true"] { border-color: var(--warn); }
+.field span { font-family: var(--mono); font-size: 0.7rem; color: var(--text-dim); letter-spacing: 0.04em; white-space: nowrap; }
+.flabel { font-size: 0.8rem; color: var(--text-muted); min-width: 5.2rem; }
+
+.radio { display: flex; gap: 0.6rem; align-items: flex-start; margin-top: 0.5rem; padding: 0.45rem 0.55rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); cursor: pointer; }
+.radio .dot { flex: 0 0 auto; width: 14px; height: 14px; margin-top: 0.15rem; border-radius: 50%; border: 1px solid var(--text-dim); background: transparent; }
+.radio[aria-checked="true"] { border-color: var(--border-cyan); background: var(--cyan-dim); }
+.radio[aria-checked="true"] .dot { border-color: var(--cyan); box-shadow: inset 0 0 0 3px var(--bg); background: var(--cyan); }
+.radio .t { font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text); }
+.radio .h { display: block; font-size: 0.78rem; line-height: 1.4; color: var(--text-muted); margin-top: 0.1rem; }
+.radio:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.def { font-size: 0.58rem; letter-spacing: 0.08em; color: var(--cyan-soft); border: 1px solid var(--border-cyan); border-radius: 4px; padding: 0 0.3rem; margin-left: 0.35rem; vertical-align: 1px; }
+.def[hidden] { display: none; }
+.hint { display: flex; align-items: center; gap: 0.4rem; margin: 0.5rem 0 0; font-family: var(--mono); font-size: 0.68rem; color: var(--text-muted); }
+.opt-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.6rem 0.85rem; font-size: 0.75rem; color: var(--text-dim); }
+.reset {
+  flex: 0 0 auto; white-space: nowrap; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--text-muted); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 0.25rem 0.5rem; cursor: pointer;
+}
+.reset:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.scroll-cue {
+  position: sticky; bottom: 0; padding: 1.4rem 0 0.4rem; text-align: center; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em;
+  color: var(--cyan-soft); background: linear-gradient(transparent, var(--bg-card) 60%); pointer-events: none;
+}
+.scroll-cue[hidden] { display: none; }
+
+.composer textarea:focus-visible { outline: var(--focus-ring); outline-offset: 0; border-color: var(--border-cyan); }
+.composer textarea:disabled { color: var(--text-dim); opacity: 0.6; }
+.composer-send { display: inline-flex; align-items: center; justify-content: center; gap: 0.45rem; }
+.composer-send:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.kbd-hint { padding: 0 1rem 0.5rem; font-family: var(--mono); font-size: 0.68rem; color: var(--text-dim); text-align: right; background: var(--bg-elevated); }
+.kbd-hint kbd { font-size: 0.62rem; }
+.kbd-hint[hidden] { display: none; }
+
+/* STOP while a reply streams and SKIP while compressing: amber fill, dark text (mock 06/12b). */
+.composer-send.stop { color: var(--bg); background: var(--warn); border-color: var(--warn); }
+.composer-send.stop:hover { background: color-mix(in srgb, var(--warn) 85%, #fff); border-color: color-mix(in srgb, var(--warn) 85%, #fff); }
+.composer-send.stop:active { background: color-mix(in srgb, var(--warn) 82%, #000); border-color: color-mix(in srgb, var(--warn) 82%, #000); transform: translateY(1px); }
+.composer-send.stop .sq { width: 8px; height: 8px; background: currentColor; border-radius: 1px; flex: 0 0 auto; }
+.composer-send.stop .skip { width: 11px; height: 9px; flex: 0 0 auto; }
+
+/* Divider above the first turn the model still sees; the turns above it dim. */
+.turn.is-trimmed { opacity: 0.55; }
+.turn[hidden] { display: none; }
+.trim-div { display: flex; align-items: center; gap: 0.75rem; margin: 0.25rem 0; font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.02em; color: var(--text-muted); white-space: nowrap; }
+.trim-div::before, .trim-div::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--border); }
+/* Fallback / skipped note: a muted system line above the reply, styled like the dividers
+   but in the sans UI font, and it may wrap. */
+.sys-note { display: flex; align-items: center; gap: 0.75rem; margin: 0.25rem 0; font-family: var(--font); font-size: 0.7rem; color: var(--text-muted); text-align: center; }
+.sys-note::before, .sys-note::after { content: ""; flex: 1 1 auto; min-width: 1.5rem; height: 1px; background: var(--border); }
+
+/* Compressing row (summary being read, then written). */
+.compress-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem; padding: 0.55rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-elevated); font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.02em; color: var(--text-muted);
+}
+.compress-row .pip { width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 8px rgba(0, 229, 255, 0.55); flex: 0 0 auto; animation: compress-pulse 1.4s ease-in-out infinite; }
+.compress-row .lbl { color: var(--text); }
+.compress-row .bar { flex: 1 1 auto; height: 2px; border-radius: 2px; background: var(--border); position: relative; overflow: hidden; }
+.compress-row .bar::after { content: ""; position: absolute; top: 0; left: 28%; width: 22%; height: 100%; background: linear-gradient(90deg, transparent, var(--cyan), transparent); }
+.compress-row .bar.det::after { left: 0; width: var(--p, 0%); background: var(--cyan); box-shadow: 0 0 6px rgba(0, 229, 255, 0.5); }
+.compress-row .time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.cpu-line { flex-basis: 100%; padding-left: calc(6px + 0.65rem); color: var(--text-dim); font-size: 0.68rem; }
+@keyframes compress-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .compress-row .pip { animation: none; } }
+
+/* ---- 0.1.2: context meter ----
+   A strip under the composer: the meter left, the Ctrl+Enter hint right. Existing tokens only. */
+.ctx-strip { display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  padding: 0 0.85rem 0.5rem; background: var(--bg-elevated);
+  font-family: var(--mono); font-size: 0.68rem; color: var(--text-dim); }
+.ctx-strip[hidden] { display: none; }
+.ctx-meter { display: inline-flex; align-items: center; gap: 0.55rem; white-space: nowrap; }
+.ctx-meter[hidden] { display: none; }
+.ctx-label { text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); }
+.ctx-bar { position: relative; flex: 0 0 auto; width: 96px; height: 4px; border-radius: 2px; background: var(--border); }
+.ctx-fill { position: absolute; left: 0; top: 0; bottom: 0; width: var(--u, 0%); max-width: 100%; border-radius: 2px; background: var(--cyan); transition: width 150ms ease; }
+.ctx-tick { position: absolute; left: var(--t, 80%); top: -2px; width: 1px; height: 8px; background: var(--text-muted); }
+.ctx-tick[hidden] { display: none; }
+.ctx-frac { font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.ctx-word { color: var(--text-muted); }
+.ctx-word[hidden] { display: none; }
+.ctx-meter.is-near .ctx-fill { background: var(--warn); }
+.ctx-meter.is-near .ctx-frac, .ctx-meter.is-near .ctx-word { color: var(--text); }
+/* Compressing: the fill pulses like the compressing row's pip; still under reduced motion. */
+.ctx-meter.is-busy .ctx-fill { animation: compress-pulse 1.4s ease-in-out infinite; }
+.ctx-strip .kbd-hint { padding: 0; background: none; margin-left: auto; }
+/* 683@1.5 short form: no label, no state word, 56px bar, fraction stays. */
+@media (max-width: 700px) {
+  .ctx-label, .ctx-word { display: none; }
+  .ctx-bar { width: 56px; }
+  .ctx-frac .sp { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ctx-fill { transition: none; }
+  .ctx-meter.is-busy .ctx-fill { animation: none; }
+}
+
+/* ---- 0.1.2: Options, the trigger and the summary size (O1-O4), from existing rules ---- */
+.field input.pct { width: 3.5rem; }
+.field.pctf .flabel { min-width: 6.2rem; flex: 0 0 auto; white-space: nowrap; }
+.field input:disabled { color: var(--text-dim); background: var(--bg-elevated); border-color: var(--border); cursor: not-allowed; }
+.field.is-off .flabel { color: var(--text-dim); }
+/* The token count carries information: --text-muted (6.3:1); the disabled row stays dim. */
+.field.pctf span { color: var(--text-muted); }
+.field.pctf.is-off span { color: var(--text-dim); }
+/* One muted conflict line: the .stream-notice look (2px --warn rule, muted text). */
+.opt-conflict { margin: 0.5rem 0 0; padding-left: 0.6rem; border-left: 2px solid var(--warn); font-size: 0.8rem; line-height: 1.45; color: var(--text-muted); }
+.opt-conflict[hidden] { display: none; }
+
+/* Compress off below 4,096 tokens of context (O2): muted, with its reason under it. */
+.radio[aria-disabled="true"] { background: transparent; border-color: var(--border); cursor: not-allowed; }
+.radio[aria-disabled="true"] .t, .radio[aria-disabled="true"] .h { color: var(--text-dim); }
+.radio[aria-disabled="true"] .dot { border-color: var(--border); }
+.radio .note { display: block; margin-top: 0.3rem; font-size: 0.78rem; line-height: 1.4; color: var(--text-muted); }
+.radio .note[hidden] { display: none; }

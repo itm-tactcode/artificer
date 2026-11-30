@@ -31,6 +31,321 @@ pub fn matmul_vec(
     matmul_vec_impl(weight, ty, k, n, x, out, true, dev_q6k_q8k())
 }
 
+/// Weight rows per inner tile of [`matmul_rows`]: the tile stays in L1/L2 while every activation
+/// row is dotted against it. A multiple of 4 (and 2), so tiles start on the same 4-row / 2-row
+/// groups as the multi-row `matmul_vec` kernels inside each pool job.
+const ROWS_TILE: usize = 16;
+
+/// Output pointer shared by the [`matmul_rows`] jobs; each job writes a disjoint set of columns.
+#[derive(Clone, Copy)]
+struct SyncOut(*mut f32);
+// SAFETY: jobs write disjoint `(row, column)` cells and the farm joins every job before the
+// borrow of `out` that produced the pointer ends.
+unsafe impl Send for SyncOut {}
+// SAFETY: as above.
+unsafe impl Sync for SyncOut {}
+
+impl SyncOut {
+    /// `out[m * stride + j0 .. m * stride + j0 + len]` as a slice.
+    ///
+    /// # Safety
+    /// The cells must be in bounds of the original buffer and written by this caller only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, m: usize, stride: usize, j0: usize, len: usize) -> &mut [f32] {
+        std::slice::from_raw_parts_mut(self.0.add(m * stride + j0), len)
+    }
+}
+
+/// Bytes of the quantized activation copy one [`matmul_rows`] call allocates for `rows` rows of
+/// width `k`: the larger of the Q8_K (Q4_K / Q6_K weights) and Q8_0 (Q5_0 / Q8_0) layouts,
+/// whole blocks per row. Used by the batched-prefill scratch bound.
+pub(crate) fn matmul_rows_act_bytes(rows: usize, k: usize) -> usize {
+    use super::q50::BlockQ80;
+    use super::q8k::BlockQ8K;
+    let q8k = k.div_ceil(QK_K) * std::mem::size_of::<BlockQ8K>();
+    let q80 = k.div_ceil(QK8_0) * std::mem::size_of::<BlockQ80>();
+    rows * q8k.max(q80)
+}
+
+/// One per-cell kernel of [`matmul_rows`]: `cell(m, j0, out)` fills `out` with
+/// columns `j0..j0 + out.len()` of activation row `m`.
+type CellFn<'a> = dyn Fn(usize, usize, &mut [f32]) -> Result<()> + Sync + 'a;
+
+/// `rows` activation rows against one weight matrix: for every `m < rows`,
+/// `out[m * out_stride + j] = sum_i W[i, j] * x[m * x_stride + i]` for `j < n` (the
+/// [`matmul_vec`] layout, once per row).
+///
+/// Every output cell is **bit-identical** to `matmul_vec(weight, ty, k, n, x_m, out_m)` for the
+/// same row: each activation row is quantized with the same `quantize_row_q8_k` /
+/// `quantize_row_q8_0`, every cell is computed by the same integer-dot (or fused / dequant + f32
+/// dot) kernel `matmul_vec` uses on this CPU, and the pool split is the one `matmul_vec` uses
+/// (`parallel_rows_multi`), so 4-row / 2-row kernel groups start on the same rows. What changes
+/// is the loop order: each pool job walks its weight rows in tiles of [`ROWS_TILE`] and dots
+/// every activation row against a tile while it is cache-resident, so the weights are streamed
+/// from RAM once per call instead of once per row.
+///
+/// Env-gated vendor paths (`ARTIFICER_GGML_FFI`, `ARTIFICER_CPU_REPACK`) and the dev-only
+/// `ARTIFICER_DEV_Q6K_Q8K` flag keep their `matmul_vec` behaviour: the first two run
+/// `matmul_vec` once per row, the last selects the same Q6_K kernel as `matmul_vec`.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_rows(
+    weight: &[u8],
+    ty: TensorType,
+    k: usize,
+    n: usize,
+    rows: usize,
+    x: &[f32],
+    x_stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) -> Result<()> {
+    matmul_rows_impl(
+        weight,
+        ty,
+        k,
+        n,
+        rows,
+        x,
+        x_stride,
+        out,
+        out_stride,
+        dev_q6k_q8k(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_rows_impl(
+    weight: &[u8],
+    ty: TensorType,
+    k: usize,
+    n: usize,
+    rows: usize,
+    x: &[f32],
+    x_stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    q6k_q8k_dev: bool,
+) -> Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let x_need = (rows - 1)
+        .checked_mul(x_stride)
+        .and_then(|v| v.checked_add(k));
+    let out_need = (rows - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(n));
+    if x_stride < k
+        || out_stride < n
+        || x_need.is_none_or(|v| v > x.len())
+        || out_need.is_none_or(|v| v > out.len())
+    {
+        return Err(CoreError::Shape(format!(
+            "matmul_rows: rows={rows} k={k} x_stride={x_stride} x.len={} n={n} \
+             out_stride={out_stride} out.len={}",
+            x.len(),
+            out.len()
+        )));
+    }
+    let x_row = |m: usize| &x[m * x_stride..m * x_stride + k];
+
+    // One row, or an env-gated vendor kernel: plain `matmul_vec` per row (trivially identical).
+    use super::ggml_ffi::{
+        cpu_repack_q4k_active, ggml_ffi_active, ggml_ffi_q8_active, ggml_ffi_qk_active,
+    };
+    if rows == 1
+        || ggml_ffi_active()
+        || ggml_ffi_qk_active()
+        || ggml_ffi_q8_active()
+        || cpu_repack_q4k_active()
+    {
+        for m in 0..rows {
+            let o = &mut out[m * out_stride..m * out_stride + n];
+            matmul_vec_impl(weight, ty, k, n, x_row(m), o, true, q6k_q8k_dev)?;
+        }
+        return Ok(());
+    }
+
+    // Same thread count as `matmul_vec`.
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(16)
+        .min(n)
+        .max(1);
+    let dst = SyncOut(out.as_mut_ptr());
+
+    use super::pool::parallel_rows_multi;
+    use super::q50::{
+        quantize_row_q8_0, vec_dot_q5_0_q8_0_nrows, vec_dot_q8_0_q8_0_nrows, BlockQ80,
+    };
+    use super::q50_repack::{q5_0_x4_cached, vec_dot_q5_0x4_q8_0_nrows};
+    use super::q6k::vec_dot_q6_k_q8_k;
+    use super::q8k::{quantize_row_q8_k, vec_dot_q4_k_q8_k, BlockQ8K};
+
+    let q8k_rows = |nb: usize| -> Vec<BlockQ8K> {
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0; QK_K],
+                bsums: [0; QK_K / 16],
+            };
+            rows * nb
+        ];
+        for m in 0..rows {
+            quantize_row_q8_k(x_row(m), &mut y[m * nb..(m + 1) * nb]);
+        }
+        y
+    };
+    let q80_rows = |nb: usize| -> Vec<BlockQ80> {
+        let mut y = vec![
+            BlockQ80 {
+                d: 0.0,
+                qs: [0; QK8_0],
+            };
+            rows * nb
+        ];
+        for m in 0..rows {
+            quantize_row_q8_0(x_row(m), &mut y[m * nb..(m + 1) * nb]);
+        }
+        y
+    };
+    // Per-cell kernels over one job's weight rows, tiled: `cell(m, j0, len)` fills
+    // `out[m][j0..j0 + len]`.
+    let tiled = |j_base: usize, j_len: usize, cell: &CellFn<'_>| -> Result<()> {
+        let mut t = 0;
+        while t < j_len {
+            let len = ROWS_TILE.min(j_len - t);
+            for m in 0..rows {
+                // SAFETY: `j_base + t + len <= n <= out_stride` and `m < rows` were bounds-checked
+                // above; each job owns columns `j_base..j_base + j_len` of every row.
+                let o = unsafe { dst.row(m, out_stride, j_base + t, len) };
+                cell(m, j_base + t, o)?;
+            }
+            t += len;
+        }
+        Ok(())
+    };
+
+    // Q4_K: Q8_K activations + integer dots (as `matmul_vec`).
+    if ty == TensorType::Q4_K && k.is_multiple_of(QK_K) && k >= QK_K {
+        let nb = k / QK_K;
+        let y = q8k_rows(nb);
+        let _t = profile::time_q4k();
+        let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+            let ym = &y[m * nb..(m + 1) * nb];
+            for (l, oj) in o.iter_mut().enumerate() {
+                *oj = vec_dot_q4_k_q8_k(weight, (j0 + l) * k, k, ym)?;
+            }
+            Ok(())
+        };
+        return parallel_rows_multi(k, n, n_threads, &|jb, jl| tiled(jb, jl, &cell));
+    }
+
+    // Q5_0: Q8_0 activations; the Q5_0×4 interleave (fat-N) or the row-major 4-row kernel.
+    if ty == TensorType::Q5_0 && k.is_multiple_of(QK5_0) && k >= QK5_0 {
+        let nb = k / QK5_0;
+        let y = q80_rows(nb);
+        let _t = profile::time_q5();
+        if let Some(packed) = q5_0_x4_cached(weight, k, n) {
+            let n4 = n & !3usize;
+            let packed = packed.as_slice();
+            let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+                vec_dot_q5_0x4_q8_0_nrows(packed, j0, k, &y[m * nb..(m + 1) * nb], o)
+            };
+            parallel_rows_multi(k, n4, n_threads, &|jb, jl| tiled(jb, jl, &cell))?;
+            if n4 < n {
+                for m in 0..rows {
+                    // SAFETY: in bounds (checked above); the farm has joined.
+                    let o = unsafe { dst.row(m, out_stride, n4, n - n4) };
+                    vec_dot_q5_0_q8_0_nrows(weight, n4 * k, k, &y[m * nb..(m + 1) * nb], o)?;
+                }
+            }
+            return Ok(());
+        }
+        let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+            vec_dot_q5_0_q8_0_nrows(weight, j0 * k, k, &y[m * nb..(m + 1) * nb], o)
+        };
+        return parallel_rows_multi(k, n, n_threads, &|jb, jl| tiled(jb, jl, &cell));
+    }
+
+    // Q6_K: Q8_K activations when `matmul_vec` would use them; otherwise the fused f32 path below.
+    if ty == TensorType::Q6_K && q6k_uses_q8k(k, n, q6k_q8k_dev) {
+        let nb = k / QK_K;
+        let y = q8k_rows(nb);
+        let _t = profile::time_q6k();
+        let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+            let ym = &y[m * nb..(m + 1) * nb];
+            for (l, oj) in o.iter_mut().enumerate() {
+                *oj = vec_dot_q6_k_q8_k(weight, (j0 + l) * k, k, ym)?;
+            }
+            Ok(())
+        };
+        return parallel_rows_multi(k, n, n_threads, &|jb, jl| tiled(jb, jl, &cell));
+    }
+
+    // Q8_0: Q8_0 activations + the 2-row integer kernel.
+    if ty == TensorType::Q8_0 && k.is_multiple_of(QK8_0) && k >= QK8_0 {
+        let nb = k / QK8_0;
+        let y = q80_rows(nb);
+        let _t = profile::time_q80();
+        let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+            vec_dot_q8_0_q8_0_nrows(weight, j0 * k, k, &y[m * nb..(m + 1) * nb], o)
+        };
+        return parallel_rows_multi(k, n, n_threads, &|jb, jl| tiled(jb, jl, &cell));
+    }
+
+    // Everything else (F32, F16, BF16, Q4_0/1, Q5_1, Q2_K..Q6_K f32 paths): every cell is an
+    // independent `matmul_vec_chunk` dot, so any split gives the same bits. Types whose
+    // `matmul_vec_chunk` arm dequantizes a row and runs `dot_f32_fast` dequantize each tile
+    // once and reuse it for every activation row (same row values, same dot).
+    let _t = profile::time_mm_other();
+    let dequant_dot = dequant_dot_path(ty, k);
+    let cell_fused = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
+        matmul_vec_chunk(weight, ty, k, x_row(m), o, j0)
+    };
+    let run = |jb: usize, jl: usize| -> Result<()> {
+        if !dequant_dot {
+            return tiled(jb, jl, &cell_fused);
+        }
+        let mut wt = vec![0.0f32; ROWS_TILE * k];
+        let mut t = 0;
+        while t < jl {
+            let len = ROWS_TILE.min(jl - t);
+            for r in 0..len {
+                dequantize(weight, ty, (jb + t + r) * k, k, &mut wt[r * k..(r + 1) * k])?;
+            }
+            for m in 0..rows {
+                let xm = x_row(m);
+                // SAFETY: in bounds (checked above); this job owns these columns.
+                let o = unsafe { dst.row(m, out_stride, jb + t, len) };
+                for (r, oj) in o.iter_mut().enumerate() {
+                    *oj = dot_f32_fast(&wt[r * k..(r + 1) * k], xm);
+                }
+            }
+            t += len;
+        }
+        Ok(())
+    };
+    if n_threads == 1 || n < 64 {
+        return run(0, n);
+    }
+    super::pool::parallel_items(n, n_threads, &run)
+}
+
+/// `true` when `matmul_vec_chunk` computes a cell as `dequantize` row + `dot_f32_fast`
+/// (keep in sync with its match arms).
+fn dequant_dot_path(ty: TensorType, k: usize) -> bool {
+    match ty {
+        TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K if k.is_multiple_of(QK_K) => false,
+        TensorType::Q4_0 if k.is_multiple_of(QK4_0) => false,
+        TensorType::Q5_0 if k.is_multiple_of(QK5_0) => false,
+        TensorType::Q8_0 if k.is_multiple_of(QK8_0) => false,
+        TensorType::F32 => false,
+        _ => true,
+    }
+}
+
 /// [`matmul_vec`] for a sub-slice of a larger tensor (MoE expert slices): identical
 /// arithmetic paths, but never consults or fills the Q5_0×4 / Q4_K×8 repack caches,
 /// which key on the weight pointer and would otherwise copy every expert into the heap.
@@ -733,5 +1048,210 @@ mod dev_q6k_q8k_tests {
         assert_eq!(dev_q6k_q8k(), expect);
         // Non-Q6_K widths below one Q8_K block never take the Q8_K path, flag or not.
         assert!(!q6k_uses_q8k(128, 4, true));
+    }
+}
+
+/// [`matmul_rows`] vs [`matmul_vec`] per row, bit for bit, for every hot and generic path.
+/// The name carries `simd_parity_`, so it also runs once per kernel path (scalar, AVX2,
+/// AVX-512 VNNI) in the child processes of `all_simd_levels_run_the_parity_tests`.
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+    use crate::model::moe_slice_tests::fake_blocks;
+
+    fn weights(ty: TensorType, k: usize, n: usize, seed: u32) -> Vec<u8> {
+        let elems = k * n;
+        let mut r = seed;
+        let mut f = move || {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((r >> 8) & 0xFFFF) as f32 / 65536.0 - 0.5
+        };
+        match ty {
+            TensorType::F32 => (0..elems).flat_map(|_| f().to_le_bytes()).collect(),
+            TensorType::F16 => (0..elems)
+                .flat_map(|_| super::super::f32_to_f16(f()).to_le_bytes())
+                .collect(),
+            TensorType::BF16 => (0..elems)
+                .flat_map(|_| ((f().to_bits() >> 16) as u16).to_le_bytes())
+                .collect(),
+            _ => fake_blocks(ty, elems / ty.block_size() as usize, seed),
+        }
+    }
+
+    fn acts(rows: usize, stride: usize, seed: u32) -> Vec<f32> {
+        let mut r = seed;
+        (0..rows * stride)
+            .map(|_| {
+                r = r.wrapping_mul(22695477).wrapping_add(1);
+                ((r >> 9) & 0x7FFF) as f32 / 16384.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn check(ty: TensorType, k: usize, n: usize, rows: usize, dev: bool, seed: u32) {
+        let w = weights(ty, k, n, seed);
+        let (xs, os) = (k + 3, n + 5);
+        let x = acts(rows, xs, seed ^ 0x55);
+        let mut got = vec![f32::NAN; rows * os];
+        matmul_rows_impl(&w, ty, k, n, rows, &x, xs, &mut got, os, dev).unwrap();
+        for m in 0..rows {
+            let mut want = vec![0.0f32; n];
+            matmul_vec_impl(&w, ty, k, n, &x[m * xs..m * xs + k], &mut want, true, dev).unwrap();
+            let g = &got[m * os..m * os + n];
+            for j in 0..n {
+                assert_eq!(
+                    g[j].to_bits(),
+                    want[j].to_bits(),
+                    "{ty:?} k={k} n={n} rows={rows} dev={dev}: row {m} col {j}: {} vs {}",
+                    g[j],
+                    want[j]
+                );
+            }
+            // Padding between rows untouched.
+            assert!(got[m * os + n..(m + 1) * os].iter().all(|v| v.is_nan()));
+        }
+        // Test-side eviction: `w` is a bare buffer no storage owner manages (no `GgufModel`
+        // whose Drop would evict it), so evict its repacks before it is freed.
+        let (lo, hi) = (w.as_ptr() as usize, w.as_ptr() as usize + w.len());
+        super::super::q50_repack::evict_in(lo, hi);
+        super::super::q4k_repack::evict_in(lo, hi);
+    }
+
+    /// A repacked bare buffer freed (after `evict_in`, as `check` does) and a new one of the
+    /// same size allocated, likely at the same address: the cached repack must be the new
+    /// buffer's, equal to a fresh repack, not the old one.
+    #[test]
+    fn repack_after_free_and_realloc_equals_a_fresh_repack() {
+        use super::super::{q4k_repack, q50_repack};
+        let (k, n) = (256usize, 256usize);
+        let mut same = 0;
+        for t in 0..8u32 {
+            for ty in [TensorType::Q5_0, TensorType::Q4_K] {
+                let cached = |w: &[u8]| match ty {
+                    TensorType::Q5_0 => q50_repack::q5_0_x4_cached(w, k, n),
+                    _ => q4k_repack::q4_k_x8_cached(w, k, n),
+                };
+                let fresh = |w: &[u8]| match ty {
+                    TensorType::Q5_0 => q50_repack::repack_q5_0_x4(w, k, n).unwrap(),
+                    _ => q4k_repack::repack_q4_k_x8(w, k, n).unwrap(),
+                };
+                let a = weights(ty, k, n, 100 + t);
+                let pa = cached(&a).expect("repacked");
+                assert_eq!(*pa, fresh(&a));
+                // Test-side eviction for bare buffers no storage owner manages.
+                let (alo, ahi) = (a.as_ptr() as usize, a.as_ptr() as usize + a.len());
+                assert_eq!(
+                    q50_repack::evict_in(alo, ahi) + q4k_repack::evict_in(alo, ahi),
+                    1
+                );
+                drop(a);
+                let b = weights(ty, k, n, 200 + t);
+                same += usize::from(b.as_ptr() as usize == alo);
+                let pb = cached(&b).expect("repacked");
+                assert_eq!(*pb, fresh(&b), "{ty:?}: stale repack served");
+                assert_ne!(*pb, *pa, "{ty:?}: different weights repack differently");
+                let (lo, hi) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
+                q50_repack::evict_in(lo, hi);
+                q4k_repack::evict_in(lo, hi);
+            }
+        }
+        eprintln!("repack_after_free: {same}/16 reallocations at the same address");
+    }
+
+    #[test]
+    fn simd_parity_matmul_rows_bit_identical_to_matmul_vec() {
+        println!(
+            "simd-kernel-path: {}",
+            super::super::simd::simd_kernel_path()
+        );
+        let small: &[(usize, usize)] = &[
+            (256, 1),
+            (256, 7),
+            (256, 63),
+            (256, 64),
+            (256, 100),
+            (256, 256),
+            (512, 300),
+            (512, 1030),
+        ];
+        let types = [
+            TensorType::Q4_K,
+            TensorType::Q5_0,
+            TensorType::Q6_K,
+            TensorType::Q8_0,
+            TensorType::Q4_0,
+            TensorType::Q5_K,
+            TensorType::F32,
+            TensorType::F16,
+            TensorType::BF16,
+        ];
+        let mut seed = 1u32;
+        for &ty in &types {
+            for &(k, n) in small {
+                for rows in [1usize, 2, 3, 5, 64, 65] {
+                    seed += 1;
+                    check(ty, k, n, rows, false, seed);
+                }
+            }
+        }
+        // Q6_K through the Q8_K-activation kernel (dev flag), as `matmul_vec` selects it.
+        for &(k, n) in small {
+            for rows in [2usize, 64] {
+                seed += 1;
+                check(TensorType::Q6_K, k, n, rows, true, seed);
+            }
+        }
+        // Pool split edge cases: fat-K (k >= 6144) and fat-N (n >= 8192, the Q5_0×4 tiles
+        // rounded to 4 rows, plus a 2-row tail outside the interleave).
+        for (ty, k, n) in [
+            (TensorType::Q4_K, 6400usize, 2000usize),
+            (TensorType::Q6_K, 8192, 1000),
+            (TensorType::Q5_0, 256, 8200),
+            (TensorType::Q5_0, 256, 8194),
+            (TensorType::Q8_0, 256, 8200),
+        ] {
+            for rows in [3usize, 64] {
+                seed += 1;
+                check(ty, k, n, rows, false, seed);
+            }
+        }
+    }
+
+    /// The scratch bound's Q8 term covers both activation layouts `matmul_rows` allocates.
+    #[test]
+    fn matmul_rows_act_bytes_covers_q8_k_and_q8_0() {
+        use super::super::q50::BlockQ80;
+        use super::super::q8k::BlockQ8K;
+        assert_eq!(std::mem::size_of::<BlockQ8K>(), 4 + 256 + 32);
+        assert_eq!(std::mem::size_of::<BlockQ80>(), 4 + 32);
+        for k in [32usize, 256, 3136, 5120, 12544, 17504] {
+            for rows in [1usize, 64] {
+                let b = matmul_rows_act_bytes(rows, k);
+                if k % QK_K == 0 {
+                    assert!(
+                        b >= rows * (k / QK_K) * std::mem::size_of::<BlockQ8K>(),
+                        "k={k}"
+                    );
+                }
+                assert!(
+                    b >= rows * (k / QK8_0) * std::mem::size_of::<BlockQ80>(),
+                    "k={k}"
+                );
+            }
+        }
+        // Q8_K is the larger layout per value (292/256 > 36/32 bytes).
+        assert_eq!(matmul_rows_act_bytes(64, 12544), 64 * 49 * 292);
+    }
+
+    #[test]
+    fn matmul_rows_rejects_short_buffers() {
+        let w = weights(TensorType::F32, 4, 3, 1);
+        let x = vec![0.0f32; 8];
+        let mut out = vec![0.0f32; 6];
+        assert!(matmul_rows(&w, TensorType::F32, 4, 3, 2, &x, 4, &mut out, 3).is_ok());
+        assert!(matmul_rows(&w, TensorType::F32, 4, 3, 3, &x, 4, &mut out, 3).is_err());
+        assert!(matmul_rows(&w, TensorType::F32, 4, 3, 2, &x, 3, &mut out, 3).is_err());
+        assert!(matmul_rows(&w, TensorType::F32, 4, 3, 2, &x, 4, &mut out, 2).is_err());
+        assert!(matmul_rows(&w, TensorType::F32, 4, 3, 0, &x, 4, &mut out, 3).is_ok());
     }
 }

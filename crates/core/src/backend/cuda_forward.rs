@@ -26,7 +26,7 @@ use crate::forward::{ForwardScratch, PrefillCancel, PrefillStatus};
 use crate::kv::{KvCache, KvElem};
 use crate::model::{LlamaModel, WeightTensor};
 use crate::ops::{
-    add_inplace, apply_rope, gelu_inplace, mul_inplace, relu_sqr_inplace, scale_inplace,
+    add_inplace, apply_rope_ff, gelu_inplace, mul_inplace, relu_sqr_inplace, scale_inplace,
     silu_inplace, softcap_inplace,
 };
 use crate::quant::dequantize;
@@ -106,6 +106,30 @@ pub trait DeviceHostOps: Sync {
         n_rot: usize,
     ) -> Result<bool> {
         Ok(false)
+    }
+    /// [`Self::rope`] with optional per-pair frequency factors (`rope_freqs.weight`, see
+    /// `ops::apply_rope_ff`). `freq_factors = None` must behave exactly like [`Self::rope`];
+    /// the default does that and declines (`Ok(false)`) when factors are given.
+    fn rope_ff(
+        &self,
+        cb: &CudaBackend,
+        model: &LlamaModel,
+        x: DevPtr,
+        rows: usize,
+        row_stride: usize,
+        n_head: usize,
+        head_dim: usize,
+        pos0: usize,
+        freq_base: f32,
+        n_rot: usize,
+        freq_factors: Option<&WeightTensor>,
+    ) -> Result<bool> {
+        match freq_factors {
+            None => self.rope(
+                cb, x, rows, row_stride, n_head, head_dim, pos0, freq_base, n_rot,
+            ),
+            Some(_) => Ok(false),
+        }
     }
     /// Embedding gather + dequant (+ √d scale when `scale_embeddings`) into `out[rows × n_embd]`.
     fn embed(
@@ -840,14 +864,20 @@ fn attention_layer(
 
     if !cfg.architecture.is_hybrid() && n_rot > 0 && cfg.rope_freq_base > 0.0 {
         let fb = cfg.rope_freq_base;
-        if !ops.rope(cb, q, 1, q_dim, n_head, head_dim, pos, fb, n_rot)? {
+        // Llama 3.x `rope_freqs.weight` (None = plain RoPE): device tensor + host copy.
+        let (ffw, ffh) = (model.rope_freqs_tensor(), model.rope_freq_factors());
+        if !ops.rope_ff(
+            cb, model, q, 1, q_dim, n_head, head_dim, pos, fb, n_rot, ffw,
+        )? {
             host_fallback_map(cb, q, q_dim, &mut hs.xb2, |b| {
-                apply_rope(b, n_head, head_dim, pos, fb, n_rot)
+                apply_rope_ff(b, n_head, head_dim, pos, fb, n_rot, ffh)
             })?;
         }
-        if !ops.rope(cb, k_dst, 1, kv_n, n_head_kv, head_dim, pos, fb, n_rot)? {
+        if !ops.rope_ff(
+            cb, model, k_dst, 1, kv_n, n_head_kv, head_dim, pos, fb, n_rot, ffw,
+        )? {
             host_fallback_map(cb, k_dst, kv_n, &mut hs.xb2, |b| {
-                apply_rope(b, n_head_kv, head_dim, pos, fb, n_rot)
+                apply_rope_ff(b, n_head_kv, head_dim, pos, fb, n_rot, ffh)
             })?;
         }
     }
@@ -1556,10 +1586,15 @@ fn prefill_attention(
 
     if !cfg.architecture.is_hybrid() && n_rot > 0 && cfg.rope_freq_base > 0.0 {
         let fb = cfg.rope_freq_base;
-        if !ops.rope(cb, q, n, q_dim, n_head, head_dim, pos0, fb, n_rot)? {
+        let ffw = model.rope_freqs_tensor();
+        if !ops.rope_ff(
+            cb, model, q, n, q_dim, n_head, head_dim, pos0, fb, n_rot, ffw,
+        )? {
             return Err(declined("rope"));
         }
-        if !ops.rope(cb, k_dst, n, kv_n, n_head_kv, head_dim, pos0, fb, n_rot)? {
+        if !ops.rope_ff(
+            cb, model, k_dst, n, kv_n, n_head_kv, head_dim, pos0, fb, n_rot, ffw,
+        )? {
             return Err(declined("rope"));
         }
     }

@@ -8,10 +8,10 @@ mod ggml_ffi;
 mod half;
 mod matmul;
 mod pool;
-pub(crate) use pool::WaitForJobs;
-mod q4k_repack;
+pub(crate) use pool::{parallel_items, WaitForJobs};
+pub(crate) mod q4k_repack;
 mod q50;
-mod q50_repack;
+pub(crate) mod q50_repack;
 mod q6k;
 mod q8k;
 pub(crate) mod simd;
@@ -19,10 +19,34 @@ pub(crate) mod simd;
 pub use dequant::dequantize;
 #[allow(unused_imports)] // public API for callers / tests
 pub use half::{f16_to_f32, f32_to_f16};
-pub use matmul::{matmul_vec, matmul_vec_no_repack};
+pub(crate) use matmul::matmul_rows_act_bytes;
+pub use matmul::{matmul_rows, matmul_vec, matmul_vec_no_repack};
 pub use pool::pool_workers;
 #[allow(unused_imports)] // re-exported via crate root
-pub use simd::{avx2_enabled, avx512_enabled, avx512_vnni_enabled};
+pub use simd::{
+    avx2_enabled, avx512_enabled, avx512_vnni_enabled, simd_kernel_path, simd_kernel_path_detected,
+};
+
+/// Evict the Q5_0×4 and Q4_K×8 repack caches' entries for weights in `[start, end)` (see
+/// `q50_repack::evict_in`). Returns `(q5_0, q4_k)` entries dropped.
+pub(crate) fn evict_repacks_in(start: usize, end: usize) -> (usize, usize) {
+    (
+        q50_repack::evict_in(start, end),
+        q4k_repack::evict_in(start, end),
+    )
+}
+
+/// Register [`evict_repacks_in`] as a GGUF storage-release hook (once per process), so every
+/// `GgufModel` drop, mmap'd or buffered, evicts its repack entries before its storage is
+/// released. Called when a repack cache is created, so no entry can predate the hook.
+pub(crate) fn ensure_repack_release_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        gguf::on_storage_release(|start, end| {
+            evict_repacks_in(start, end);
+        })
+    });
+}
 
 #[cfg(test)]
 mod tests {

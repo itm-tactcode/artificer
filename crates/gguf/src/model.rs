@@ -11,7 +11,7 @@ use crate::metadata::Metadata;
 use crate::reader::Reader;
 use crate::types::{
     align_offset, TensorInfo, TensorType, DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_MAX,
-    GGUF_VERSION_MIN, MAX_TENSOR_DIMS,
+    GGUF_VERSION_MIN, MAX_TENSOR_DIMS, MIN_TENSOR_INFO_BYTES,
 };
 
 /// How tensor payload bytes are retained after parsing the header.
@@ -56,6 +56,23 @@ impl Storage {
     }
 }
 
+/// Callbacks run with a model's storage address range `[start, end)` when it is dropped.
+static RELEASE_HOOKS: std::sync::Mutex<Vec<ReleaseHook>> = std::sync::Mutex::new(Vec::new());
+
+/// A storage-release callback, given `[start, end)`.
+type ReleaseHook = fn(usize, usize);
+
+/// Register `hook` to run with a [`GgufModel`]'s storage address range `[start, end)` when the
+/// model is dropped, before its storage (mmap or owned buffer) is unmapped or freed. Caches
+/// keyed by pointers into tensor data use this to evict entries that would otherwise go stale
+/// when a later allocation reuses the address. Register once; hooks are never removed.
+pub fn on_storage_release(hook: ReleaseHook) {
+    RELEASE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
 /// A loaded GGUF model: header metadata + tensor catalog + mapped weights.
 ///
 /// Tensor **weights are not copied** under [`LoadMode::Mmap`]; they remain in the
@@ -87,7 +104,29 @@ impl std::fmt::Debug for GgufModel {
     }
 }
 
+impl Drop for GgufModel {
+    /// Runs the [`on_storage_release`] hooks with the storage range; `drop` runs before the
+    /// fields are dropped, so this precedes the unmap (mmap) or free (owned buffer).
+    fn drop(&mut self) {
+        let (start, end) = self.storage_range();
+        let hooks = RELEASE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            hook(start, end);
+        }
+    }
+}
+
 impl GgufModel {
+    /// The address range `[start, end)` of the file bytes this model holds (mmap or owned
+    /// buffer); every tensor's data lies inside it.
+    pub fn storage_range(&self) -> (usize, usize) {
+        let s = self.storage.as_slice();
+        (s.as_ptr() as usize, s.as_ptr() as usize + s.len())
+    }
+
     /// Load a GGUF file with default options (mmap + bounds checks).
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::load_with(path, LoadOptions::default())
@@ -165,7 +204,12 @@ impl GgufModel {
             .max(1);
 
         // --- Tensor infos ---
-        let mut tensors = Vec::with_capacity(tensor_count.min(100_000) as usize);
+        // `tensor_count` is untrusted: reserve no more entries than the bytes left in the file
+        // could describe (and never more than 100,000 up front).
+        let reserve = tensor_count
+            .min(100_000)
+            .min((r.remaining() / MIN_TENSOR_INFO_BYTES) as u64);
+        let mut tensors = Vec::with_capacity(reserve as usize);
         let mut tensor_index = HashMap::with_capacity(tensors.capacity());
 
         for _ in 0..tensor_count {

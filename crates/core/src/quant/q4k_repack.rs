@@ -21,7 +21,10 @@ type CacheKey = (usize, usize, usize, usize);
 
 fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<Vec<u8>>>> {
     static C: OnceLock<Mutex<HashMap<CacheKey, Arc<Vec<u8>>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+    C.get_or_init(|| {
+        super::ensure_repack_release_hook();
+        Mutex::new(HashMap::new())
+    })
 }
 
 fn pack_scales_12(s: &[u8; 8], m: &[u8; 8], dst: &mut [u8]) {
@@ -104,6 +107,32 @@ pub(crate) fn repack_q4_k_x8(src: &[u8], k: usize, n8: usize) -> Result<Vec<u8>>
         }
     }
     Ok(out)
+}
+
+/// Drop every cached repack whose source weight pointer lies in `[start, end)`, under the
+/// same lock lookups and inserts take; returns how many were dropped. Called when a model is
+/// dropped (`GgufModel`'s `Drop` runs it through the storage-release hook registered in
+/// [`super::ensure_repack_release_hook`], before the mmap is unmapped or the buffer freed),
+/// so a later buffer at the same address can't be served a stale repack. Tests that repack
+/// bare buffers call it before freeing them.
+pub(crate) fn evict_in(start: usize, end: usize) -> usize {
+    match cache().lock() {
+        Ok(mut g) => {
+            let before = g.len();
+            g.retain(|key, _| !(key.0 >= start && key.0 < end));
+            before - g.len()
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Number of cached repacks keyed on exactly the source span `(ptr, len)` (test hook).
+#[cfg(test)]
+pub(crate) fn cache_entries_for(ptr: usize, len: usize) -> usize {
+    cache()
+        .lock()
+        .map(|g| g.keys().filter(|key| key.0 == ptr && key.1 == len).count())
+        .unwrap_or(0)
 }
 
 /// Number of cached repacks whose source weight pointer lies in `[start, end)`.

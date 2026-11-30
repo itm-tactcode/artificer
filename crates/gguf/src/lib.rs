@@ -26,7 +26,7 @@ mod types;
 
 pub use error::{Error, Result};
 pub use metadata::Metadata;
-pub use model::{GgufModel, LoadMode, LoadOptions, ModelSummary};
+pub use model::{on_storage_release, GgufModel, LoadMode, LoadOptions, ModelSummary};
 pub use types::{
     align_offset, MetadataArray, MetadataValue, TensorInfo, TensorType, ValueType,
     DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_MAX, GGUF_VERSION_MIN,

@@ -113,6 +113,30 @@ pub struct ChatCompletionRequest {
     pub functions: Option<Vec<FunctionDef>>,
     #[serde(default)]
     pub function_call: Option<Value>,
+    /// Artificer extension: what to do when the chat reaches the trigger setting, 80% of
+    /// the context by default (`"compress"`, `"drop"` or `"error"`). Absent: the server's
+    /// default (`serve --overflow`, else compress on CUDA and drop on CPU) applies once the
+    /// chat is over the trigger; a chat under it is served exactly as before.
+    #[serde(default)]
+    pub overflow: Option<String>,
+    /// Artificer extension (needs `overflow`): a summary of earlier turns that the client
+    /// already dropped from `messages`. Rendered as a user-role context block after the
+    /// system messages, never with system authority.
+    #[serde(default)]
+    pub history_summary: Option<String>,
+    /// Artificer extension (needs `overflow`): an -set summary budget (at least 128).
+    /// The server uses `min(summary_budget, round(0.20 * n_ctx), room_left)` in place of
+    /// `min(round(0.15 * n_ctx), 2048, room_left)`.
+    #[serde(default)]
+    pub summary_budget: Option<u64>,
+    /// Artificer extension: the trigger for compress and drop, as a share of n_ctx
+    /// (0.50-0.90, default 0.80 or `serve --compress-at`). Ignored under `error`.
+    #[serde(default)]
+    pub compress_at: Option<f64>,
+    /// Artificer extension: the summary's ceiling as a share of n_ctx (0.05-0.30, default
+    /// 0.20 or `serve --summary-target`). Used by compress only.
+    #[serde(default)]
+    pub summary_target: Option<f64>,
 }
 
 fn default_max_tokens() -> usize {
@@ -135,6 +159,16 @@ pub struct ChatCompletionResponse {
     /// Additive top-level outcome: finish_reason, max_tokens, tokens, thinking_ms, …
     #[serde(flatten)]
     pub outcome: Outcome,
+    /// Artificer overflow handling: `{replaced_messages, summary, kept_messages}` when this
+    /// turn compressed the history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed: Option<Value>,
+    /// Artificer overflow handling: leading non-system messages dropped (0 when none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trimmed_messages: Option<usize>,
+    /// Why a Compress turn was served with Drop instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compress_fallback: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -197,7 +231,8 @@ pub struct Outcome {
     /// `finish_reason == "length"` while the model was still thinking.
     pub limit_hit_in_thinking: bool,
     /// Present when `finish_reason == "error"`: `{"message": …, "type": "server_error"}`
-    /// (OpenAI error shape, so existing clients surface the message).
+    /// (OpenAI error shape, so existing clients surface the message). A refusal with a code
+    /// (`context_length_exceeded`) has `type: "invalid_request_error"`, as its non-stream 400.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
 }
@@ -207,6 +242,9 @@ pub struct ErrorInfo {
     pub message: String,
     #[serde(rename = "type")]
     pub kind: &'static str,
+    /// OpenAI-style error code, e.g. `context_length_exceeded` (absent when there is none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 fn round3(x: f64) -> f64 {
@@ -253,8 +291,26 @@ impl Outcome {
             error: Some(ErrorInfo {
                 message: message.into(),
                 kind: "server_error",
+                code: None,
             }),
         }
+    }
+
+    /// [`Self::error`] with an OpenAI-style `code` (`context_length_exceeded`). With a code,
+    /// `type` is `invalid_request_error`, the same as the non-stream 400.
+    pub fn error_with_code(
+        max_tokens: usize,
+        message: impl Into<String>,
+        code: Option<&'static str>,
+    ) -> Self {
+        let mut o = Self::error(max_tokens, message);
+        if let Some(e) = o.error.as_mut() {
+            e.code = code;
+            if code.is_some() {
+                e.kind = "invalid_request_error";
+            }
+        }
+        o
     }
 
     /// OpenAI `choices[0].finish_reason` for this outcome (`stop` / `length`).
@@ -282,4 +338,22 @@ pub struct ModelCard {
     /// The chat template's generation prompt ends inside an open `<think>`, so every
     /// reply starts in thinking (Nemotron). Derived from an actual template render.
     pub template_opens_think: bool,
+    /// Context length the loaded model runs with (positions), for client-side reply-length
+    /// presets.
+    pub n_ctx: usize,
+    /// Values accepted in the request's `overflow` field.
+    pub overflow_modes: [&'static str; 3],
+    /// Backend the model is running on: `"cpu"` or `"cuda"`.
+    pub backend: &'static str,
+    /// The mode a request without `overflow` gets: `serve --overflow`, else compress on
+    /// CUDA and drop on CPU (drop below a 4,096-token context).
+    pub overflow: &'static str,
+    /// Largest `max_tokens` a reply gets: `serve --max-reply-tokens`, else `n_ctx / 2`.
+    pub max_reply_tokens: usize,
+    /// The server's trigger share and its tokens (`floor(compress_at * n_ctx)`).
+    pub compress_at: f64,
+    pub compress_at_tokens: usize,
+    /// The server's summary ceiling share and its tokens (`round(summary_target * n_ctx)`).
+    pub summary_target: f64,
+    pub summary_target_tokens: usize,
 }
