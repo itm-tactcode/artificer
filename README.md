@@ -30,7 +30,7 @@ Repository: <https://github.com/itm-tactcode/artificer>
 
 ## New in 0.1.2
 
-0.1.2 adds long-chat compression on the server (experimental), an Options panel and context meter in the desktop app, `artificer run --hide-thinking`, and stricter limits when loading GGUF files. It also ships macOS aarch64 (Apple Silicon) CLI and desktop downloads (CPU only; unsigned). Long-chat memory is experimental for all models: after several automatic compressions the model can lose earlier facts or state wrong values, so restate details that matter. See the [0.1.2 release notes](https://github.com/itm-tactcode/artificer/releases/tag/v0.1.2) and [SECURITY.md](SECURITY.md).
+0.1.2 adds long-chat compression on the server (experimental), an Options panel and context meter in the desktop app, server reuse with a key, `artificer run --hide-thinking`, and stricter limits when loading GGUF files. It also ships macOS aarch64 (Apple Silicon) CLI and desktop downloads (CPU only; unsigned). Long-chat memory is experimental for all models: after several automatic compressions the model can lose earlier facts or state wrong values, so restate details that matter. See the [0.1.2 release notes](https://github.com/itm-tactcode/artificer/releases/tag/v0.1.2) and [SECURITY.md](SECURITY.md).
 
 ### 0.1.1
 
@@ -185,12 +185,12 @@ Get-FileHash .\<file> -Algorithm SHA256       # Windows: compare Hash with SHA25
 **Desktop app.** The desktop app (Tauri 2, `desktop/`) is a release download on all three OS. It runs on
 the CPU only and starts its own local server: pick (or paste the path of) a `.gguf` file and the app runs the Artificer
 server inside the app, on a free port on `127.0.0.1`, with that file; it stops that server when you quit. You do not
-need to start `artificer serve` first. If an Artificer server with a model loaded (without `--api-key` or `ARTIFICER_API_KEY`) already answers on
-`http://127.0.0.1:8080`, the app uses that one instead and leaves it running when you quit.
+need to start `artificer serve` first. If an Artificer server with a model loaded already answers on
+`http://127.0.0.1:8080`, the app can reuse that one and leave it running when you quit. If that server asks for a key and `ARTIFICER_API_KEY` is set where the app starts, the app can use that key to reuse the server. If it cannot (no key, a key the server refuses, or a key with spaces or non-ASCII characters), it starts its own server and shows a short notice. See [SECURITY.md](SECURITY.md) before you set a key for the app.
 
 - **GPU on Linux:** the desktop app has no GPU option of its own. Start the server on the GPU yourself, on the default
-  port, e.g. `artificer serve path/to/your-model.gguf --backend cuda` (without `--api-key` or `ARTIFICER_API_KEY`); the app finds it on `127.0.0.1:8080` and
-  reuses it.
+  port, e.g. `artificer serve path/to/your-model.gguf --backend cuda`; the app finds it on `127.0.0.1:8080` and
+  reuses it when it can (see the key note above).
 - **Windows tip:** if `artificer serve` stops with
   `error: could not listen on 127.0.0.1:8080 (… (os error 10013)). The port may be reserved by Windows or need more privileges; try --port <N>.`,
   Windows has reserved port 8080 (error 10013): rerun with another port, e.g. `--port 8081`. The desktop app does not
@@ -405,7 +405,7 @@ CUDA tests and model-backed tests are not run in CI; the desktop app's Rust and 
 - If `ARTIFICER_API_KEY` is set where the desktop app starts, the app sends it to the server on `127.0.0.1:8080` when that server asks for a key. The app cannot tell who is answering on that port, so a program on your computer that takes the port could receive the key. Until this is fixed, if that risk matters to you, don't set `ARTIFICER_API_KEY` where the desktop app starts, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). A fix is planned.
 - Some GGUF files with RoPE frequency factors are still refused with "RoPE frequency factors are not supported": per-layer factor tensors (`blk.N.rope_freqs.weight`), Phi-3 LongRoPE, and factors on non-`llama` or NEOX-style models.
 - The 0.1.0 known issues about the desktop app (no Markdown rendering, the view after a context reset, the history cap) and about reasoning text in the CLI and HTTP API still apply.
-- The desktop app has no `--experimental-moe` option of its own, and its built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the default port 8080 with a model loaded (without `--api-key` or `ARTIFICER_API_KEY`); the app reuses it. Otherwise the desktop shows the refusal as a model load error.
+- The desktop app has no `--experimental-moe` option of its own, and its built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the default port 8080 with a model loaded; if that server asks for a key, set `ARTIFICER_API_KEY` where the app starts so the app can reuse it (see [SECURITY.md](SECURITY.md)). If the app does not reuse that server, the desktop shows the refusal as a model load error.
 
 ## Coming in 0.1.3
 
