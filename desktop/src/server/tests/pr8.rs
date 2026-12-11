@@ -769,7 +769,7 @@ fn key_l2_refused_then_back_requires_the_l2_handshake_before_the_key_is_sent() {
 }
 
 #[test]
-fn two_ensures_during_a_stuck_stop_start_a_second_server_beside_the_hung_one() {
+fn xread_two_ensures_during_a_stuck_stop_start_a_second_server_beside_the_hung_one() {
     // probe: two ensures while a hung server is being stopped must not start
     // a second built-in server. After the fix, both callers get state 4 and peak == 1.
     let (_events, emit) = recorder();

@@ -22,16 +22,20 @@ use crate::api_types::*;
 use crate::config::RequestLimits;
 use crate::error::{err_response, err_response_code};
 use crate::metrics::ServerMetrics;
-use crate::prompt::{messages_to_prompt, total_content_chars};
-use crate::tools::{parse_tool_calls, resolve_tools, tools_active, ToolMode};
+use crate::prompt::{messages_to_prompt, messages_to_prompt_with, total_content_chars};
+use crate::thinking::Thinking;
+use crate::tools::{
+    declared_names, parse_declared_tool_calls, request_catalog_bytes, resolve_tools, tools_active,
+    ToolMode,
+};
 
 mod overflow;
 
-#[cfg(test)]
-pub(crate) use overflow::request_settings;
 pub(crate) use overflow::{
     fit_to_room, mcp_messages, server_settings_for, TurnError, CONTEXT_LENGTH_EXCEEDED_TEXT,
 };
+#[cfg(test)]
+pub(crate) use overflow::{parse_overflow, request_settings, think_off_extra};
 
 pub struct AppState {
     pub engine: Mutex<Engine>,
@@ -649,10 +653,23 @@ fn model_id_from_path(path: &Path) -> String {
         .unwrap_or_else(|| "local-model".into())
 }
 
+/// The thinking fields' check, first thing in [`chat_completions`]: resolves them into
+/// `req.thinking`, or answers 400 in the server's error shape. It runs before overflow
+/// handling and before the stream split, so a bad value is a plain JSON 400 (never a stream
+/// that starts and then fails) on every route.
+pub(crate) fn thinking_gate(req: &mut ChatCompletionRequest) -> Option<Response> {
+    crate::thinking::resolve(req)
+        .err()
+        .map(|msg| err_response(StatusCode::BAD_REQUEST, msg))
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionRequest>,
+    Json(mut req): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Some(bad) = thinking_gate(&mut req) {
+        return bad;
+    }
     // Artificer overflow handling (compress / drop) runs only when asked for; without
     // these fields the request is served exactly as before.
     if req.overflow.is_some() || req.history_summary.is_some() || req.summary_budget.is_some() {
@@ -693,6 +710,7 @@ pub(crate) async fn plain_chat_completions(
     };
     let cfg = build_generate_config(&req, state.max_reply_tokens());
     let stream = req.stream.unwrap_or(false);
+    let thinking = req.thinking;
     let created = now_secs();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
 
@@ -706,6 +724,7 @@ pub(crate) async fn plain_chat_completions(
             model_id,
             id,
             created,
+            thinking,
         );
     }
 
@@ -719,29 +738,45 @@ pub(crate) async fn plain_chat_completions(
     let state_bg = Arc::clone(&state);
     let id_bg = id.clone();
     let tool_mode_bg = tool_mode.clone();
+    let declared = declared_names(&tools);
     let mut cfg_bg = cfg.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let guard = state_bg.metrics.begin_request();
         let mut engine = state_bg.engine.blocking_lock();
         let _active = state_bg.control.begin(&id_bg, Arc::clone(&cancel));
-        let prompt =
-            match messages_to_prompt(&engine.model().tokenizer, &messages, &tools, &tool_mode_bg) {
-                Ok((p, src)) => {
-                    tracing::debug!(
-                        ?src,
-                        tools_active = tools_active(&tool_mode_bg),
-                        "chat prompt formatted"
-                    );
-                    p
-                }
-                Err(e) => {
-                    guard.fail();
-                    return Err((StatusCode::BAD_REQUEST, e));
-                }
-            };
-        fit_to_room(&engine, &prompt, &mut cfg_bg);
-        match engine.generate_prompt_cancellable(
+        let prompt = match messages_to_prompt_with(
+            &engine.model().tokenizer,
+            &messages,
+            &tools,
+            &tool_mode_bg,
+            thinking.enable_thinking(),
+        ) {
+            Ok((p, src)) => {
+                tracing::debug!(
+                    ?src,
+                    tools_active = tools_active(&tool_mode_bg),
+                    "chat prompt formatted"
+                );
+                p
+            }
+            Err(e) => {
+                guard.fail();
+                return Err((StatusCode::BAD_REQUEST, e));
+            }
+        };
+        // Thinking off: tokens that close a think block the template left open (usually none).
+        let extra = match overflow::think_off_extra(&engine.model().tokenizer, &prompt, thinking) {
+            Ok(x) => x,
+            Err(e) => {
+                guard.fail();
+                return Err((StatusCode::BAD_REQUEST, e));
+            }
+        };
+        overflow::fit_to_room_extra(&engine, &prompt, extra.len(), &mut cfg_bg);
+        match overflow::generate_reply(
+            &mut engine,
             &prompt,
+            &extra,
             &cfg_bg,
             |_| {},
             || cancel.load(Ordering::SeqCst),
@@ -771,7 +806,8 @@ pub(crate) async fn plain_chat_completions(
     };
 
     let outcome = Outcome::from_output(&out, max_tokens);
-    let (message, choice_reason) = build_assistant_message(&out.text, &outcome, &tool_mode);
+    let (message, choice_reason) =
+        build_assistant_message(&out.text, &outcome, &tool_mode, &declared);
 
     Json(ChatCompletionResponse {
         id,
@@ -830,23 +866,60 @@ pub async fn cancel_chat(
     Json(serde_json::json!({ "cancelled": cancelled.is_some(), "id": cancelled }))
 }
 
-fn build_assistant_message(
+/// The tool calls to return for a finished reply, or `None` to return its text as plain content.
+/// Shared by the stream and non-stream routes, plain and overflow. `None` when tools are off, the
+/// reply was cancelled, no call parsed, a call names a tool the request did not declare, or
+/// the request named one tool (`tool_choice` with a function) and a call names any other tool,
+/// declared or not. All or nothing in each case: a required or named mode with no
+/// usable call still returns the text with the normal finish reason. The named tool is matched
+/// exactly against the stored, trimmed name that `ToolMode::Named` carries.
+pub(crate) fn reply_tool_calls(
     text: &str,
     outcome: &Outcome,
     tool_mode: &ToolMode,
-) -> (ResponseMessage, &'static str) {
-    if tools_active(tool_mode) && outcome.finish_reason != "user" {
-        if let Some(tool_calls) = parse_tool_calls(text) {
-            return (
-                ResponseMessage {
-                    role: "assistant",
-                    content: None,
-                    tool_calls: Some(tool_calls),
-                },
-                "tool_calls",
-            );
+    declared: &[String],
+) -> Option<Vec<ToolCall>> {
+    if !tools_active(tool_mode) || outcome.finish_reason == "user" {
+        return None;
+    }
+    let calls = parse_declared_tool_calls(text, declared)?;
+    if let ToolMode::Named(only) = tool_mode {
+        if calls.iter().any(|c| c.function.name != *only) {
+            return None;
         }
-        // Required / named but no parseable call → still return text with normal finish.
+    }
+    Some(calls)
+}
+
+/// OpenAI `choices[0].finish_reason` for a reply returned as tool calls. Shared by the stream
+/// and non-stream routes, plain and overflow, so all four decide the same way. A reply that
+/// stopped at the token limit (`outcome.finish_reason == "length"`) reports `"length"`, even
+/// when calls were parsed and kept: the calls are still returned, but clients that
+/// check for `"length"` still see that the reply was cut off. Any other outcome reports
+/// `"tool_calls"`, as before.
+pub(crate) fn tool_calls_finish_reason(outcome: &Outcome) -> &'static str {
+    if outcome.finish_reason == "length" {
+        "length"
+    } else {
+        "tool_calls"
+    }
+}
+
+pub(crate) fn build_assistant_message(
+    text: &str,
+    outcome: &Outcome,
+    tool_mode: &ToolMode,
+    declared: &[String],
+) -> (ResponseMessage, &'static str) {
+    if let Some(tool_calls) = reply_tool_calls(text, outcome, tool_mode, declared) {
+        return (
+            ResponseMessage {
+                role: "assistant",
+                content: None,
+                tool_calls: Some(tool_calls),
+            },
+            tool_calls_finish_reason(outcome),
+        );
     }
     (
         ResponseMessage {
@@ -913,6 +986,7 @@ fn stream_chat(
     model_id: String,
     id: String,
     created: u64,
+    thinking: Thinking,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<StreamMsg>(64);
     let state_bg = Arc::clone(&state);
@@ -935,26 +1009,40 @@ fn stream_chat(
             });
         };
 
-        let prompt =
-            match messages_to_prompt(&engine.model().tokenizer, &messages, &tools, &tool_mode) {
-                Ok((p, src)) => {
-                    tracing::debug!(
-                        ?src,
-                        tools_active = tools_on,
-                        "chat prompt formatted (stream)"
-                    );
-                    p
-                }
-                Err(e) => {
-                    send_error(e);
-                    let _ = tx.blocking_send(StreamMsg::DoneMarker);
-                    guard.fail();
-                    return;
-                }
-            };
+        let prompt = match messages_to_prompt_with(
+            &engine.model().tokenizer,
+            &messages,
+            &tools,
+            &tool_mode,
+            thinking.enable_thinking(),
+        ) {
+            Ok((p, src)) => {
+                tracing::debug!(
+                    ?src,
+                    tools_active = tools_on,
+                    "chat prompt formatted (stream)"
+                );
+                p
+            }
+            Err(e) => {
+                send_error(e);
+                let _ = tx.blocking_send(StreamMsg::DoneMarker);
+                guard.fail();
+                return;
+            }
+        };
+        let extra = match overflow::think_off_extra(&engine.model().tokenizer, &prompt, thinking) {
+            Ok(x) => x,
+            Err(e) => {
+                send_error(e);
+                let _ = tx.blocking_send(StreamMsg::DoneMarker);
+                guard.fail();
+                return;
+            }
+        };
 
         let _ = tx.blocking_send(StreamMsg::Role);
-        fit_to_room(&engine, &prompt, &mut cfg);
+        overflow::fit_to_room_extra(&engine, &prompt, extra.len(), &mut cfg);
         let max_tokens = cfg.max_tokens;
 
         // A dropped SSE receiver (client disconnect / aborted fetch) or
@@ -963,10 +1051,12 @@ fn stream_chat(
         let is_cancelled = || tx.is_closed() || cancel.load(Ordering::SeqCst);
         let result = if tools_on {
             // Buffer full generation so we can emit proper tool_calls shape.
-            engine.generate_prompt_cancellable(&prompt, &cfg, |_| {}, is_cancelled)
+            overflow::generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, is_cancelled)
         } else {
-            engine.generate_prompt_cancellable(
+            overflow::generate_reply(
+                &mut engine,
                 &prompt,
+                &extra,
                 &cfg,
                 |ev| {
                     let StreamEvent::Token { text, .. } = ev;
@@ -990,10 +1080,11 @@ fn stream_chat(
                 }
                 let mut choice_reason = outcome.openai_finish_reason();
                 if tools_on {
-                    match parse_tool_calls(&out.text) {
-                        Some(tcs) if outcome.finish_reason != "user" => {
+                    let declared = declared_names(&tools);
+                    match reply_tool_calls(&out.text, &outcome, &tool_mode, &declared) {
+                        Some(tcs) => {
                             let _ = tx.blocking_send(StreamMsg::ToolCalls(tcs));
-                            choice_reason = "tool_calls";
+                            choice_reason = tool_calls_finish_reason(&outcome);
                         }
                         _ => {
                             if !out.text.is_empty() {
@@ -1186,14 +1277,26 @@ fn final_chunk_json(
     data
 }
 
-fn validate_request(req: &ChatCompletionRequest, limits: &RequestLimits) -> Result<(), String> {
+pub(crate) fn validate_request(
+    req: &ChatCompletionRequest,
+    limits: &RequestLimits,
+) -> Result<(), String> {
     if req.messages.is_empty() {
         return Err("messages must not be empty".into());
     }
     if req.messages.len() > limits.max_messages {
         return Err(format!("too many messages (max {})", limits.max_messages));
     }
-    let bytes = total_content_chars(&req.messages);
+    // The tools catalog is part of the prompt, so its bytes count inside the cap with the
+    // messages. Zero when there are no tools, tools are off, or they fail to resolve
+    // (the route reports that error itself).
+    let bytes = total_content_chars(&req.messages)
+        + request_catalog_bytes(
+            &req.tools,
+            &req.tool_choice,
+            &req.functions,
+            &req.function_call,
+        );
     if bytes > limits.max_prompt_chars {
         return Err(format!(
             "prompt too large ({} bytes, max {})",

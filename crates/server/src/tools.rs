@@ -24,6 +24,73 @@ pub const MAX_TOOL_NAME_LEN: usize = 64;
 pub const MAX_TOOL_DESC_LEN: usize = 4_096;
 /// Max serialized size of a parameters JSON schema.
 pub const MAX_TOOL_PARAMS_CHARS: usize = 16_384;
+/// Max bytes of the tools catalog in one request, measured as the catalog JSON is rendered
+/// into the prompt (pretty printed, with JSON escapes; see [`catalog_bytes`]). A fixed bound, checked in [`validate_tools`]: at the per-tool caps, 32 tools
+/// could reach about 650 KB compact, and deep nesting or escaped characters render far larger
+/// than their compact size. The catalog's bytes also count inside the prompt cap
+/// (`RequestLimits::max_prompt_chars`) together with the messages, and are never trimmed.
+pub const MAX_TOOLS_CATALOG_BYTES: usize = 100_000;
+/// Max characters of a caller-supplied string (a `tool_choice` mode, type or function name,
+/// or a tool type) echoed back in an error message.
+pub const MAX_ECHO_CHARS: usize = 64;
+
+/// Whether `c` is an invisible Unicode format character (general category Cf), or a line or
+/// paragraph separator (U+2028, U+2029). Std has no category lookup and the crate takes no
+/// dependency for one, so these are the Cf ranges of Unicode 16, written out: soft hyphen,
+/// Arabic number signs and letter mark, Mongolian vowel separator, zero-width and bidi marks
+/// and overrides, word joiner and invisible operators, deprecated format characters, BOM,
+/// interlinear annotation, and the tag characters. New Cf characters in a later Unicode
+/// version would pass through unescaped (cosmetic only: the echo goes back to the sender).
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// A caller-supplied string made safe to put in an error message: at most
+/// [`MAX_ECHO_CHARS`] characters (then `...`), with control and invisible format characters
+/// (see [`is_invisible_format_char`]) written as escapes (`\n`, `\u{1}`) so the text can neither
+/// bloat the response nor carry raw control bytes or characters that hide or reorder text.
+pub(crate) fn echo_safe(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == MAX_ECHO_CHARS {
+            out.push_str("...");
+            break;
+        }
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_invisible_format_char(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Effective tool-calling mode after resolving `tool_choice` + available tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +125,17 @@ pub fn resolve_tools(
         }
     }
 
+    // Trim the names before validating, so validation and its catalog byte budget see the
+    // spelling that is stored and rendered. The catalog, the named-choice line, the choice
+    // lookup and the declared-name check all use that one spelling
+    // (padding such as `\n` or `\t` used to reach the prompt raw). Counting the budget before
+    // the trim let name padding count against the 100,000 bytes.
+    for t in &mut list {
+        let trimmed = t.function.name.trim();
+        if trimmed.len() != t.function.name.len() {
+            t.function.name = trimmed.to_string();
+        }
+    }
     validate_tools(&list)?;
 
     // Legacy function_call → tool_choice mapping when tool_choice absent.
@@ -97,20 +175,100 @@ fn resolve_mode(tools: &[Tool], choice: Option<&ToolChoice>) -> Result<ToolMode,
             "none" => Ok(ToolMode::None),
             "auto" => Ok(ToolMode::Auto),
             "required" | "any" => Ok(ToolMode::Required),
-            other => Err(format!("unsupported tool_choice mode: {other}")),
+            other => Err(format!(
+                "unsupported tool_choice mode: {}",
+                echo_safe(other)
+            )),
         },
         Some(ToolChoice::Named(n)) => {
             if n.type_ != "function" {
-                return Err(format!("unsupported tool_choice type: {}", n.type_));
-            }
-            if !tools.iter().any(|t| t.function.name == n.function.name) {
                 return Err(format!(
-                    "tool_choice names unknown function `{}`",
-                    n.function.name
+                    "unsupported tool_choice type: {}",
+                    echo_safe(&n.type_)
                 ));
             }
-            Ok(ToolMode::Named(n.function.name.clone()))
+            let want = n.function.name.trim();
+            if !tools.iter().any(|t| t.function.name == want) {
+                return Err(format!(
+                    "tool_choice names unknown function `{}`",
+                    echo_safe(&n.function.name)
+                ));
+            }
+            Ok(ToolMode::Named(want.to_string()))
         }
+    }
+}
+
+/// The catalog as a JSON value: one object per tool, exactly what [`render_catalog`] prints.
+fn catalog_value(tools: &[Tool]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.function.name,
+                    "description": t.function.description.as_deref().unwrap_or(""),
+                    "parameters": t.function.parameters.clone().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The catalog text that goes into the prompt (pretty-printed JSON).
+pub(crate) fn render_catalog(tools: &[Tool]) -> String {
+    serde_json::to_string_pretty(&catalog_value(tools)).unwrap_or_else(|_| "[]".into())
+}
+
+/// An `io::Write` sink that only counts bytes, and fails once the count passes `limit` so
+/// serialization stops early (a deep schema must not cost megabytes just to be refused).
+struct CountUpTo {
+    n: usize,
+    limit: usize,
+}
+
+impl std::io::Write for CountUpTo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.n = self.n.saturating_add(buf.len());
+        if self.n > self.limit {
+            return Err(std::io::Error::other("tools catalog over budget"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bytes the tools catalog takes in the prompt: the length of [`render_catalog`], counted
+/// without building the string. Exact up to [`MAX_TOOLS_CATALOG_BYTES`]; any larger catalog
+/// reports `MAX_TOOLS_CATALOG_BYTES + 1` (counting stops there). This is the figure the
+/// budget bounds and the one the prompt cap counts; the fixed tool instructions around the
+/// catalog are not included.
+pub fn catalog_bytes(tools: &[Tool]) -> usize {
+    let mut w = CountUpTo {
+        n: 0,
+        limit: MAX_TOOLS_CATALOG_BYTES,
+    };
+    match serde_json::to_writer_pretty(&mut w, &catalog_value(tools)) {
+        Ok(()) => w.n,
+        Err(_) => MAX_TOOLS_CATALOG_BYTES + 1,
+    }
+}
+
+/// Catalog bytes a request puts in the prompt, for the prompt cap: zero when the tools do not
+/// resolve (the route reports that error itself) or when tools are off (`tool_choice: "none"`),
+/// since no catalog is rendered then.
+pub fn request_catalog_bytes(
+    tools: &Option<Vec<Tool>>,
+    tool_choice: &Option<ToolChoice>,
+    functions: &Option<Vec<FunctionDef>>,
+    function_call: &Option<Value>,
+) -> usize {
+    match resolve_tools(tools, tool_choice, functions, function_call) {
+        Ok((list, mode)) if tools_active(&mode) => catalog_bytes(&list),
+        _ => 0,
     }
 }
 
@@ -120,7 +278,7 @@ pub fn validate_tools(tools: &[Tool]) -> Result<(), String> {
     }
     for t in tools {
         if t.type_ != "function" {
-            return Err(format!("unsupported tool type: {}", t.type_));
+            return Err(format!("unsupported tool type: {}", echo_safe(&t.type_)));
         }
         let name = t.function.name.trim();
         if name.is_empty() {
@@ -155,6 +313,13 @@ pub fn validate_tools(tools: &[Tool]) -> Result<(), String> {
             }
         }
     }
+    // After the per-tool checks, so every existing per-tool error keeps its message.
+    // Measured as rendered (pretty JSON with escapes), not as compact input.
+    if catalog_bytes(tools) > MAX_TOOLS_CATALOG_BYTES {
+        return Err(format!(
+            "tools catalog too large (max {MAX_TOOLS_CATALOG_BYTES} bytes)"
+        ));
+    }
     Ok(())
 }
 
@@ -168,18 +333,7 @@ pub fn tools_system_message(tools: &[Tool], mode: &ToolMode) -> Option<ChatTurn>
         return None;
     }
 
-    let catalog: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-                "name": t.function.name,
-                "description": t.function.description.as_deref().unwrap_or(""),
-                "parameters": t.function.parameters.clone().unwrap_or_else(|| json!({"type":"object","properties":{}})),
-            })
-        })
-        .collect();
-
-    let catalog_str = serde_json::to_string_pretty(&catalog).unwrap_or_else(|_| "[]".into());
+    let catalog_str = render_catalog(tools);
 
     let mut m = ChatTurn::new("system", "");
     m.push_markup(
@@ -271,12 +425,17 @@ pub fn tool_result_message(
 pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     let mut calls = Vec::new();
 
-    // Primary: <tool_call>...</tool_call>
+    // Primary: <tool_call>...</tool_call>. An opening tag with no closing tag (a reply cut off
+    // at the token limit, say) ends the scan: its body is not parsed, and the calls already
+    // collected before it are kept. With none collected, the fallbacks below still run
+    // (this used to return None for the whole text).
     let lower = text.to_ascii_lowercase();
     let mut search_from = 0;
     while let Some(rel) = lower[search_from..].find("<tool_call>") {
         let start = search_from + rel + "<tool_call>".len();
-        let end_rel = lower[start..].find("</tool_call>")?;
+        let Some(end_rel) = lower[start..].find("</tool_call>") else {
+            break;
+        };
         let body = text[start..start + end_rel].trim();
         if let Some(tc) = tool_call_from_json_body(body) {
             calls.push(tc);
@@ -323,6 +482,30 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     }
 
     None
+}
+
+/// The names the request declared (`tools`, or the legacy `functions`), for
+/// [`parse_declared_tool_calls`].
+pub fn declared_names(tools: &[Tool]) -> Vec<String> {
+    tools.iter().map(|t| t.function.name.clone()).collect()
+}
+
+/// A call's name counts as declared only when it equals a declared name exactly: no trimming
+/// (`resolve_tools` already stores names trimmed), no case folding and no `.` to `_` mapping.
+fn is_declared(name: &str, declared: &[String]) -> bool {
+    declared.iter().any(|d| d == name)
+}
+
+/// [`parse_tool_calls`], but only when every parsed call names a declared tool. If any call
+/// names an undeclared tool (a hallucinated name, or one injected through a tool result), this
+/// returns `None` and the caller returns the model's text as plain content, not as `tool_calls`.
+/// All or nothing: a half-run plan is worse than text the client can read.
+pub fn parse_declared_tool_calls(text: &str, declared: &[String]) -> Option<Vec<ToolCall>> {
+    let calls = parse_tool_calls(text)?;
+    calls
+        .iter()
+        .all(|c| is_declared(&c.function.name, declared))
+        .then_some(calls)
 }
 
 fn extract_json_fence(text: &str) -> Option<&str> {

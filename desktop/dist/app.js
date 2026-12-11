@@ -73,8 +73,10 @@
   var overflowPrefs = S.defaultOverflowSettings();
   var modelInfo = emptyModelInfo();
   /* The context meter: used = the last turn's usage.total_tokens (null = unknown, held when a
-     turn has no count); state = the word kept until the next send. */
-  var meter = { used: null, state: null, summaryCut: false, summaryOmitted: false };
+     turn has no count); state = the word kept until the next send. live (0.1.3): the estimate
+     while a reply streams (app-state.js liveMeterUsed), shown instead of used until the turn
+     ends; never written into used, so a turn without a server count keeps the last real one. */
+  var meter = { used: null, state: null, summaryCut: false, summaryOmitted: false, live: null };
   /* F6: counts the meter's resets (a model load, a new conversation). A turn remembers the epoch it
      started in; if the meter was reset since, its count and states belong to the old model and are
      dropped. */
@@ -256,8 +258,107 @@
     if (appState === "ready" || appState === "reused") healthModel.textContent = "model: " + id;
   }
 
+  /* 0.1.3: main-transcript scroll lock. follow: the transcript is pinned to its bottom, so new
+     turns and deltas scroll into view. Scrolling up (wheel, keys, the scroll bar) lets go; the
+     "Jump to latest" button (shown only while let go and the transcript overflows) or scrolling
+     back to the bottom pins it again, and so does sending a message. */
+  var FOLLOW_SLACK_PX = 24;
+  var follow = true;
+  var lastScrollTop = 0;
+  var jumpBtn = null;
+
+  function transcriptAtBottom() {
+    return !T || T.atBottom(transcript.scrollTop || 0, transcript.clientHeight || 0, transcript.scrollHeight || 0, FOLLOW_SLACK_PX);
+  }
+
+  function transcriptOverflows() {
+    return (transcript.scrollHeight || 0) > (transcript.clientHeight || 0) + FOLLOW_SLACK_PX;
+  }
+
+  function updateJump() {
+    if (jumpBtn) jumpBtn.hidden = follow || !transcriptOverflows();
+  }
+
+  function letGo() {
+    if (!follow) return;
+    follow = false;
+    updateJump();
+  }
+
+  function scrollToLatest() {
+    follow = true;
+    transcript.scrollTop = transcript.scrollHeight || 0;
+    lastScrollTop = transcript.scrollTop || 0;
+    updateJump();
+  }
+
+  function buildJump() {
+    var wrap = document.createElement("div");
+    wrap.className = "jump-latest-wrap";
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "jump-latest";
+    b.hidden = true;
+    b.setAttribute("aria-label", "Jump to latest message");
+    var glyph = document.createElement("span");
+    glyph.className = "jump-latest-glyph";
+    glyph.setAttribute("aria-hidden", "true");
+    glyph.textContent = "\u2193";
+    b.appendChild(glyph);
+    b.appendChild(document.createTextNode("Jump to latest"));
+    b.addEventListener("click", function () {
+      scrollToLatest();
+      if (draft && draft.focus) draft.focus(); // the button hides; keep keyboard focus somewhere useful
+    });
+    wrap.appendChild(b);
+    if (transcript.parentNode) transcript.parentNode.insertBefore(wrap, transcript.nextSibling);
+    return b;
+  }
+
+  jumpBtn = buildJump();
+  transcript.addEventListener("scroll", function () {
+    var top = transcript.scrollTop || 0;
+    if (transcriptAtBottom()) follow = true;
+    else if (top < lastScrollTop - 1) follow = false; // content only grows, so moving up is the user
+    lastScrollTop = top;
+    updateJump();
+  });
+  // A wheel or key scroll up lets go at once, before a delta's scroll can pull the view back.
+  // 0.1.3 fix: a wheel or key up only lets go if the transcript could actually scroll up.
+  function transcriptCanScrollUp() {
+    return transcriptOverflows() && (transcript.scrollTop || 0) > 0;
+  }
+
+  // A wheel inside an expanded Thinking body that can still scroll up scrolls that body, not the
+  // transcript. At the body's top the wheel chains to the transcript, so then it counts.
+  function wheelInScrolledThinking(ev) {
+    var t = ev && ev.target;
+    var body = t && t.closest ? t.closest(".thinking-body") : null;
+    return !!body && (body.scrollHeight || 0) > (body.clientHeight || 0) && (body.scrollTop || 0) > 0;
+  }
+
+  // Arrow keys on a Thinking header button or inside a Thinking body don't scroll the transcript.
+  function keyInThinking(ev) {
+    var t = ev && ev.target;
+    return !!(t && t.closest && t.closest(".thinking"));
+  }
+
+  transcript.addEventListener("wheel", function (ev) {
+    if (ev && ev.deltaY < 0 && transcriptCanScrollUp() && !wheelInScrolledThinking(ev)) letGo();
+  });
+  transcript.addEventListener("keydown", function (ev) {
+    var k = ev && ev.key;
+    if ((k === "ArrowUp" || k === "PageUp" || k === "Home") && transcriptCanScrollUp() && !keyInThinking(ev)) letGo();
+  });
+
   function scrollTurn(node) {
+    if (!follow) {
+      updateJump(); // the reply grew below the view: the button shows once it overflows
+      return;
+    }
     if (node && node.scrollIntoView) node.scrollIntoView(false);
+    lastScrollTop = transcript.scrollTop || 0;
+    updateJump();
   }
 
   function appendUser(text) {
@@ -272,6 +373,7 @@
     article.appendChild(p);
     leaveEmptyState();
     transcript.appendChild(article);
+    follow = true; // sending pins the transcript again (0.1.3)
     scrollTurn(article);
     return article;
   }
@@ -341,7 +443,8 @@
     var view = {
       id: id, article: article, p: p, answerNode: answerNode, caret: caret, note: note, text: "",
       meter: null, tick: null, thinking: thinking, parse: null, implicitOpen: T ? T.implicitOpenFor(launchModel, templateOpensThink) : false,
-      startMs: nowMs(), thinkEndMs: null, thinkTick: null, stopped: false, done: false
+      startMs: nowMs(), thinkStartMs: null, thinkEndMs: null, thinkTick: null, stopped: false, done: false,
+      liveTokens: 0, meterBase: null, meterEpoch: null
     };
     article.__view = view;
     if (T) {
@@ -363,8 +466,13 @@
 
   function appendDelta(view, chunk) {
     if (!view || !chunk || view.frozen || view.done) return;
+    // 0.1.3: the first delta is when the model starts writing; the live thinking timer counts from
+    // here, so the prompt read (prefill) isn't in it, like the server's thinking_ms.
+    if (view.thinkStartMs == null) view.thinkStartMs = nowMs();
     view.text += chunk;
     if (view.meter) view.meter.push(nowMs()); // arrival times for tok/s only; never a token count
+    view.liveTokens++;
+    liveMeter(view);
     renderReply(view, false, null);
     scrollTurn(view.article);
   }
@@ -421,7 +529,7 @@
     var serverMs = view.finish ? view.finish.thinkingMs : null; // server-measured, prefill excluded
     view.thinking.label.textContent = T.headerText({
       streaming: !view.done && view.parse.state === "open",
-      elapsedMs: serverMs != null ? serverMs : end - view.startMs,
+      elapsedMs: T.liveThinkingMs(serverMs, view.thinkStartMs, end),
       state: view.parse.state,
       finishReason: view.finish ? view.finish.finishReason : null,
       thinkingTokens: view.finish ? view.finish.thinkingTokens : null,
@@ -537,9 +645,13 @@
     }
     if (T) {
       var inThinking = T.limitInThinking(finish.finishReason, finish.limitHitInThinking, view.parse && view.parse.state);
+      // 0.1.3: no answer at the limit means finishHistory drops the question too (historyFinish,
+      // same answer as finishHistory reads); say so in the notice.
+      var kept = S.replyAnswer(T, view.text, view.implicitOpen, finish.finishReason).replace(/\s+/g, "");
       showNotice(view, T.noticeText(finish.finishReason, {
         maxTokens: finish.maxTokens,
         answered: !inThinking && !!(view.parse && view.parse.answer.replace(/\s+/g, "")),
+        dropped: finish.finishReason === "length" && !kept,
         beforeReply: finish.finishReason === "user" && T.stoppedBeforeReply(finish.totalTokens, view.text)
       }), finish.finishReason);
     }
@@ -732,7 +844,7 @@
         };
         // A model load starts the meter at 0.
         meterEpoch++;
-        meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false };
+        meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false, live: null };
         if (typeof renderOptions === "function") renderOptions();
         if (typeof migrateBudget === "function") migrateBudget();
       })
@@ -740,7 +852,7 @@
         templateOpensThink = null;
         modelInfo = emptyModelInfo();
         meterEpoch++;
-        meter = { used: null, state: null, summaryCut: false, summaryOmitted: false };
+        meter = { used: null, state: null, summaryCut: false, summaryOmitted: false, live: null };
         if (typeof renderMeter === "function") renderMeter();
       });
   }
@@ -891,6 +1003,8 @@
     var epoch = meterEpoch;
     activeStream = beginStream();
     var view = activeStream;
+    view.meterBase = meter.used;
+    view.meterEpoch = epoch;
     view.sent = sent;
     view.sentText = text;
     setStopButton();
@@ -920,6 +1034,7 @@
     setTimeout(function () {
       invoke("chat_stream", { messages: sent, onDelta: channel, options: opts, limits: limits })
         .then(function (turn) {
+          view.ended = true; // 0.1.3 fix: no live estimate from a chunk after the turn resolved
           endCompressing(view);
           meterAfterTurn(turn, view.compressed, epoch);
           setTimeout(function () {
@@ -930,6 +1045,7 @@
           }, view.stopped ? 0 : 900);
         })
         .catch(function (err) {
+          view.ended = true; // 0.1.3 fix
           endCompressing(view);
           meterAfterTurn(null, view.compressed, epoch);
           if (view.stopped) {
@@ -1151,8 +1267,10 @@
   function renderMeter() {
     if (!meterEls) return;
     var mode = S.resolveOverflow(settings.overflow, modelInfo.backend, modelInfo.modes, modelInfo.nCtx) || shownMode();
+    var live = typeof meter.live === "number";
     var v = S.meterView({
-      used: meter.used,
+      used: live ? meter.live : meter.used,
+      estimate: live,
       nCtx: modelInfo.nCtx,
       trigger: S.meterTrigger(sendLimitsNow(), modelInfo),
       mode: mode,
@@ -1194,8 +1312,21 @@
   }
 
   /* A reply finished: the server's total_tokens (held when the turn has none) and the word. */
+  /* 0.1.3: a delta arrived: the live estimate (app-state.js liveMeterUsed) from the count at send.
+     Not while a compress runs or after one (the history it counted from was replaced; the done
+     event brings the real count), and not for a turn from before a meter reset (F6). */
+  function liveMeter(view) {
+    if (!view || view.ended || view.meterEpoch !== meterEpoch || view.compressed || view.compressing) return;
+    if (meter.state === "compressing" || meter.state === "compressed") return;
+    var u = S.liveMeterUsed(view.meterBase, view.liveTokens, modelInfo.nCtx, meter.live);
+    if (u == null || u === meter.live) return;
+    meter.live = u;
+    renderMeter();
+  }
+
   function meterAfterTurn(turn, early, epoch) {
     if (epoch !== meterEpoch) return; // F6: the meter was reset (another model) since this turn started
+    meter.live = null; // the server's count (or the last real one) replaces the estimate
     var t = turn || {};
     if (typeof t.total_tokens === "number" && t.total_tokens >= 0) meter.used = t.total_tokens;
     var fellBack = !!t.compress_fallback;
@@ -1209,7 +1340,7 @@
 
   function resetMeter() {
     meterEpoch++;
-    meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false };
+    meter = { used: modelInfo.nCtx ? 0 : null, state: null, summaryCut: false, summaryOmitted: false, live: null };
     renderMeter();
   }
 

@@ -338,7 +338,7 @@ test("Drop: never shows Compressing; the divider shows once and moves on a secon
   assert.equal(w.doc.querySelector(".compress-note"), null);
 });
 
-test("Stop during the reply after the early summary keeps it", { timeout: 40000 }, async () => {
+test("Stop during the reply after the early summary keeps it (r6 §11.1, QA 19)", { timeout: 40000 }, async () => {
   const w = open();
   w.script.push(plain("a1"), plain("a2"));
   w.script.push(async (args, ch) => {
@@ -429,7 +429,7 @@ test("non-stream path: options are sent and trimmed_messages / compressed apply 
   assert.equal(w.textarea().placeholder, "Message Artificer");
 });
 
-test("STOP while a reply streams is the amber button, and goes back to Send after", { timeout: 40000 }, async () => {
+test("STOP while a reply streams is Art's amber button, and goes back to Send after", { timeout: 40000 }, async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const w = open({
@@ -643,7 +643,7 @@ test("Options: under 4,096 tokens of context Compress is off, so a saved Compres
   assert.equal("summary_budget" in w2.sends[0].args.options, false); // the budget moved to Summary size
 });
 
-test("non-stream path: no compressing status arrives, so SKIP never shows and skip_compress is never sent", { timeout: 40000 }, async () => {
+test("non-stream path (QA note 1): no compressing status arrives, so SKIP never shows and skip_compress is never sent", { timeout: 40000 }, async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const saved = Object.assign(S.defaultSettings(), { overflow: "compress" });

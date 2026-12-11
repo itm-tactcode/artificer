@@ -260,6 +260,59 @@ pub(super) fn prefill_empty_think(
     true
 }
 
+/// For a request with thinking off: the tokens to put after the rendered reply prompt, the
+/// same fallback the summarizer uses ([`SUMMARIZER_THINK_PREFILL`]). Empty unless the prompt,
+/// rendered with `enable_thinking=false`, still ends inside an open think block (a template
+/// that ignores the flag but opens thinking). Templates that read the flag already close the
+/// block themselves, and templates with no think tokens never match, so for them this is
+/// always empty and the request runs exactly as without the switch.
+pub(crate) fn think_off_extra(
+    tok: &artificer_core::Tokenizer,
+    prompt: &RenderedPrompt,
+    thinking: Thinking,
+) -> Result<Vec<u32>, String> {
+    if thinking != Thinking::Off {
+        return Ok(Vec::new());
+    }
+    let mut ids = prompt.encode(tok, true).map_err(|e| e.to_string())?;
+    let prefill = tok
+        .encode_segments(
+            &[artificer_core::Segment::Template(SUMMARIZER_THINK_PREFILL)],
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    let before = ids.len();
+    prefill_empty_think(
+        &mut ids,
+        tok.token_id("<think>"),
+        tok.token_id("</think>"),
+        &prefill,
+    );
+    Ok(ids.split_off(before))
+}
+
+/// Generate the reply for `prompt` followed by `extra` (see [`think_off_extra`]). With no
+/// extra tokens this is exactly [`Engine::generate_prompt_cancellable`].
+pub(crate) fn generate_reply<F, C>(
+    engine: &mut Engine,
+    prompt: &RenderedPrompt,
+    extra: &[u32],
+    cfg: &GenerateConfig,
+    on_token: F,
+    is_cancelled: C,
+) -> artificer_runtime::Result<artificer_runtime::GenerateOutput>
+where
+    F: FnMut(StreamEvent),
+    C: FnMut() -> bool,
+{
+    if extra.is_empty() {
+        return engine.generate_prompt_cancellable(prompt, cfg, on_token, is_cancelled);
+    }
+    let mut ids = prompt.encode(&engine.model().tokenizer, true)?;
+    ids.extend_from_slice(extra);
+    engine.generate_tokens_cancellable(&ids, cfg, on_token, is_cancelled)
+}
+
 /// [`Counter`] over a [`TurnEngine`] with the request's tools.
 struct Counted<'a, E: ?Sized> {
     engine: &'a E,
@@ -527,7 +580,7 @@ pub(super) async fn route_default(state: &Arc<AppState>, mut req: ChatCompletion
 
 /// The request's overflow fields, checked, with the request caps applied by dropping
 /// whole turns (oldest first). `req.messages` becomes the kept messages.
-struct Parsed {
+pub(crate) struct Parsed {
     mode: Overflow,
     summary: Option<String>,
     budget_override: Option<usize>,
@@ -535,7 +588,7 @@ struct Parsed {
     pre_trimmed: usize,
 }
 
-fn parse_overflow(
+pub(crate) fn parse_overflow(
     req: &mut ChatCompletionRequest,
     limits: &RequestLimits,
 ) -> Result<Parsed, String> {
@@ -568,17 +621,47 @@ fn parse_overflow(
     if full.units.is_empty() {
         return Err("overflow needs at least one user message".into());
     }
+    // The tools catalog counts inside the prompt cap with the messages and is never trimmed
+    // Messages are trimmed to what is left of the cap.
+    let catalog = crate::tools::request_catalog_bytes(
+        &req.tools,
+        &req.tool_choice,
+        &req.functions,
+        &req.function_call,
+    );
     // Error mode never drops: over a request cap it gets the plain route's 400
     // from `validate_request` below, not a trim.
     let pre = if mode == Overflow::Error {
+        // The summary's bytes count toward the prompt cap in every mode: Drop and Compress
+        // count them in cap_trim below; Error never trims, so the cap is checked here (the
+        // summary is no longer in req.messages, so validate_request cannot see it).
+        if let Some(s) = summary.as_deref() {
+            let bytes = crate::prompt::total_content_chars(&req.messages) + s.len() + catalog;
+            if bytes > limits.max_prompt_chars {
+                return Err(format!(
+                    "prompt too large ({} bytes, max {})",
+                    bytes, limits.max_prompt_chars
+                ));
+            }
+        }
         0
     } else {
         compress::cap_trim(
             &full,
             summary.as_deref(),
             limits.max_messages,
-            limits.max_prompt_chars,
-        )?
+            limits.max_prompt_chars.saturating_sub(catalog),
+        )
+        .map_err(|e| {
+            if catalog > 0 && e.starts_with("prompt too large") {
+                format!(
+                    "{e}; the tools catalog takes {catalog} of the {} bytes",
+                    limits.max_prompt_chars
+                )
+            } else {
+                e
+            }
+        })?
     };
     let pre_trimmed = compress::messages_before(&full, pre);
     let split = Split {
@@ -596,10 +679,52 @@ fn parse_overflow(
     })
 }
 
+/// The cap on an incoming `history_summary` ([`compress::history_summary_cap_tokens`]).
+/// The byte pre-check runs first, inside the engine lock (it needs the engine only for its
+/// n_ctx); only a summary under it is tokenized,
+/// on the engine's own tokenizer (the same way `route_default` counts a prompt). The 400
+/// states the limit and the size received and never repeats the summary.
+async fn check_summary_cap(state: &Arc<AppState>, summary: &str) -> Result<(), Box<Response>> {
+    // Both checks use one n_ctx: the loaded engine's. The control's
+    // n_ctx can disagree with it after a model swap, so the byte pre-check runs inside the
+    // engine lock, before the tokenizer, from the same value as the exact token check.
+    let state_bg = Arc::clone(state);
+    let text = summary.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let engine = state_bg.engine.blocking_lock();
+        compress::check_history_summary(&text, TurnEngine::n_ctx(&*engine), |t| {
+            TurnEngine::count_text(&*engine, t)
+        })
+    })
+    .await
+    .map_err(|e| {
+        Box::new(err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ))
+    })?
+    .map_err(|e| Box::new(bad_request(e)))
+}
+
 pub(super) async fn chat_completions(
     state: Arc<AppState>,
     mut req: ChatCompletionRequest,
 ) -> Response {
+    // The cap on an incoming `history_summary` (30% of n_ctx in tokens): refused with a 400
+    // before parse_overflow, so before cap_trim on the drop and compress paths
+    // (otherwise a summary that tips the 200,000-byte prompt cap got "prompt too large"
+    // from cap_trim instead of "history_summary too large"), and before the summarizer, the
+    // model or (for a stream) the SSE response starts. Same filter as parse_overflow: an
+    // empty or whitespace-only summary is discarded there and is not checked here.
+    if let Some(s) = req
+        .history_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Err(resp) = check_summary_cap(&state, s).await {
+            return *resp;
+        }
+    }
     let Parsed {
         mode,
         summary,
@@ -630,6 +755,7 @@ pub(super) async fn chat_completions(
     };
     let cfg = build_generate_config(&req, state.max_reply_tokens());
     let stream = req.stream.unwrap_or(false);
+    let thinking = req.thinking;
     let created = now_secs();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let job = Job {
@@ -643,11 +769,12 @@ pub(super) async fn chat_completions(
         cfg,
     };
     if stream {
-        return stream_overflow(state, job, settings, model_id, id, created);
+        return stream_overflow(state, job, settings, model_id, id, created, thinking);
     }
 
     // Non-stream: no total timeout here while compressing; Stop (`/v1/chat/cancel`) is the
     // way out. A client hang-up is kept apart from Stop so a Skip can't swallow it.
+    let declared = declared_names(&job.tools);
     let flags = PhaseFlags::default();
     let hangup = Arc::new(AtomicBool::new(false));
     let _hangup = CancelOnDrop(Arc::clone(&hangup));
@@ -665,6 +792,7 @@ pub(super) async fn chat_completions(
         let prepared = prepare(
             &mut engine,
             &job,
+            thinking,
             &settings,
             &flags,
             &|| flags.summary_stopped(gone()),
@@ -677,14 +805,14 @@ pub(super) async fn chat_completions(
         // The summary phase is over (or never ran): Skip is closed for the reply.
         state_bg.control.end_skip(&id_bg);
         let stopped = || flags.reply_stopped(gone());
-        let (prompt, cfg, report) = match prepared {
+        let (prompt, cfg, report, extra) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 guard.fail();
                 return Err(e);
             }
         };
-        match engine.generate_prompt_cancellable(&prompt, &cfg, |_| {}, stopped) {
+        match generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, stopped) {
             Ok(out) => {
                 guard.success(
                     out.prompt_tokens.len() as u64,
@@ -709,7 +837,8 @@ pub(super) async fn chat_completions(
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let outcome = Outcome::from_output(&out, cfg.max_tokens);
-    let (message, choice_reason) = build_assistant_message(&out.text, &outcome, &tool_mode);
+    let (message, choice_reason) =
+        build_assistant_message(&out.text, &outcome, &tool_mode, &declared);
     Json(ChatCompletionResponse {
         id,
         object: "chat.completion",
@@ -737,6 +866,7 @@ fn stream_overflow(
     model_id: String,
     id: String,
     created: u64,
+    thinking: Thinking,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<StreamMsg>(64);
     let state_bg = Arc::clone(&state);
@@ -757,6 +887,7 @@ fn stream_overflow(
         let prepared = prepare(
             &mut engine,
             &job,
+            thinking,
             &settings,
             &flags,
             &|| flags.summary_stopped(tx.is_closed()),
@@ -775,7 +906,7 @@ fn stream_overflow(
         );
         // The summary phase is over (or never ran): Skip is closed for the reply.
         state_bg.control.end_skip(&id_bg);
-        let (prompt, cfg, report) = match prepared {
+        let (prompt, cfg, report, extra) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 let _ = tx.blocking_send(StreamMsg::Finish {
@@ -791,10 +922,12 @@ fn stream_overflow(
         };
         let max_tokens = cfg.max_tokens;
         let result = if tools_on {
-            engine.generate_prompt_cancellable(&prompt, &cfg, |_| {}, is_cancelled)
+            generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, is_cancelled)
         } else {
-            engine.generate_prompt_cancellable(
+            generate_reply(
+                &mut engine,
                 &prompt,
+                &extra,
                 &cfg,
                 |ev| {
                     let StreamEvent::Token { text, .. } = ev;
@@ -814,10 +947,11 @@ fn stream_overflow(
                 let outcome = Outcome::from_output(&out, max_tokens);
                 let mut choice_reason = outcome.openai_finish_reason();
                 if tools_on {
-                    match parse_tool_calls(&out.text) {
-                        Some(tcs) if outcome.finish_reason != "user" => {
+                    let declared = declared_names(&job.tools);
+                    match reply_tool_calls(&out.text, &outcome, &job.tool_mode, &declared) {
+                        Some(tcs) => {
                             let _ = tx.blocking_send(StreamMsg::ToolCalls(tcs));
-                            choice_reason = "tool_calls";
+                            choice_reason = tool_calls_finish_reason(&outcome);
                         }
                         _ => {
                             if !out.text.is_empty() {
@@ -870,13 +1004,17 @@ fn summary_config(budget: usize) -> GenerateConfig {
     }
 }
 
-type Prepared = (RenderedPrompt, GenerateConfig, Report);
+/// The reply's prompt, its config, the report, and the extra tokens after the prompt that a
+/// thinking-off request adds (see [`think_off_extra`]; empty otherwise).
+type Prepared = (RenderedPrompt, GenerateConfig, Report, Vec<u32>);
 
 /// [`prepare_messages`], then the reply's prompt and its config with `max_tokens` fitted
 /// to the room left.
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     engine: &mut Engine,
     job: &Job,
+    thinking: Thinking,
     settings: &CompressSettings,
     flags: &PhaseFlags,
     stopped: &dyn Fn() -> bool,
@@ -888,19 +1026,39 @@ fn prepare(
     refuse_small_compress(job.mode, &report, TurnEngine::n_ctx(&*engine))?;
     report.label_skip(flags.was_skipped());
     let tok = &engine.model().tokenizer;
-    let (prompt, src) = messages_to_prompt(tok, &messages, &job.tools, &job.tool_mode)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (prompt, src) = messages_to_prompt_with(
+        tok,
+        &messages,
+        &job.tools,
+        &job.tool_mode,
+        thinking.enable_thinking(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     tracing::debug!(?src, "chat prompt formatted (overflow)");
+    let extra =
+        think_off_extra(tok, &prompt, thinking).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let mut cfg = job.cfg.clone();
-    fit_to_room(engine, &prompt, &mut cfg);
-    Ok((prompt, cfg, report))
+    fit_to_room_extra(engine, &prompt, extra.len(), &mut cfg);
+    Ok((prompt, cfg, report, extra))
 }
 
 /// [`fit_max_tokens`] for `prompt` on `engine` (every route fits
 /// `min(request, cap, n_ctx - prompt)`; the cap is applied when `cfg` is built).
 pub(crate) fn fit_to_room(engine: &Engine, prompt: &RenderedPrompt, cfg: &mut GenerateConfig) {
+    fit_to_room_extra(engine, prompt, 0, cfg)
+}
+
+/// [`fit_to_room`] when `extra` more tokens follow the prompt (thinking off, see
+/// [`think_off_extra`]).
+pub(crate) fn fit_to_room_extra(
+    engine: &Engine,
+    prompt: &RenderedPrompt,
+    extra: usize,
+    cfg: &mut GenerateConfig,
+) {
     if let Ok(ids) = prompt.encode(&engine.model().tokenizer, true) {
-        cfg.max_tokens = fit_max_tokens(cfg.max_tokens, ids.len(), TurnEngine::n_ctx(engine));
+        cfg.max_tokens =
+            fit_max_tokens(cfg.max_tokens, ids.len() + extra, TurnEngine::n_ctx(engine));
     }
 }
 

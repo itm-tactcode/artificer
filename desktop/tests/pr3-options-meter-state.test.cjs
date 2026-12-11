@@ -162,7 +162,7 @@ test("pr3: Compress is off below 4,096 tokens: the boundary is 4,095 / 4,096", (
   assert.equal(S.shownOverflow("drop", "cpu", 2048), "drop");
 });
 
-test("pr3: max_reply_tokens is held to the u32 range before it reaches the bridge", () => {
+test("pr3: max_reply_tokens is held to the u32 range before it reaches the bridge (Eng2 F2)", () => {
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 1e12 }, "drop").max_reply_tokens, 4294967295);
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 4294967295 }, "drop").max_reply_tokens, 4294967295);
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 4294967296 }, "drop").max_reply_tokens, 4294967295);
@@ -173,7 +173,7 @@ test("pr3: max_reply_tokens is held to the u32 range before it reaches the bridg
   assert.equal(S.replyMaxTokens(Object.assign(S.defaultSettings(), { max_tokens: 4000 }), 8192, false, 1e12).value, 4000);
 });
 
-test("pr3: while compressing, 'Compressing.' ends the tooltip and aria text at every width", () => {
+test("pr3: while compressing, 'Compressing.' ends the tooltip and aria text at every width (F3, Lawyer)", () => {
   const base = { nCtx: 8192, trigger: 6553, mode: "compress", used: 6400, state: "compressing" };
   for (const narrow of [false, true]) {
     const v = S.meterView(Object.assign({ narrow }, base));
@@ -188,7 +188,7 @@ test("pr3: while compressing, 'Compressing.' ends the tooltip and aria text at e
   assert.ok(!S.meterView(Object.assign({}, base, { state: null })).text.includes("Compressing."));
 });
 
-test("pr3: an unknown token count keeps the visible '\u2014' and says so in the tooltip and aria", () => {
+test("pr3: an unknown token count keeps the visible '\u2014' and says so in the tooltip and aria (F7, Lawyer)", () => {
   const m = { nCtx: 8192, trigger: 6553, used: null };
   let v = S.meterView(Object.assign({ mode: "compress" }, m));
   assert.equal(v.text, "Token count not known yet. Compress starts at 6,553 tokens.");

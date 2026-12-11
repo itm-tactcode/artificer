@@ -615,3 +615,21 @@ kbd {
 .radio[aria-disabled="true"] .dot { border-color: var(--border); }
 .radio .note { display: block; margin-top: 0.3rem; font-size: 0.78rem; line-height: 1.4; color: var(--text-muted); }
 .radio .note[hidden] { display: none; }
+
+/* 0.1.3: "Jump to latest" over the bottom of the transcript, shown only while the user has
+   scrolled up in an overflowing transcript (scroll lock). A zero-height row between the
+   transcript and the composer, so it never takes space or shifts the layout. Existing tokens only;
+   the pill matches the Options button and the focus ring. */
+.jump-latest-wrap { position: relative; height: 0; flex: 0 0 auto; z-index: 2; }
+.jump-latest {
+  position: absolute; bottom: 0.6rem; left: 50%; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 0.4rem;
+  padding: 0.3rem 0.75rem; border: 1px solid var(--border-cyan); border-radius: 999px;
+  background: var(--bg-card); color: var(--cyan-soft);
+  font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.04em; cursor: pointer;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.55);
+}
+.jump-latest:hover { background: var(--bg-card-hover); }
+.jump-latest:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.jump-latest[hidden] { display: none; }
+.jump-latest-glyph { font-size: 0.8rem; line-height: 1; }

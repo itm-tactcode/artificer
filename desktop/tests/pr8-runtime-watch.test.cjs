@@ -12,7 +12,7 @@ const DIST = path.join(__dirname, "..", "dist");
 const QWEN = "/models/Qwen3-4B-Q4_K_M.gguf";
 const LLAMA = "/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf";
 
-test("copy C1–C9 is exactly the approved text", () => {
+test("copy C1–C9 is exactly the Lawyer-passed text", () => {
   assert.equal(W.SWITCHING, "Switching to {file}…");
   assert.equal(W.STOPPED_LINE, "The runtime stopped responding.");
   assert.equal(W.STOPPED_DETAIL, "No answer from {endpoint} for {N} s.");
@@ -24,7 +24,7 @@ test("copy C1–C9 is exactly the approved text", () => {
   assert.equal(W.KEY_REJECTED, "The server already running on port {port} didn’t accept the API key, so Artificer started its own.");
 });
 
-test("no runtime-watch copy names a backend, a CLI command, a picker tool or an env variable", () => {
+test("no PR8 copy names a backend, a CLI command, a picker tool or an env variable", () => {
   const banned = [/\bcpu\b/i, /\bcuda\b/i, /\bgpu\b/i, /artificer serve/i, /\bserve\b/i, /zenity/i, /ARTIFICER_API_KEY/, /--api-key/, /:\d{2,5}\b/];
   for (const k of ["SWITCHING", "STOPPED_LINE", "STOPPED_DETAIL", "STOPPED_RUNTIME", "EXITED_LINE", "EXITED_DETAIL", "EXITED_RUNTIME", "KEY_NEEDED", "KEY_REJECTED"]) {
     for (const re of banned) assert.doesNotMatch(W[k], re, k);
@@ -34,7 +34,7 @@ test("no runtime-watch copy names a backend, a CLI command, a picker tool or an 
 test("P1 Option B: CHANGE is enabled (outline) while the runtime starts; WEIGHTS Loading… is the one spinner", () => {
   const ctx = { path: QWEN, runtimeUp: false };
   const base = S.viewFor("starting", ctx);
-  assert.equal(base.changeDisabled, true, "0.1.1 behaviour before the runtime watch");
+  assert.equal(base.changeDisabled, true, "0.1.1 behaviour before PR8");
   const v = W.adjustView(base, "starting", ctx, { server: null });
   assert.equal(v.changeDisabled, false);
   assert.equal(v.changeEmphasis, null, "outline, not primary");

@@ -26,11 +26,24 @@ Repository: <https://github.com/itm-tactcode/artificer>
   `"stream": true`, OpenAI `tools` / `tool_calls`; optional request fields `overflow`, `history_summary` and
   `summary_budget` for long chats), `POST /v1/chat/cancel`, `POST /v1/chat/skip`, and MCP at `POST /mcp`
 - MCP over stdio (`artificer mcp`), tools `chat` and `complete`
+- Request limits (per request; the server keeps no session state): at most 256 messages, 200,000
+  bytes of message content and a 1 MiB body. The bytes of a `history_summary` count toward the
+  200,000, in every `overflow` mode including `error`. With `overflow` `compress` or `drop`, a chat
+  over the message or byte limit has its oldest whole turns dropped (`trimmed_messages` says how
+  many); with `error`, or when one message alone is over a limit, the request gets a 400.
+  `history_summary` is also capped at 30% of the model's context in tokens: over that, the request
+  gets a 400 "history_summary too large: ..." that states the limit and the size received (never
+  the summary text), before any model call. A summary the server wrote at the default 20% summary
+  size is under the cap.
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.1.2
+## New in 0.1.3
 
-0.1.2 adds long-chat compression on the server (experimental), an Options panel and context meter in the desktop app, server reuse with a key, `artificer run --hide-thinking`, and stricter limits when loading GGUF files. It also ships macOS aarch64 (Apple Silicon) CLI and desktop downloads (CPU only; unsigned). Long-chat memory is experimental for all models: after several automatic compressions the model can lose earlier facts or state wrong values, so restate details that matter. See the [0.1.2 release notes](https://github.com/itm-tactcode/artificer/releases/tag/v0.1.2) and [SECURITY.md](SECURITY.md).
+0.1.3 adds per-request thinking off for `/v1/chat/completions` (`think`, `chat_template_kwargs` and `reasoning_effort`; see [Turning thinking off for one request](#turning-thinking-off-for-one-request)) and tighter limits on the server: an incoming `history_summary` over 30% of the model's context gets a 400, and the `tools` catalog now counts toward the 200,000-byte prompt limit and is itself limited to 100,000 bytes. The summarizer used for long-chat compression keeps every new fact, with newer values replacing older ones. Tool calls are handled more strictly: a call to a tool the request did not declare comes back as plain text, an unclosed `<tool_call>` keeps the calls parsed before it, and a reply that stopped at `max_tokens` reports `finish_reason` `"length"` even when it contains tool calls. In the desktop app, the context meter updates while a reply streams, the thinking timer leaves out the time spent reading the prompt, a note says when a reply stopped at the token limit before an answer and the question was not kept in the chat history, and scrolling up in the transcript stops it from following new text until you scroll back down or click **Jump to latest**. Long-chat memory is still experimental for all models. See [SECURITY.md](SECURITY.md).
+
+### 0.1.2
+
+0.1.2 adds long-chat compression on the server (experimental), an Options panel and context meter in the desktop app, server reuse with a key, `artificer run --hide-thinking`, and stricter limits when loading GGUF files. Long-chat memory is experimental for all models: after several automatic compressions the model can lose earlier facts or state wrong values, so restate details that matter. See the 0.1.2 release notes and [SECURITY.md](SECURITY.md).
 
 ### 0.1.1
 
@@ -155,7 +168,7 @@ Building from source needs Rust and the committed `Cargo.lock`. The toolchain is
 
 ## Install a release binary
 
-0.1.2 ships the `artificer` command-line binary and the desktop app for Linux x86_64, Windows x86_64 and macOS aarch64 (Apple Silicon). There is no macOS x86_64 build. Linux CUDA is the only GPU build; the Windows and macOS downloads run on the CPU. Each release has one CLI binary and one desktop download per platform and a `SHA256SUMS` file with the SHA256 checksum of every asset. The
+Current releases ship the `artificer` command-line binary and the desktop app for Linux, Windows and macOS. Linux CUDA is the only GPU build; the Windows and macOS downloads run on the CPU. Each release has one CLI binary and one desktop download per platform and a `SHA256SUMS` file with the SHA256 checksum of every asset. The
 release notes record each asset's source commit, Rust toolchain (`rustc -V`) and checksum.
 
 - **Where the assets come from:** the Linux CLI binary is built locally with the optional `cuda` feature. The Windows
@@ -178,7 +191,11 @@ Get-FileHash .\<file> -Algorithm SHA256       # Windows: compare Hash with SHA25
 
 **The binaries are not signed**, so the OS warns the first time:
 
-- **macOS (Gatekeeper):** the macOS builds are unsigned, so macOS may block them the first time. Right-click the file or `Artificer.app` and choose **Open**, then confirm; or remove the quarantine flag with `xattr -d com.apple.quarantine <path>` (use `xattr -dr` for `Artificer.app`). On macOS 15 Sequoia and later you can also go to **System Settings → Privacy & Security** and click **Open Anyway**. For the CLI binary, run `chmod +x <file>` if needed.
+- **macOS (Gatekeeper, macOS 15 Sequoia and later):** open the file once (macOS blocks it), then go to
+  **System Settings → Privacy & Security** and click **Open Anyway**, and confirm; or remove the quarantine flag
+  with `xattr -d com.apple.quarantine <file>`. Run `chmod +x <file>` if needed.
+- **macOS desktop app:** `Artificer.app` is unsigned (ad-hoc signature only). Same steps: open it once, then
+  **System Settings → Privacy & Security** → **Open Anyway**; or run `xattr -dr com.apple.quarantine Artificer.app`.
 - **Windows (SmartScreen):** on the "Windows protected your PC" screen, click **More info**, then **Run anyway**.
 - **Linux:** `chmod +x <file>`; there is no signature check.
 
@@ -209,11 +226,17 @@ What each OS needs at run time:
 - **Windows x86_64:** a zip with `artificer-desktop.exe` (plus README, licenses, notices). It needs the Microsoft Edge
   WebView2 Runtime, which is preinstalled on Windows 11 and current Windows 10; otherwise install the WebView2 Runtime
   from Microsoft. CPU only.
-- **macOS aarch64 (Apple Silicon):** a zip with the unsigned `Artificer.app` (plus licenses and notices); unzip it, move it to
+- **macOS aarch64:** a zip with the unsigned `Artificer.app` (plus licenses and notices); unzip it, move it to
   Applications and follow the Gatekeeper step above. CPU only.
 
 From a source checkout, `scripts/install.sh` builds the CLI and the desktop app and installs both (Linux; see
 [Build](#build)).
+
+- **Known issue (desktop app and API keys):** If `ARTIFICER_API_KEY` is set where the desktop app starts, the app sends it to the server on `127.0.0.1:8080` when that server asks for a key. The app cannot tell who is answering on that port, so a program on your computer that takes the port could receive the key. Until this is fixed, if that risk matters to you, don't set `ARTIFICER_API_KEY` where the desktop app starts, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). A fix is planned.
+- **Known issue (desktop app and MoE):** the desktop app has no `--experimental-moe` option of its own, and its
+  built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the
+  default port 8080 with a model loaded; if that server asks for a key, set `ARTIFICER_API_KEY` where the app starts so the app can reuse it (see [SECURITY.md](SECURITY.md)). If the app does not reuse that server, the desktop shows the refusal as a model load
+  error.
 
 ## Numerics
 
@@ -302,6 +325,41 @@ that block away behind a collapsed "Thought for Ns · N tokens" header. The non-
 chunk always report thinking tokens and time separately as top-level `tokens.thinking` and `thinking_ms` (prefill
 excluded; `0` when there was no thinking). The OpenAI `usage` object is unchanged (`prompt_tokens`,
 `completion_tokens`, `total_tokens`); thinking tokens are included in `usage.completion_tokens`.
+
+### Turning thinking off for one request
+
+`POST /v1/chat/completions` takes three optional fields that ask a reasoning model not to think on that request.
+Send any one of them, or several that agree:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `think` | `false` / `true` | `false` turns thinking off. `true` is the same as not sending the field. |
+| `chat_template_kwargs` | `{"enable_thinking": false}` / `{"enable_thinking": true}` | `enable_thinking` is the only key accepted. |
+| `reasoning_effort` | `"none"`, `"low"`, `"medium"`, `"high"` | `"none"` turns thinking off. The other three leave it to the model. |
+
+Off means the chat template's own no-thinking prompt (Qwen3 and Nemotron have one). If a template ignores the
+setting and still ends inside an open `<think>`, the server closes the block for that reply. The reply then
+normally carries no thinking (`tokens.thinking` is `0`), and the reply cap is not spent on reasoning. It works with
+`"stream": true` and with `overflow`. A compress summary is always written with thinking off.
+
+- A bad value is an HTTP 400 in the usual `{"error": {...}}` shape, before anything is generated or streamed.
+  The wrong type (a string, number, `null`, array or object where a bool is needed), a `reasoning_effort` other
+  than the four values above (for example `"minimal"`, `"xhigh"` or `"NONE"`), a `chat_template_kwargs` key
+  other than `enable_thinking`, and fields that disagree (`"think": false` with `"reasoning_effort": "high"`)
+  are all refused. A bad value never turns thinking on or off quietly. The message repeats at most the first 32
+  characters of a string, and only the JSON type of anything else.
+- A misspelled or unsupported top-level key, such as `thinking` or `enable_thinking` at the top level, is
+  ignored like any other unknown key and does nothing. Check the spelling: only `think`,
+  `chat_template_kwargs` and `reasoning_effort` count.
+- On a model with no thinking mode (for example Llama 3.2) the fields change nothing: the request gets its
+  normal 200 reply.
+- Without any of the fields, requests behave as before. `artificer run`, the MCP tools and the desktop app do not
+  take these fields.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 17 * 24?"}],"think":false}'
+```
 
 ## Demo
 
@@ -396,26 +454,6 @@ CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) runs on every 
 | macOS aarch64 (CPU) | manual dispatch only (not on push); `apple-m1` build, tests, artifact; also builds the desktop app and uploads it as an unsigned, ad-hoc signed `Artificer.app` zip |
 
 CUDA tests and model-backed tests are not run in CI; the desktop app's Rust and window-script tests run in all three desktop jobs (macOS on manual dispatch only). Nothing is released or published by CI.
-
-## Known issues
-
-- Long-chat memory is experimental in 0.1.2 for all models. In long chats with several automatic compressions, the model can lose earlier facts, or state wrong or invented values. There are two causes: compression can drop facts, and the answer step doesn't always use facts the summary still holds. Fixing this is planned as the lead item for 0.1.3. Drop mode removes the oldest turns entirely, so the model no longer sees them. If a detail matters, restate it in your message.
-- On some Windows machines port 8080 is reserved, so `artificer serve` stops with `could not listen on 127.0.0.1:8080` (os error 10013). Start it on another port with `--port <N>`, for example `--port 8081`. The desktop app's own server uses a free port, but the app reuses an existing server only on 8080. See also the Windows tip under [Install a release binary](#install-a-release-binary).
-- `--host LOCALHOST` (or another upper-case spelling) is treated as a non-loopback host, so it needs a key or `--allow-insecure-bind`. Use `--host localhost`.
-- If `ARTIFICER_API_KEY` is set where the desktop app starts, the app sends it to the server on `127.0.0.1:8080` when that server asks for a key. The app cannot tell who is answering on that port, so a program on your computer that takes the port could receive the key. Until this is fixed, if that risk matters to you, don't set `ARTIFICER_API_KEY` where the desktop app starts, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). A fix is planned.
-- Some GGUF files with RoPE frequency factors are still refused with "RoPE frequency factors are not supported": per-layer factor tensors (`blk.N.rope_freqs.weight`), Phi-3 LongRoPE, and factors on non-`llama` or NEOX-style models.
-- The 0.1.0 known issues about the desktop app (no Markdown rendering, the view after a context reset, the history cap) and about reasoning text in the CLI and HTTP API still apply.
-- The desktop app has no `--experimental-moe` option of its own, and its built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the default port 8080 with a model loaded; if that server asks for a key, set `ARTIFICER_API_KEY` where the app starts so the app can reuse it (see [SECURITY.md](SECURITY.md)). If the app does not reuse that server, the desktop shows the refusal as a model load error.
-
-## Coming in 0.1.3
-
-These items are planned, not promised: plans, scope and timing may change, and there are no dates.
-
-- Fixing long-chat memory: after several automatic compressions the model can lose earlier facts, or invent values. This is the lead item.
-- CPU speed and cache reuse.
-- Context-meter fixes.
-- Scroll-lock: the chat view stays where you scrolled while a reply streams.
-- Signed releases.
 
 ## License
 

@@ -650,10 +650,26 @@
     return triggerTokens(DEFAULT_COMPRESS_AT_PCT, n);
   }
 
+  /* 0.1.3: the meter while a reply streams. base: what the context held when the message was
+     sent (the last turn's usage.total_tokens; null = unknown, and then there is no estimate);
+     deltas: chunks streamed so far (the server streams one token per chunk, so this is an
+     estimate, never shown as exact); prev: the last live value, so the count only goes up;
+     nCtx caps it. The done event's usage.total_tokens replaces it (meterAfterTurn). */
+  function liveMeterUsed(base, deltas, nCtx, prev) {
+    if (typeof base !== "number" || !(base >= 0)) return null;
+    var n = typeof deltas === "number" && deltas > 0 ? Math.floor(deltas) : 0;
+    var v = base + n;
+    if (typeof prev === "number" && prev > v) v = prev;
+    var cap = Number(nCtx) || 0;
+    if (cap > 0 && v > cap) v = cap;
+    return v;
+  }
+
   /* Everything the meter shows for one state, or null (hidden: no n_ctx).
      m: { used (tokens or null = unknown), nCtx, trigger (tokens), mode ("compress" | "drop"),
      state (null | "compressing" | "compressed" | "dropped"), summaryCut, summaryOmitted,
-     narrow (683 short form: the state word moves into the tooltip as a sentence) }. */
+     narrow (683 short form: the state word moves into the tooltip as a sentence),
+     estimate (0.1.3: a live count while a reply streams; "~" in the strip, "About" in words) }. */
   function meterView(m) {
     var n = Number(m && m.nCtx) || 0;
     if (!n) return null;
@@ -662,6 +678,7 @@
     var known = typeof m.used === "number" && m.used >= 0;
     var used = known ? m.used : null;
     var state = m.state || null;
+    var est = known && m.estimate === true;
     var near = known && !state && trig > 0 && used >= 0.9 * trig; // D4: 90% of the trigger
     var word = null;
     var sentence = null;
@@ -675,7 +692,7 @@
     // Token count unknown: the strip keeps "\u2014"; the tooltip / aria say so in words.
     var lines = [
       known
-        ? formatInt(used) + " of " + formatInt(n) + " tokens in context. " + (drop ? "Older messages drop at " + formatInt(trig) + "." : "Compress starts at " + formatInt(trig) + ".")
+        ? (est ? "About " : "") + formatInt(used) + " of " + formatInt(n) + " tokens in context" + (est ? " (counting while the reply arrives). " : ". ") + (drop ? "Older messages drop at " + formatInt(trig) + "." : "Compress starts at " + formatInt(trig) + ".")
         : "Token count not known yet. " + (drop ? "Older messages drop at " + formatInt(trig) + " tokens." : "Compress starts at " + formatInt(trig) + " tokens.")
     ];
     if (state === "compressed" && m.summaryCut === true) lines.push("Summary shortened to fit.");
@@ -688,10 +705,11 @@
       used: used,
       nCtx: n,
       known: known,
+      estimate: est,
       near: near,
       busy: state === "compressing",
       word: word,
-      usedText: known ? fmtK(used) : "\u2014",
+      usedText: known ? (est ? "~" : "") + fmtK(used) : "\u2014",
       totalText: fmtK(n),
       fill: known ? Math.min(1, used / n) * 100 : 0,
       tick: known && trig > 0 ? Math.min(1, trig / n) * 100 : null,
@@ -864,6 +882,7 @@
     sendLimits: sendLimits,
     meterTrigger: meterTrigger,
     meterView: meterView,
+    liveMeterUsed: liveMeterUsed,
     MIN_SUMMARY_BUDGET: MIN_SUMMARY_BUDGET,
     summaryBudgetMax: summaryBudgetMax,
     checkSummaryBudget: checkSummaryBudget,

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::thinking::Thinking;
+
 // ── Messages ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,7 +123,11 @@ pub struct ChatCompletionRequest {
     pub overflow: Option<String>,
     /// Artificer extension (needs `overflow`): a summary of earlier turns that the client
     /// already dropped from `messages`. Rendered as a user-role context block after the
-    /// system messages, never with system authority.
+    /// system messages, never with system authority. Capped at 30% of the model's context in
+    /// tokens (a loose byte pre-check, 16 bytes per token, runs before the tokenizer as a DoS guard); over the cap the
+    /// request gets a 400 that states the limit and the size received, before any model call.
+    /// Its bytes also count toward the 200,000-byte prompt cap in every overflow mode,
+    /// including `error`.
     #[serde(default)]
     pub history_summary: Option<String>,
     /// Artificer extension (needs `overflow`): an -set summary budget (at least 128).
@@ -137,6 +143,23 @@ pub struct ChatCompletionRequest {
     /// 0.20 or `serve --summary-target`). Used by compress only.
     #[serde(default)]
     pub summary_target: Option<f64>,
+    /// Artificer extension (Ollama style): `false` turns thinking off for this request,
+    /// `true` leaves it to the model. Kept as raw JSON and checked by [`crate::thinking`], so a
+    /// wrong type is a 400 in the server's error shape, not axum's 422 plain text.
+    #[serde(default, deserialize_with = "crate::thinking::present_value")]
+    pub think: Option<Value>,
+    /// Artificer extension (llama.cpp style): an object whose only accepted key is the bool
+    /// `enable_thinking`. Only that bool is ever used; the object is never given to the template.
+    #[serde(default, deserialize_with = "crate::thinking::present_value")]
+    pub chat_template_kwargs: Option<Value>,
+    /// Artificer extension (OpenAI style): `"none"` turns thinking off; `"low"`, `"medium"`
+    /// and `"high"` leave it to the model. Any other value is a 400.
+    #[serde(default, deserialize_with = "crate::thinking::present_value")]
+    pub reasoning_effort: Option<Value>,
+    /// The three fields above, resolved by [`crate::thinking::resolve`] at the top of the chat
+    /// handler. Never read from the wire.
+    #[serde(skip)]
+    pub thinking: Thinking,
 }
 
 fn default_max_tokens() -> usize {

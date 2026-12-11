@@ -29,6 +29,17 @@ mod tests_0_1_2;
 mod tests_overflow_pr2;
 #[cfg(test)]
 mod tests_pr7a;
+#[cfg(test)]
+mod tests_session_caps;
+#[cfg(test)]
+mod tests_thinking;
+#[cfg(test)]
+mod tests_toolcalls;
+#[cfg(test)]
+mod tests_tools_budget;
+#[cfg(test)]
+mod tests_undeclared_toolcall;
+mod thinking;
 mod tools;
 
 use std::sync::Arc;

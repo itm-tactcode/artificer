@@ -96,6 +96,78 @@ impl Default for CompressSettings {
 pub const COMPRESS_AT_RANGE: (f64, f64) = (0.50, 0.90);
 /// Allowed `summary_target` (inclusive).
 pub const SUMMARY_TARGET_RANGE: (f64, f64) = (0.05, 0.30);
+
+/// Bytes per token, used only to turn the token cap on an incoming `history_summary` into a
+/// byte pre-check that runs before the tokenizer (so a crafted summary never costs a
+/// tokenizer pass). It is a DoS guard only, so it is loose: 16 bytes per token, well above
+/// what multibyte text (CJK, 3 bytes a character) or long runs of spaces reach, so a summary
+/// under the token cap is not refused by it. The exact token check decides the cap; only a
+/// summary over 16 bytes per token of the cap is refused unread.
+pub const SUMMARY_BYTES_PER_TOKEN: usize = 16;
+
+/// The most tokens an incoming `history_summary` may hold: the largest summary this server can
+/// have written, `round(SUMMARY_TARGET_RANGE.1 * n_ctx)` (30% of the context). With the request
+/// caps (`RequestLimits`) this is the per-session bound on what a client can make the server
+/// carry; the server keeps no session state.
+pub fn history_summary_cap_tokens(n_ctx: usize) -> usize {
+    share_of(SUMMARY_TARGET_RANGE.1, n_ctx)
+}
+
+/// [`history_summary_cap_tokens`] in bytes, at [`SUMMARY_BYTES_PER_TOKEN`] per token.
+pub fn history_summary_cap_bytes(n_ctx: usize) -> usize {
+    history_summary_cap_tokens(n_ctx).saturating_mul(SUMMARY_BYTES_PER_TOKEN)
+}
+
+fn summary_cap_percent() -> u32 {
+    (SUMMARY_TARGET_RANGE.1 * 100.0).round() as u32
+}
+
+/// Byte pre-check of an incoming `history_summary` (no tokenizer). The error names the limit
+/// and the size received, never the summary text. An `n_ctx` of 0 (nothing loaded) is not
+/// checked: such a request fails later anyway.
+pub fn check_summary_bytes(bytes: usize, n_ctx: usize) -> Result<(), String> {
+    if n_ctx == 0 {
+        return Ok(());
+    }
+    let max = history_summary_cap_bytes(n_ctx);
+    if bytes > max {
+        return Err(format!(
+            "history_summary too large: {bytes} bytes received, max {max} bytes \
+             ({SUMMARY_BYTES_PER_TOKEN} bytes per token x {} tokens, {}% of the {n_ctx}-token context)",
+            history_summary_cap_tokens(n_ctx),
+            summary_cap_percent()
+        ));
+    }
+    Ok(())
+}
+
+/// Exact token check of an incoming `history_summary` that passed [`check_summary_bytes`].
+pub fn check_summary_tokens(tokens: usize, n_ctx: usize) -> Result<(), String> {
+    if n_ctx == 0 {
+        return Ok(());
+    }
+    let max = history_summary_cap_tokens(n_ctx);
+    if tokens > max {
+        return Err(format!(
+            "history_summary too large: {tokens} tokens received, max {max} tokens \
+             ({}% of the {n_ctx}-token context)",
+            summary_cap_percent()
+        ));
+    }
+    Ok(())
+}
+
+/// The whole cap on an incoming `history_summary`: the byte pre-check first (the
+/// `count_tokens` tokenizer callback is not called when it fails), then the exact count.
+pub fn check_history_summary(
+    summary: &str,
+    n_ctx: usize,
+    count_tokens: impl FnOnce(&str) -> usize,
+) -> Result<(), String> {
+    check_summary_bytes(summary.len(), n_ctx)?;
+    check_summary_tokens(count_tokens(summary), n_ctx)
+}
+
 /// After a compress at least this share of n_ctx is free before the next trigger.
 pub const FREE_AFTER_COMPRESS: f64 = 0.10;
 /// Slack for the float comparisons in [`CompressSettings::validate`].
@@ -213,7 +285,13 @@ impl CompressSettings {
 }
 
 /// The summarizer's fixed system prompt (golden: `testdata/compress-summarizer.golden`).
-pub const SUMMARIZER_SYSTEM: &str = "You condense chat history for a model with a small memory. Keep what the user said about themselves (preferences, constraints), every decision, number, name, file and code identifier, and every open question. For each value, keep the user's own words for the value and for what it applies to. Keep track of who said what: advice from the assistant is the assistant's, not the user's. Write only what the history states; if you are unsure what a detail applies to, leave it out. Do not answer anything. Output only the summary.";
+///
+/// Capture over precision (every newest-tier miss was never
+/// written into the summary): a detail whose subject is unclear is kept and flagged, not
+/// left out. The old "if you are unsure, leave it out" let the model skip new facts at their
+/// first compression. Keep the word counts of this prompt, [`summarizer_instruction`] and
+/// the re-condense text unchanged: the unit tests count prompts in words.
+pub const SUMMARIZER_SYSTEM: &str = "You condense chat history for a model with a small memory. Keep what the user said about themselves (preferences, constraints), every decision, number, name, file and code identifier, and every open question. For each value, keep the user's own words for the value and for what it applies to. Keep track of who said what: advice from the assistant is the assistant's, not the user's. Write only what the history states; if unsure what a detail applies to, keep it and say so. Do not answer anything. Output only the summary.";
 
 /// First line of the summarizer's user message.
 pub const SUMMARIZER_LEAD: &str = "Conversation to compress, oldest first:";
@@ -228,12 +306,17 @@ pub const SUMMARY_ACK: &str = "Understood.";
 
 /// The summarizer's closing instruction for a budget of `n` tokens.
 pub fn summarizer_instruction(n: usize) -> String {
+    // Capture first: every fact or value in the later messages gets a line (a model only
+    // told to "keep" the earlier summary tends to re-emit it and skip the new turns), and a
+    // changed value replaces the older one. The old text only said to "keep the newer
+    // version", which left the capture to the model. The same text serves the summary of
+    // summaries: an earlier summary is the first input line of a chunk, and Retry reuses it.
     format!(
-        "An earlier summary, if any, comes first and is the oldest material. When a later message \
-changes something, keep only the newer version. Write at most {n} tokens: a line `FACTS:` with one \
+        "An earlier summary, if any, comes first: keep its facts. List every fact or value in the \
+later messages; newer values replace older ones. Write at most {n} tokens: a line `FACTS:` with one \
 line per thing the user stated or decided, a blank line, a line `OPEN:` with unanswered questions \
 or `none`, a blank line, then a short narrative, oldest to newest. If short of room, shorten the \
-oldest material first."
+narrative first."
     )
 }
 
@@ -260,8 +343,8 @@ impl Instruction {
             ),
             Self::Recondense { n } => format!(
                 "Condense this summary to at most {n} tokens. Keep the `FACTS:` and `OPEN:` \
-sections first, each followed by a blank line; keep the newest information and shorten the oldest \
-material first."
+sections first, each followed by a blank line; keep each fact at its newest value; shorten \
+narrative first."
             ),
         }
     }
@@ -5668,3 +5751,6 @@ mod tests {
         assert_eq!(got, "FACTS:\n- The user's name is Ada.\n- User name: Ada.");
     }
 }
+
+#[cfg(test)]
+mod capture_tests;

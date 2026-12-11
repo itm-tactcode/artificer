@@ -173,18 +173,31 @@
   }
 
   /* One-line notice under the reply, or null. Errors keep the existing error style. */
-  /* o: {maxTokens, answered, pending, beforeReply}. pending: Stop pressed, server not
-     confirmed yet. beforeReply: the server generated nothing (Stop during prefill). */
+  /* o: {maxTokens, answered, pending, beforeReply, dropped}. pending: Stop pressed, server not
+     confirmed yet. beforeReply: the server generated nothing (Stop during prefill). dropped
+     (0.1.3): the limit left no answer, so the question was taken out of the chat history
+     (app-state.js historyFinish); the notice says so instead of dropping it silently. */
+  var DROPPED_NOTE = "This question isn\u2019t kept in the chat history.";
   function noticeText(finishReason, o) {
     var x = o || {};
     if (finishReason === "length") {
-      return "Stopped at " + limitPhrase(x.maxTokens) + (x.answered ? "." : " before an answer.");
+      if (x.answered) return "Stopped at " + limitPhrase(x.maxTokens) + ".";
+      return "Stopped at " + limitPhrase(x.maxTokens) + " before an answer." + (x.dropped ? " " + DROPPED_NOTE : "");
     }
     if (finishReason === "user") {
       if (x.pending) return "Stopping\u2026";
       return x.beforeReply ? "Stopped by you before the reply started." : "Stopped by you.";
     }
     return null;
+  }
+
+  /* 0.1.3: the header's thinking time. The server's thinking_ms (prefill excluded) once the
+     done event has it; before that, from the first streamed delta (startMs: when the model
+     started writing, so the prompt read isn't counted) to endMs. Nothing streamed yet: 0. */
+  function liveThinkingMs(serverMs, startMs, endMs) {
+    if (typeof serverMs === "number" && isFinite(serverMs) && serverMs >= 0) return serverMs;
+    if (typeof startMs !== "number" || typeof endMs !== "number") return 0;
+    return Math.max(0, endMs - startMs);
   }
 
   /* Did a stopped reply produce nothing? Server total when sent, else what arrived. */
@@ -222,6 +235,8 @@
     readDone: readDone,
     headerText: headerText,
     noticeText: noticeText,
+    DROPPED_NOTE: DROPPED_NOTE,
+    liveThinkingMs: liveThinkingMs,
     atBottom: atBottom,
     implicitOpenFor: implicitOpenFor,
     limitInThinking: limitInThinking,

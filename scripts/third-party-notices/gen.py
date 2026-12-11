@@ -372,7 +372,7 @@ for k in sorted(all_reg):
         else:
             fb = ", ".join(r["authors"]) or "unknown"
             lines.append(f"Copyright (c) {fb} (from Cargo.toml `authors`; the vendored source has no copyright line)")
-            flags.append((crate, "MIT-only and no copyright line in the vendored source: attribution taken from Cargo.toml `authors`, needs counsel OK"))
+            flags.append((crate, "MIT-only and no copyright line in the vendored source: attribution taken from Cargo.toml `authors`, needs counsel OK (Lawyer Q3)"))
     has_mit = bool(mit_copy.get(crate))
     used, note, flag = license_used(k[0], norm_expr(r["license"]), has_mit or (k[0] in FROM_SOURCE and bool(lines)))
     if flag:
@@ -457,7 +457,7 @@ n_cli = sum(1 for k in all_reg if "cli:" in cli_targets.get(k, ""))
 n_desk = sum(1 for k in all_reg if "desktop:" in cli_targets.get(k, ""))
 mpl = sorted(k for k in all_reg if norm_expr(info[k]["license"]) == "MPL-2.0")
 w("# Third-party notices\n")
-w("> Covers every binary in the Artificer 0.1.2 release: the `artificer` command-line binary and the desktop app "
+w("> Covers every binary in the Artificer 0.1.3 release: the `artificer` command-line binary and the desktop app "
   "(`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by "
   "`scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for "
   "`artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and "
