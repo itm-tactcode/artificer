@@ -1,12 +1,12 @@
 # Third-party notices
 
-> Covers every binary in the Artificer 0.1.3 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
+> Covers every binary in the Artificer 0.1.4 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
 
 ## Scope and caveats
 
 - **Artificer itself** is dual-licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Its workspace crates are not listed here.
-- **361** crates.io packages: every crate compiled for a shipped binary on any of the three targets (88 for the CLI, 341 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
-- `Cargo.lock` lists 455 crates.io packages for the whole workspace; the 94 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
+- **363** crates.io packages: every crate compiled for a shipped binary on any of the three targets (90 for the CLI, 343 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
+- `Cargo.lock` lists 456 crates.io packages for the whole workspace; the 93 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
 - **CUDA:** no NVIDIA binaries or code ship with Artificer: no NVIDIA headers, PTX/cubin, cuBLAS stubs or NVRTC builtins are linked, embedded or bundled. `libcuda`, `libcudart`, `libcublas` and NVRTC are opened at run time with `dlopen` from the user's own CUDA installation, which is under NVIDIA's own license (EULA); NVRTC compiles only Artificer's own kernel source at run time. NVIDIA and CUDA are trademarks of NVIDIA Corporation. Artificer is not affiliated with or endorsed by NVIDIA.
 - **ggml / llama.cpp:** some CPU quantization code is adapted from ggml / llama.cpp (MIT); see the section below. Separately, the developer-only `ARTIFICER_GGML_FFI` / `ARTIFICER_CPU_REPACK` path can `dlopen` ggml CPU libraries already on the machine; no ggml library is bundled and normal inference never loads them.
 - **Desktop app, system libraries:** on Linux the desktop app links the system GTK 3, WebKitGTK 4.1, libsoup 3, JavaScriptCore, GLib, cairo, pango, gdk-pixbuf and D-Bus libraries dynamically (shared libraries of the user's distribution, under their own licenses, mostly LGPL); the download bundles no shared libraries. On macOS it uses the system WebKit framework. On Windows it uses the Microsoft Edge WebView2 Runtime installed on the system, and the Microsoft WebView2 loader is statically linked into the `.exe` (see the WebView2 section below).
@@ -26,7 +26,7 @@ Resolved by rule, listed for review:
 
 | License expression | Crates |
 |---|---|
-| `MIT OR Apache-2.0` | 168 |
+| `MIT OR Apache-2.0` | 170 |
 | `MIT` | 103 |
 | `Apache-2.0 OR MIT` | 33 |
 | `Unicode-3.0` | 18 |
@@ -52,7 +52,7 @@ Resolved by rule, listed for review:
 
 ## Crates by license
 
-### `MIT OR Apache-2.0` (168)
+### `MIT OR Apache-2.0` (170)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
@@ -96,6 +96,7 @@ Resolved by rule, listed for review:
 | `dyn-clone` | 1.0.20 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/dyn-clone |
 | `embed_plist` | 1.2.2 | desktop: macos-aarch64 | https://github.com/nvzqz/embed-plist-rs |
 | `erased-serde` | 0.4.11 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/erased-serde |
+| `errno` | 0.3.14 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64 | https://github.com/lambda-fairy/rust-errno |
 | `fdeflate` | 0.3.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/fdeflate |
 | `field-offset` | 0.3.6 | desktop: linux-x86_64 | https://github.com/Diggsey/rust-field-offset |
 | `find-msvc-tools` | 0.1.15 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
@@ -176,6 +177,7 @@ Resolved by rule, listed for review:
 | `servo_arc` | 0.4.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/stylo |
 | `sha2` | 0.10.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/hashes |
 | `shlex` | 2.0.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/comex/rust-shlex |
+| `signal-hook-registry` | 1.4.8 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64 | https://github.com/vorner/signal-hook |
 | `siphasher` | 1.0.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jedisct1/rust-siphash |
 | `smallvec` | 1.16.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-smallvec |
 | `socket2` | 0.6.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/socket2 |
@@ -911,6 +913,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `embed_plist 1.2.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2020 Nikolai Vazquez |
 | `equivalent 1.0.3` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright (c) 2016--2023 |
 | `erased-serde 0.4.11` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
+| `errno 0.3.14` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Chris Wong |
 | `fastrand 2.5.0` | `Apache-2.0 OR MIT` | Apache-2.0 (elected from Apache-2.0 OR MIT; no MIT copyright line) | Authors (Cargo.toml): Stjepan Glavina |
 | `fdeflate 0.3.7` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): The image-rs Developers |
 | `field-offset 0.3.6` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016-2021 Diggory Blake, and other contributors. |
@@ -1078,6 +1081,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `sha2 0.10.9` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2006-2009 Graydon Hoare<br>Copyright (c) 2009-2013 Mozilla Foundation<br>Copyright (c) 2016 Artyom Pavlov |
 | `sharded-slab 0.1.7` | `MIT` | MIT | Copyright (c) 2019 Eliza Weisman |
 | `shlex 2.0.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2015 Nicholas Allegra (comex). |
+| `signal-hook-registry 1.4.8` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017 tokio-jsonrpc developers |
 | `simd-adler32 0.3.10` | `MIT` | MIT | Copyright (c) [2021] [Marvin Countryman] |
 | `siphasher 1.0.4` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): Frank Denis |
 | `slab 0.4.12` | `MIT` | MIT | Copyright (c) 2019 Carl Lerche |
@@ -3221,5 +3225,5 @@ Creator: Person: Daniel Thompson-Yvetot
 
 ## Coverage check
 
-- Shipped crates (from `crates.txt`): 361; listed above: 361; missing: 0.
-- `Cargo.lock` crates.io packages: 455; shipped: 361; not shipped: 94.
+- Shipped crates (from `crates.txt`): 363; listed above: 363; missing: 0.
+- `Cargo.lock` crates.io packages: 456; shipped: 363; not shipped: 93.

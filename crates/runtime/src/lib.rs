@@ -8,7 +8,12 @@ use thiserror::Error;
 
 pub use artificer_core::{cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind};
 
+mod prefix_reuse;
 mod think_split;
+pub use prefix_reuse::{
+    parse_prefix_reuse_env, plan_prefix_reuse, prefix_reuse_allowed, prefix_reuse_from_env,
+    PrefixReuseStats, PREFIX_REUSE_ENV,
+};
 pub use think_split::{
     final_split_thinking, hide_thinking, hide_thinking_chunks, split_thinking, ThinkHider,
     ThinkSplit, ThinkState,
@@ -69,6 +74,10 @@ pub struct GenerateOutput {
     pub thinking: ThinkingStats,
     /// The prompt ended inside an open `<think>` (template opens thinking).
     pub prompt_opens_think: bool,
+    /// Leading prompt positions kept from the previous generation's KV cache (KV-prefix
+    /// reuse); 0 when the prompt was prefilled cold. `timings.prefill_tokens` counts only the
+    /// rest of the prompt.
+    pub reused_prompt_tokens: usize,
 }
 
 impl GenerateOutput {
@@ -306,6 +315,13 @@ pub struct Engine {
     pub context_report: Option<ContextBudgetReport>,
     /// One-line warning when an experimental MoE family was loaded with `experimental_moe`.
     moe_warning: Option<String>,
+    /// KV-prefix reuse across generations (off by default; the server turns it on).
+    prefix_reuse: bool,
+    /// Ids whose K/V rows (and SSM state) are in the caches, in position order; empty means
+    /// nothing is reusable. Taken out of the engine for the length of a generation and put
+    /// back only on a clean end, so an error or a Stop leaves it empty.
+    cached_tokens: Vec<u32>,
+    reuse_stats: PrefixReuseStats,
 }
 
 impl Engine {
@@ -368,6 +384,9 @@ impl Engine {
             backend_status,
             context_report,
             moe_warning,
+            prefix_reuse: false,
+            cached_tokens: Vec::new(),
+            reuse_stats: PrefixReuseStats::default(),
         })
     }
 
@@ -408,6 +427,76 @@ impl Engine {
 
     pub fn kv_storage_bytes(&self) -> usize {
         self.cache.storage_bytes()
+    }
+
+    /// Turn KV-prefix reuse on or off for later generations (off by default). Turning it off
+    /// also drops the token log, so the next generation starts cold.
+    pub fn set_prefix_reuse(&mut self, on: bool) {
+        self.prefix_reuse = on;
+        if !on {
+            self.invalidate_prefix_cache();
+        }
+    }
+
+    /// KV-prefix reuse was turned on with [`set_prefix_reuse`](Self::set_prefix_reuse).
+    pub fn prefix_reuse_enabled(&self) -> bool {
+        self.prefix_reuse
+    }
+
+    /// Reuse is on and the active backend supports it (CPU only; CUDA always starts cold).
+    pub fn prefix_reuse_active(&self) -> bool {
+        self.prefix_reuse && prefix_reuse_allowed(self.backend.kind())
+    }
+
+    /// Forget the cached prefix so the next generation starts cold. For callers that run
+    /// prompts that are not part of the chat on this engine (the server's summarizer).
+    pub fn invalidate_prefix_cache(&mut self) {
+        self.cached_tokens.clear();
+    }
+
+    /// Ids currently in the caches that a later prompt may reuse (empty when none).
+    pub fn cached_tokens(&self) -> &[u32] {
+        &self.cached_tokens
+    }
+
+    /// Hit / miss counters and reused positions of this engine.
+    pub fn prefix_reuse_stats(&self) -> PrefixReuseStats {
+        self.reuse_stats
+    }
+
+    /// Ready the caches for `prompt_tokens`: keep the reusable prefix (see
+    /// [`plan_prefix_reuse`]) or clear KV and SSM state. Returns the kept length and the token
+    /// log, which now holds exactly the kept ids and stays out of the engine until the
+    /// generation ends cleanly.
+    fn prepare_caches(&mut self, prompt_tokens: &[u32]) -> (usize, Vec<u32>) {
+        let mut log = std::mem::take(&mut self.cached_tokens);
+        let active = self.prefix_reuse_active();
+        let hybrid = self.model.config.architecture.is_hybrid() || self.ssm.is_some();
+        // The log must describe the cache exactly; anything else starts cold.
+        let keep = if active && log.len() == self.cache.len {
+            plan_prefix_reuse(&log, prompt_tokens, hybrid)
+        } else {
+            0
+        };
+        if keep > 0 {
+            // Hybrid models only get here for a strict extension (keep == cache.len), so the
+            // SSM state is never rolled back.
+            self.cache.truncate(keep);
+            log.truncate(keep);
+            self.reuse_stats.hits += 1;
+            self.reuse_stats.reused_tokens_total += keep as u64;
+        } else {
+            self.cache.clear();
+            if let Some(ref mut s) = self.ssm {
+                s.clear();
+            }
+            log.clear();
+            if active {
+                self.reuse_stats.misses += 1;
+            }
+        }
+        self.reuse_stats.last_reused = keep;
+        (keep, log)
     }
 
     /// Generate from raw token ids with optional per-token callback (streaming).
@@ -465,10 +554,9 @@ impl Engine {
         }
 
         let t_start = std::time::Instant::now();
-        self.cache.clear();
-        if let Some(ref mut s) = self.ssm {
-            s.clear();
-        }
+        // KV-prefix reuse (off unless turned on): keep the cached positions this prompt shares
+        // with the token log and prefill only the rest, or clear both caches.
+        let (reused, mut log) = self.prepare_caches(prompt_tokens);
         // Mute profile timers during prefill so decode dumps stay clean.
         if artificer_core::profile_env_enabled() {
             artificer_core::profile_set_active(false);
@@ -482,12 +570,12 @@ impl Engine {
         // Stop during prefill: `is_cancelled` is also polled between prefill
         // chunks (CUDA batched chunks; CPU batched chunks and between their layers; or
         // every token on the token-by-token path), so a cancel ends a long prefill within
-        // one chunk with `FinishReason::Cancelled` and no completion tokens. Caches
-        // (KV and SSM state) are cleared at the start of every generation, so a
-        // partially filled cache is never reused.
+        // one chunk with `FinishReason::Cancelled` and no completion tokens. A Stop or
+        // an error leaves the token log empty, so the next generation clears the caches (KV
+        // and SSM state) and a partially filled cache is never reused.
         let status = self.model.prefill_cancellable(
-            prompt_tokens,
-            0,
+            &prompt_tokens[reused..],
+            reused,
             &mut self.cache,
             self.ssm.as_mut(),
             &mut self.scratch,
@@ -514,10 +602,12 @@ impl Engine {
                 },
                 thinking: ThinkingStats::default(),
                 prompt_opens_think: think.starts_inside(),
+                reused_prompt_tokens: reused,
             });
         }
         // Prefill timing covers the whole prompt (batched or token by token).
         let t_prefill_done = std::time::Instant::now();
+        log.extend_from_slice(&prompt_tokens[reused..]);
 
         let mut rng = match cfg.seed {
             Some(s) => XorShiftRng::new(s),
@@ -630,6 +720,7 @@ impl Engine {
                 }
                 role_buf = Some(String::new());
                 pos += 1;
+                log.push(next);
                 self.model.forward(
                     next,
                     pos,
@@ -650,6 +741,7 @@ impl Engine {
                 match role_header_status(buf) {
                     RoleHeaderStatus::Prefix => {
                         pos += 1;
+                        log.push(next);
                         self.model.forward(
                             next,
                             pos,
@@ -665,6 +757,7 @@ impl Engine {
                         // Swallowed ChatML role line; stay with empty visible text.
                         role_buf = None;
                         pos += 1;
+                        log.push(next);
                         self.model.forward(
                             next,
                             pos,
@@ -734,6 +827,7 @@ impl Engine {
                     }
                 }
                 pos += 1;
+                log.push(next);
                 self.model.forward(
                     next,
                     pos,
@@ -758,6 +852,7 @@ impl Engine {
             }
 
             pos += 1;
+            log.push(next);
             self.model.forward(
                 next,
                 pos,
@@ -787,11 +882,19 @@ impl Engine {
         text = strip_control_markers(&text);
         let t_end = std::time::Instant::now();
         let timings = GenerateTimings {
-            prefill_tokens: prompt_tokens.len(),
+            prefill_tokens: prompt_tokens.len() - reused,
             prefill_ms: (t_prefill_done - t_start).as_secs_f64() * 1000.0,
             decode_tokens: completion.len(),
             decode_ms: (t_end - t_prefill_done).as_secs_f64() * 1000.0,
         };
+
+        // Keep the token log only for a clean end that left it in step with the KV cache.
+        if self.prefix_reuse_active()
+            && finish != FinishReason::Cancelled
+            && log.len() == self.cache.len
+        {
+            self.cached_tokens = log;
+        }
 
         Ok(GenerateOutput {
             prompt_tokens: prompt_tokens.to_vec(),
@@ -801,6 +904,7 @@ impl Engine {
             timings,
             thinking: think.finish(t_prefill_done, t_end),
             prompt_opens_think,
+            reused_prompt_tokens: reused,
         })
     }
 

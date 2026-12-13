@@ -635,7 +635,7 @@ Serde structs for OpenAI-compatible chat requests/responses: messages, `stop`, *
 
 ### `crates/server/src/tools.rs`
 
-Tool-calling core (§7.1): validate tool defs, resolve `tool_choice`, inject Hermes-style system instructions, parse model text into OpenAI `tool_calls`, format tool results / history for prompts. Caps tool count and schema size.
+Tool-calling core (§7.1): validate tool defs, resolve `tool_choice`, inject Hermes-style system instructions, parse model text into OpenAI `tool_calls`, format tool results / history for prompts. Caps tool count (64) and schema size; names are `[A-Za-z0-9_.-]` (no leading, trailing or doubled dot) and must be unique after a case and `.`/`_` fold. Calls are parsed only from the text after the reply's first `</think>` when it thinks (a call inside the thinking, or any call in a reply that never closed its think block, is not returned as `tool_calls`).
 
 ### `crates/server/src/prompt.rs`
 

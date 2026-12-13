@@ -73,9 +73,9 @@ fn deep_tool(name: &str) -> Tool {
 
 #[test]
 fn budget_constants_are_pinned() {
-    // The tool count stays at 32. The catalog budget sits below the prompt
-    // cap and well below what 32 tools at the per-tool caps could reach.
-    assert_eq!(MAX_TOOLS, 32);
+    // The tool count is 64, and the byte budgets did not move with it. The catalog budget sits
+    // below the prompt cap and well below what 64 tools at the per-tool caps could reach.
+    assert_eq!(MAX_TOOLS, 64);
     assert_eq!(MAX_TOOLS_CATALOG_BYTES, 100_000);
     assert!(MAX_TOOLS_CATALOG_BYTES < RequestLimits::default().max_prompt_chars);
     assert!(MAX_TOOLS * (MAX_TOOL_DESC_LEN + MAX_TOOL_PARAMS_CHARS) > 6 * MAX_TOOLS_CATALOG_BYTES);
@@ -210,12 +210,12 @@ fn catalog_budget_counts_name_description_and_schema_bytes() {
 
 #[test]
 fn catalog_budget_sums_across_tools_each_under_its_own_caps() {
-    // 32 tools of 3,200 compact bytes each (every one far below the per-tool caps): over
-    // 102,400 bytes rendered in total.
+    // 64 tools of 3,200 compact bytes each (every one far below the per-tool caps): over
+    // 204,800 bytes rendered in total.
     let tools: Vec<Tool> = (0..MAX_TOOLS)
         .map(|i| sized_tool(&format!("t{i:02}"), 1_000, 2_197))
         .collect();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 64);
     for t in &tools {
         assert!(catalog_bytes(std::slice::from_ref(t)) < 4_000);
     }
@@ -223,13 +223,13 @@ fn catalog_budget_sums_across_tools_each_under_its_own_caps() {
 }
 
 #[test]
-fn thirty_two_tools_at_the_per_tool_caps_are_refused() {
-    // About 650 KB of catalog, which the prompt cap never saw.
+fn max_tools_at_the_per_tool_caps_are_refused() {
+    // About 1.3 MB of catalog, which the prompt cap never saw.
     let tools: Vec<Tool> = (0..MAX_TOOLS)
         .map(|i| sized_tool(&format!("big_{i}"), MAX_TOOL_DESC_LEN, 16_008))
         .collect();
     let names: usize = tools.iter().map(|t| t.function.name.len()).sum();
-    assert!(names + MAX_TOOLS * (MAX_TOOL_DESC_LEN + 16_008) > 640_000);
+    assert!(names + MAX_TOOLS * (MAX_TOOL_DESC_LEN + 16_008) > 1_280_000);
     assert_eq!(validate_tools(&tools).unwrap_err(), catalog_error());
 }
 
@@ -257,7 +257,7 @@ fn per_tool_errors_keep_their_messages_and_win_over_the_budget() {
 
 #[test]
 fn ordinary_catalogs_are_unaffected() {
-    // 32 small tools (a description and a small schema each, a few hundred bytes rendered)
+    // 64 small tools (a description and a small schema each, a few hundred bytes rendered)
     // pass through resolve_tools, the entry both routes use.
     let tools: Vec<Tool> = (0..MAX_TOOLS)
         .map(|i| Tool {
@@ -273,9 +273,56 @@ fn ordinary_catalogs_are_unaffected() {
             },
         })
         .collect();
-    assert!(catalog_bytes(&tools) < 20_000);
+    assert!(catalog_bytes(&tools) < 40_000);
     let (list, _) = resolve_tools(&Some(tools), &None, &None, &None).unwrap();
-    assert_eq!(list.len(), 32);
+    assert_eq!(list.len(), 64);
+}
+
+#[test]
+fn sixty_four_tools_keep_the_catalog_and_prompt_caps() {
+    assert_eq!(MAX_TOOLS, 64);
+    assert_eq!(MAX_TOOLS_CATALOG_BYTES, 100_000);
+    let limits = RequestLimits::default();
+    assert_eq!(limits.max_prompt_chars, 200_000);
+    // 64 dotted tools whose rendered catalog is exactly the 100,000-byte budget: accepted.
+    let base: Vec<Tool> = (0..MAX_TOOLS)
+        .map(|i| sized_tool(&format!("ns.tool_{i:02}"), 700, 740))
+        .collect();
+    let exact = fit(base, MAX_TOOLS_CATALOG_BYTES);
+    assert_eq!(exact.len(), 64);
+    validate_tools(&exact).unwrap();
+    let (list, _) = resolve_tools(&Some(exact.clone()), &None, &None, &None).unwrap();
+    assert_eq!(list.len(), 64);
+    // One more byte of description: over the budget, same message as before.
+    let mut over = exact.clone();
+    let last = over.last_mut().unwrap();
+    let desc = last.function.description.take().unwrap();
+    last.function.description = Some(format!("{desc}d"));
+    assert_eq!(catalog_bytes(&over), MAX_TOOLS_CATALOG_BYTES + 1);
+    assert_eq!(validate_tools(&over).unwrap_err(), catalog_error());
+    assert_eq!(
+        resolve_tools(&Some(over), &None, &None, &None).unwrap_err(),
+        catalog_error()
+    );
+    // The catalog's bytes count inside the 200,000-byte prompt cap with the messages.
+    let tools = serde_json::to_value(&exact).unwrap();
+    let mut req = request(json!({
+        "messages": user(100_000), "overflow": "error", "tools": tools
+    }));
+    parse_overflow(&mut req, &limits).map(|_| ()).unwrap();
+    let mut req = request(json!({
+        "messages": user(100_001), "overflow": "error", "tools": tools
+    }));
+    let e = parse_overflow(&mut req, &limits).map(|_| ()).unwrap_err();
+    assert_eq!(e, "prompt too large (200001 bytes, max 200000)");
+    // 65 tools are refused on the count, however small they are.
+    let sixty_five: Vec<Tool> = (0..MAX_TOOLS + 1)
+        .map(|i| sized_tool(&format!("ns.tool_{i:02}"), 10, 20))
+        .collect();
+    assert_eq!(
+        validate_tools(&sixty_five).unwrap_err(),
+        format!("too many tools (max {MAX_TOOLS})")
+    );
 }
 
 #[test]

@@ -21,7 +21,7 @@ use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 use gguf::TensorType;
 
-use super::cuda::{dlopen_lib, dlsym_required};
+use super::cuda::{dlopen_driver, dlopen_lib, dlsym_required};
 use crate::error::{CoreError, Result};
 
 pub(crate) const KERNEL_SRC: &str = include_str!("cuda_kernels.cu");
@@ -147,15 +147,11 @@ unsafe impl Send for QuantKernels {}
 unsafe impl Sync for QuantKernels {}
 
 fn nvrtc_lib() -> Result<*mut c_void> {
-    dlopen_lib(&[
-        "libnvrtc.so.13",
-        "libnvrtc.so.12",
-        "libnvrtc.so",
-        "/opt/cuda/lib64/libnvrtc.so.13",
-        "/opt/cuda/lib64/libnvrtc.so",
-        "/usr/local/cuda/lib64/libnvrtc.so",
-    ])
-    .map_err(|e| {
+    #[cfg(target_os = "linux")]
+    use super::dll_names::LINUX_NVRTC as NVRTC;
+    #[cfg(target_os = "windows")]
+    use super::dll_names::WINDOWS_NVRTC as NVRTC;
+    dlopen_lib(NVRTC).map_err(|e| {
         CoreError::Backend(format!(
             "{e}; quantized device kernels need NVRTC (libnvrtc)"
         ))
@@ -163,13 +159,12 @@ fn nvrtc_lib() -> Result<*mut c_void> {
 }
 
 fn driver_lib() -> Result<*mut c_void> {
-    dlopen_lib(&[
-        "libcuda.so.1",
-        "libcuda.so",
-        "/usr/lib/libcuda.so.1",
-        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
-    ])
-    .map_err(|e| {
+    #[cfg(target_os = "linux")]
+    use super::dll_names::LINUX_DRIVER as DRIVER;
+    #[cfg(target_os = "windows")]
+    use super::dll_names::WINDOWS_DRIVER as DRIVER;
+    // The driver is opened through its own function: on Windows it is searched in System32 only.
+    dlopen_driver(DRIVER).map_err(|e| {
         CoreError::Backend(format!(
             "{e}; quantized device kernels need the driver API (libcuda)"
         ))

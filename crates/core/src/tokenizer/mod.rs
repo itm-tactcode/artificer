@@ -174,7 +174,6 @@ impl Tokenizer {
             .unwrap_or(true);
 
         let pre_str = meta.get_str("tokenizer.ggml.pre")?;
-        let pre = PreType::from_gguf_pre(pre_str);
 
         let kind = match model_name.as_str() {
             "gpt2" | "bpe" => TokenizerKind::Bpe,
@@ -194,6 +193,18 @@ impl Tokenizer {
                     TokenizerKind::Unigram
                 }
             }
+        };
+
+        // E1: a BPE vocabulary must name a pre-tokenizer we implement (a missing key is GPT-2);
+        // guessing one changes token ids with no error. Other vocabularies never read `pre` for
+        // splitting, so an odd value there is not a load failure.
+        let pre = match kind {
+            TokenizerKind::Bpe => PreType::try_from_gguf_pre(pre_str).ok_or_else(|| {
+                CoreError::UnsupportedPreTokenizer {
+                    pre: pre_str.unwrap_or_default().to_owned(),
+                }
+            })?,
+            _ => PreType::try_from_gguf_pre(pre_str).unwrap_or(PreType::Llama3),
         };
 
         let mut piece_to_id = HashMap::with_capacity(tokens.len());
@@ -1576,6 +1587,134 @@ pub(crate) mod tests {
         ];
         assert_eq!(ids, expected);
     }
+
+    /// A BPE (`gpt2`) or SentencePiece (`llama`, no merges) vocabulary with an optional
+    /// `tokenizer.ggml.pre`, loaded through the real `from_gguf` and returning its result.
+    fn try_tok_with_pre(model: &str, pre: Option<&str>) -> Result<Tokenizer> {
+        let tokens = ["<unk>", "<s>", "</s>", "a", "b", "ab"];
+        let mut kvs: Vec<(String, MetadataValue)> = vec![
+            (
+                "tokenizer.ggml.model".into(),
+                MetadataValue::String(model.into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".into(),
+                MetadataValue::Array(MetadataArray {
+                    element_type: ValueType::String,
+                    values: tokens
+                        .iter()
+                        .map(|t| MetadataValue::String((*t).into()))
+                        .collect(),
+                }),
+            ),
+            (
+                "tokenizer.ggml.token_type".into(),
+                MetadataValue::Array(MetadataArray {
+                    element_type: ValueType::I32,
+                    values: [2, 3, 3, 1, 1, 1]
+                        .iter()
+                        .map(|i| MetadataValue::I32(*i))
+                        .collect(),
+                }),
+            ),
+            ("tokenizer.ggml.bos_token_id".into(), MetadataValue::U32(1)),
+            ("tokenizer.ggml.eos_token_id".into(), MetadataValue::U32(2)),
+        ];
+        if model == "gpt2" || model == "my-bpe" {
+            kvs.push((
+                "tokenizer.ggml.merges".into(),
+                MetadataValue::Array(MetadataArray {
+                    element_type: ValueType::String,
+                    values: vec![MetadataValue::String("a b".into())],
+                }),
+            ));
+        }
+        if let Some(p) = pre {
+            kvs.push(("tokenizer.ggml.pre".into(), MetadataValue::String(p.into())));
+        }
+        let mut buf = Vec::new();
+        write_u32(&mut buf, GGUF_MAGIC);
+        write_u32(&mut buf, 3);
+        write_u64(&mut buf, 0);
+        write_u64(&mut buf, kvs.len() as u64);
+        for (k, v) in &kvs {
+            write_kv(&mut buf, k, v);
+        }
+        let model = gguf::GgufModel::from_bytes(buf).unwrap();
+        Tokenizer::from_gguf(&model)
+    }
+
+    /// E1: supported BPE `pre` values load and pick the scheme llama.cpp does, including
+    /// `llama-bpe` (llama.cpp's Llama-3 type, `ggml-vocab-llama-bpe.gguf`); a missing key is GPT-2.
+    #[test]
+    fn bpe_known_pre_values_load_with_their_scheme() {
+        for (pre, want) in [
+            (Some("llama-bpe"), PreType::Llama3),
+            (Some("llama3"), PreType::Llama3),
+            (Some("pixtral"), PreType::Llama3),
+            (Some("qwen2"), PreType::Qwen2),
+            (Some("gpt-2"), PreType::Gpt2),
+            (Some("default"), PreType::Gpt2),
+            (None, PreType::Gpt2),
+        ] {
+            let tok = try_tok_with_pre("gpt2", pre).unwrap_or_else(|e| panic!("{pre:?}: {e}"));
+            assert_eq!(tok.kind, TokenizerKind::Bpe, "{pre:?}");
+            assert_eq!(tok.pre, want, "{pre:?}");
+        }
+    }
+
+    /// E1: a BPE vocabulary with an unsupported `pre` fails with the typed error carrying the
+    /// raw value (no file path), instead of silently using the Llama-3 scheme. Includes the
+    /// empty string, which is not the same as a missing key.
+    #[test]
+    fn bpe_unknown_pre_fails_loud_with_a_typed_error() {
+        for pre in [
+            "smollm",
+            "smollm2",
+            "qwen35",
+            "",
+            "some-future-scheme",
+            "Llama-BPE",
+        ] {
+            let err = match try_tok_with_pre("gpt2", Some(pre)) {
+                Ok(_) => panic!("{pre:?} must not load"),
+                Err(e) => e,
+            };
+            match &err {
+                CoreError::UnsupportedPreTokenizer { pre: got } => assert_eq!(got, pre),
+                other => panic!("{pre:?}: wrong error {other:?}"),
+            }
+            let msg = err.to_string();
+            assert!(msg.contains("unsupported tokenizer pre-tokenizer"), "{msg}");
+            assert!(!msg.contains('/') && !msg.contains(".gguf"), "{msg}");
+        }
+    }
+
+    /// E1: BPE chosen by a model name containing "bpe" is BPE too.
+    #[test]
+    fn bpe_by_name_variants_also_fail_loud() {
+        assert!(matches!(
+            try_tok_with_pre("my-bpe", Some("smollm")),
+            Err(CoreError::UnsupportedPreTokenizer { .. })
+        ));
+    }
+
+    /// E1: non-BPE vocabularies never use `pre` to split, so an unknown value there still loads
+    /// (unchanged behavior).
+    #[test]
+    fn non_bpe_vocab_with_unknown_pre_still_loads() {
+        for pre in [
+            Some("smollm"),
+            Some("qwen35"),
+            Some(""),
+            Some("weird"),
+            Some("default"),
+            None,
+        ] {
+            let tok = try_tok_with_pre("llama", pre).unwrap_or_else(|e| panic!("{pre:?}: {e}"));
+            assert_eq!(tok.kind, TokenizerKind::Unigram, "{pre:?}");
+        }
+    }
 }
 
 /// end-of-generation ids (Llama 3.x `<|eot_id|>` / `<|eom_id|>` /
@@ -1784,4 +1923,5 @@ mod eog_tests {
     fn eog_ids_typed_literal_stays_plain_text_user_defined() {
         typed_literal_stays_plain_text(TOKEN_TYPE_USER_DEFINED);
     }
+
 }

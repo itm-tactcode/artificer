@@ -506,3 +506,120 @@ fn tool_args(method: &str, max_tokens: usize) -> Value {
         json!({"prompt":prompt,"max_tokens":max_tokens,"temperature":0,"seed":1})
     }
 }
+
+/// Collect every string in a JSON value, plus object keys, for a path scan.
+fn json_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                out.push(k.clone());
+                json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_key(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Object(map) => map.contains_key(key) || map.values().any(|item| has_key(item, key)),
+        Value::Array(items) => items.iter().any(|item| has_key(item, key)),
+        _ => false,
+    }
+}
+
+/// True when a JSON string is an absolute filesystem path: rooted at `/`, a
+/// Windows drive (`C:` or `C:/`), or a UNC prefix (`\\`).
+fn looks_absolute_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with('/') || t.starts_with("\\\\") {
+        return true;
+    }
+    let b = t.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn assert_no_local_path(label: &str, body: &Value, model: &Path) {
+    assert!(!has_key(body, "path"), "{label} has a path field: {body}");
+    let model = model.canonicalize().unwrap_or_else(|_| model.to_path_buf());
+    let model_s = model.to_string_lossy().into_owned();
+    let parent_s = model
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let text = body.to_string();
+    assert!(
+        !text.contains(&model_s),
+        "{label} contains the model path: {text}"
+    );
+    if parent_s.len() > 1 {
+        assert!(
+            !text.contains(&parent_s),
+            "{label} contains the model directory: {text}"
+        );
+    }
+    let mut strings = Vec::new();
+    json_strings(body, &mut strings);
+    for s in strings {
+        assert!(
+            !looks_absolute_path(&s),
+            "{label} contains an absolute path {s:?}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_endpoints_do_not_return_local_paths() {
+    let Some(state) = state(crate::RequestLimits::default()) else {
+        return;
+    };
+    let model = crate::test_common::test_model("tiny-vicuna-1b.q4_k_m.gguf").unwrap();
+
+    let health = body(
+        routes::health(State(Arc::clone(&state)))
+            .await
+            .into_response(),
+    )
+    .await;
+    assert_no_local_path("GET /health", &health, &model);
+
+    let models = body(
+        routes::list_models(State(Arc::clone(&state)))
+            .await
+            .into_response(),
+    )
+    .await;
+    assert_no_local_path("GET /v1/models", &models, &model);
+    let id = models["data"][0]["id"].as_str().unwrap();
+    assert!(!id.contains('/') && !id.contains('\\'), "{id}");
+
+    let request = serde_json::from_value(json!({"path": model.canonicalize().unwrap()})).unwrap();
+    let resp = routes::load_model(State(Arc::clone(&state)), Json(request)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let loaded = body(resp).await;
+    assert_eq!(loaded["object"], "model", "{loaded}");
+    assert!(loaded["id"].is_string(), "{loaded}");
+    assert!(loaded["backend"].is_object(), "{loaded}");
+    assert_eq!(loaded.as_object().unwrap().len(), 3, "{loaded}");
+    assert_no_local_path("POST /v1/models/load", &loaded, &model);
+
+    let models = body(
+        routes::list_models(State(Arc::clone(&state)))
+            .await
+            .into_response(),
+    )
+    .await;
+    assert_no_local_path("GET /v1/models after load", &models, &model);
+
+    let tmp = TempDir::new();
+    let missing = tmp.0.join("never-existed.gguf");
+    let failed = load(&state, &missing).await;
+    assert_eq!(failed["error"]["message"], routes::LOAD_PATH_ERROR);
+    assert_no_local_path("POST /v1/models/load error", &failed, &missing);
+}

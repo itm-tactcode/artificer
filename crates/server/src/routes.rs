@@ -25,8 +25,8 @@ use crate::metrics::ServerMetrics;
 use crate::prompt::{messages_to_prompt, messages_to_prompt_with, total_content_chars};
 use crate::thinking::Thinking;
 use crate::tools::{
-    declared_names, parse_declared_tool_calls, request_catalog_bytes, resolve_tools, tools_active,
-    ToolMode,
+    declared_names, parse_declared_tool_calls, request_catalog_bytes, resolve_tools,
+    tool_call_span, tools_active, ToolMode,
 };
 
 mod overflow;
@@ -74,6 +74,10 @@ pub struct ChatControl {
     active: std::sync::Mutex<Option<(String, Arc<AtomicBool>)>>,
     /// The overflow request's skip flag (0.1.2): read only by the summary's stop check.
     skip: std::sync::Mutex<Option<(String, Arc<AtomicBool>)>>,
+    /// Set once the server is shutting down (SIGTERM / SIGINT): every generation that
+    /// registers from then on starts already cancelled, so a request queued behind the
+    /// engine lock ends at once instead of generating while the server drains.
+    shutting_down: AtomicBool,
     template_opens_think: AtomicBool,
     n_ctx: AtomicUsize,
     /// The serve flags for overflow and the reply cap (0.1.2), set once at startup.
@@ -268,7 +272,13 @@ impl ChatControl {
 
     /// Register `cancel` as the in-flight generation `id` until the guard drops.
     pub(crate) fn begin(&self, id: &str, cancel: Arc<AtomicBool>) -> ActiveGuard<'_> {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_owned(), cancel));
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((id.to_owned(), Arc::clone(&cancel)));
+        // Pairs with begin_shutdown: either it sees this registration and cancels it, or
+        // this sees the shutdown flag and cancels here.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+        }
         ActiveGuard {
             control: self,
             id: id.to_owned(),
@@ -306,6 +316,15 @@ impl ChatControl {
             }
             _ => None,
         }
+    }
+
+    /// The server is shutting down: cancel the in-flight generation and start every later one
+    /// already cancelled. Each ends as a user stop (a final chunk or body with
+    /// `finish_reason: "user"`), the same as `POST /v1/chat/cancel`. Returns the id of the
+    /// generation that was running, if any.
+    pub fn begin_shutdown(&self) -> Option<String> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel(None)
     }
 
     /// Cancel the in-flight generation (only if its id matches, when given).
@@ -378,6 +397,19 @@ pub(crate) fn timings_json(t: &GenerateTimings) -> serde_json::Value {
         "prefill_tok_s": t.prefill_tok_s().map(round3),
         "decode_tok_s": t.decode_tok_s().map(round3),
     })
+}
+
+/// [`timings_json`] plus `reused_prompt_tokens`: leading prompt positions kept from the
+/// previous turn's KV cache (0 = cold prefill; `prefill_tokens` counts only the rest).
+pub(crate) fn timings_json_with_reuse(t: &GenerateTimings, reused: usize) -> serde_json::Value {
+    let mut j = timings_json(t);
+    if let Some(o) = j.as_object_mut() {
+        o.insert(
+            "reused_prompt_tokens".to_owned(),
+            serde_json::Value::from(reused),
+        );
+    }
+    j
 }
 
 fn round3(x: f64) -> f64 {
@@ -486,7 +518,8 @@ pub(crate) struct LoadModelRequest {
 ///
 /// Body: `{"path": "<absolute path>"}`. On success the running engine is replaced
 /// and `GET /v1/models` reports the new id (file stem). The previous engine is
-/// kept if the new file fails to load.
+/// kept if the new file fails to load. The success body is `id`, `object` and
+/// `backend`; it does not repeat the path.
 pub async fn load_model(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoadModelRequest>,
@@ -526,6 +559,9 @@ pub async fn load_model(
         }
     };
 
+    // The new engine starts with an empty token log; the old one's goes with it.
+    let mut new_engine = new_engine;
+    new_engine.set_prefix_reuse(artificer_runtime::prefix_reuse_from_env());
     let status = new_engine.backend_status().clone();
     state.control.set_model(&new_engine);
     *engine = new_engine;
@@ -546,7 +582,6 @@ pub async fn load_model(
     Json(serde_json::json!({
         "id": model_id,
         "object": "model",
-        "path": path.display().to_string(),
         "backend": backend_json(&status),
     }))
     .into_response()
@@ -596,7 +631,8 @@ fn known_arch(name: &str) -> bool {
 }
 
 /// What a client sees for a failed load. Our own fixed refusals pass through (MoE gate, CUDA
-/// gate, unsupported architecture — the name only when [`known_arch`]); everything else is
+/// gate, unsupported architecture — the name only when [`known_arch`]; an unsupported
+/// BPE `tokenizer.ggml.pre` — echoed through [`echo_pre`]); everything else is
 /// [`LOAD_FAILED_GENERIC`].
 pub(crate) fn public_load_error(e: &artificer_runtime::RuntimeError) -> String {
     use artificer_core::CoreError;
@@ -610,6 +646,10 @@ pub(crate) fn public_load_error(e: &artificer_runtime::RuntimeError) -> String {
                 "unsupported model architecture".to_owned()
             })
         }
+        RuntimeError::Core(CoreError::UnsupportedPreTokenizer { pre }) => Some(format!(
+            "unsupported tokenizer pre-tokenizer `{}`",
+            echo_pre(pre)
+        )),
         RuntimeError::Core(CoreError::Other(msg)) if is_moe_gate(msg) => Some(msg.clone()),
         RuntimeError::Core(CoreError::Backend(msg)) if is_cuda_gate(msg) => Some(msg.clone()),
         _ => None,
@@ -619,6 +659,35 @@ pub(crate) fn public_load_error(e: &artificer_runtime::RuntimeError) -> String {
         None => LOAD_FAILED_GENERIC.to_owned(),
     }
 }
+
+/// A BPE vocabulary whose `tokenizer.ggml.pre` the engine does not implement: the one cause a
+/// client can act on, so its value is echoed. It comes from the file, so it is cut to at most
+/// [`PRE_ECHO_MAX_BYTES`] bytes of output (including the `...`) and escaped like every other
+/// echoed caller string (`echo_safe`: control and invisible format characters become escapes).
+fn echo_pre(pre: &str) -> String {
+    // A value over the cap is clipped, and each character costs at least one output byte, so
+    // the first cap + 1 characters decide it however long the file's string is.
+    let pieces: Vec<String> = pre
+        .chars()
+        .take(PRE_ECHO_MAX_BYTES + 1)
+        .map(|c| crate::tools::echo_safe(&c.to_string()))
+        .collect();
+    if pieces.iter().map(String::len).sum::<usize>() <= PRE_ECHO_MAX_BYTES {
+        return pieces.concat();
+    }
+    let mut out = String::new();
+    for piece in pieces {
+        if out.len() + piece.len() > PRE_ECHO_MAX_BYTES - 3 {
+            break;
+        }
+        out.push_str(&piece);
+    }
+    out.push_str("...");
+    out
+}
+
+/// Most bytes of a file-supplied `tokenizer.ggml.pre` a load error echoes to a client.
+pub(crate) const PRE_ECHO_MAX_BYTES: usize = 64;
 
 /// The experimental-MoE gate (`artificer_core::config::moe_gate`) for a known architecture.
 fn is_moe_gate(msg: &str) -> bool {
@@ -820,7 +889,10 @@ pub(crate) async fn plain_chat_completions(
             finish_reason: Some(choice_reason),
         }],
         usage: Usage::from_output(&out),
-        timings: Some(timings_json(&out.timings)),
+        timings: Some(timings_json_with_reuse(
+            &out.timings,
+            out.reused_prompt_tokens,
+        )),
         outcome,
         compressed: None,
         trimmed_messages: None,
@@ -867,7 +939,11 @@ pub async fn cancel_chat(
 }
 
 /// The tool calls to return for a finished reply, or `None` to return its text as plain content.
-/// Shared by the stream and non-stream routes, plain and overflow. `None` when tools are off, the
+/// Shared by the stream and non-stream routes, plain and overflow. Calls are parsed only from
+/// the text after the reply's first `</think>` ([`tool_call_span`]; `outcome.prompt_opens_think`
+/// says whether the template opened thinking): a call inside the thinking is never returned,
+/// and a reply that is still inside an unclosed think block has no calls, whatever its finish
+/// reason. `None` when tools are off, the
 /// reply was cancelled, no call parsed, a call names a tool the request did not declare, or
 /// the request named one tool (`tool_choice` with a function) and a call names any other tool,
 /// declared or not. All or nothing in each case: a required or named mode with no
@@ -882,7 +958,8 @@ pub(crate) fn reply_tool_calls(
     if !tools_active(tool_mode) || outcome.finish_reason == "user" {
         return None;
     }
-    let calls = parse_declared_tool_calls(text, declared)?;
+    let answer = tool_call_span(text, outcome.prompt_opens_think)?;
+    let calls = parse_declared_tool_calls(answer, declared)?;
     if let ToolMode::Named(only) = tool_mode {
         if calls.iter().any(|c| c.function.name != *only) {
             return None;
@@ -1097,7 +1174,10 @@ fn stream_chat(
                 let _ = tx.blocking_send(StreamMsg::Finish {
                     choice_reason: Some(choice_reason),
                     usage: Some(Usage::from_output(&out)),
-                    timings: Some(timings_json(&out.timings)),
+                    timings: Some(timings_json_with_reuse(
+                        &out.timings,
+                        out.reused_prompt_tokens,
+                    )),
                     outcome,
                 });
             }
@@ -1600,6 +1680,27 @@ mod tests {
             done.completion_tokens_total < 50,
             "generation was not cancelled: {} tokens",
             done.completion_tokens_total
+        );
+    }
+
+    /// Shutdown (SIGTERM / SIGINT) cancels the running generation and starts every later one
+    /// already cancelled, so a request queued behind the engine lock ends at once. Needs no
+    /// model.
+    #[test]
+    fn begin_shutdown_cancels_running_and_later_generations() {
+        assert_eq!(ChatControl::default().begin_shutdown(), None);
+        let control = ChatControl::default();
+        let running = Arc::new(AtomicBool::new(false));
+        let g1 = control.begin("a", Arc::clone(&running));
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(control.begin_shutdown().as_deref(), Some("a"));
+        assert!(running.load(Ordering::SeqCst));
+        drop(g1);
+        let late = Arc::new(AtomicBool::new(false));
+        let _g2 = control.begin("b", Arc::clone(&late));
+        assert!(
+            late.load(Ordering::SeqCst),
+            "a later generation must start cancelled"
         );
     }
 

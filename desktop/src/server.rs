@@ -28,6 +28,11 @@
 //!   where the shape check (including the unkeyed `401`) fails; only a fresh handshake
 //!   brings it back. A keyed server that can't be reused yields a one-time [`KeyedNotice`] in
 //!   the [`Found`] of the built-in server that then started (only once it is up).
+//! - Key opt-in (0.1.4): the key is offered to a server the app did not start only when
+//!   `ARTIFICER_DESKTOP_TRUST_REUSE_KEY` is exactly `1` or `true` (see [`api_key::TRUST_ENV`]).
+//!   Without it the reuse check, a RETRY, the re-handshake in `ensure` and every client call
+//!   send no key at all; a server that asks for one is reported as `key-not-trusted` and the app
+//!   starts its own. A server that needs no key is reused as before.
 
 use std::future::Future;
 use std::net::TcpListener;
@@ -169,7 +174,8 @@ pub struct RuntimeEvent {
 /// Why a server already running on the reuse address wasn't used.
 /// `kind` is `needs-key` (401 and the app has no key, C8), `key-rejected` (401 after the key
 /// was sent, C9), or `key-unusable` (a key is set but cannot be sent, so it is never offered
-/// to the server). Never carries the key.
+/// to the server), or `key-not-trusted` (a usable key is set but the opt-in
+/// [`api_key::TRUST_ENV`] is off, so it is never offered). Never carries the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeyedNotice {
     pub kind: &'static str,
@@ -342,6 +348,8 @@ enum Reuse {
     NeedsKey,
     KeyRejected,
     KeyUnusable,
+    /// A key is set, but the opt-in is off: nothing was sent.
+    KeyNotTrusted,
     No,
 }
 
@@ -374,6 +382,8 @@ pub struct Runtime {
     state: Arc<Mutex<State>>,
     /// `ARTIFICER_API_KEY` (app only; tests set their own).
     key: Option<&'static api_key::ApiKey>,
+    /// The opt-in ([`api_key::TRUST_ENV`]): without it `key` is never sent to any server.
+    trust_key: bool,
 }
 
 impl Runtime {
@@ -399,13 +409,34 @@ impl Runtime {
                 keyed: None,
             })),
             key: None,
+            trust_key: false,
         }
     }
 
+    /// Test helper: a key, with the opt-in on (the pre-0.1.4 behaviour).
     #[cfg(test)]
     fn with_key(mut self, key: &'static api_key::ApiKey) -> Self {
         self.key = Some(key);
+        self.trust_key = true;
         self
+    }
+
+    /// Test helper: a key, with the opt-in off (the 0.1.4 default).
+    #[cfg(test)]
+    fn with_untrusted_key(mut self, key: &'static api_key::ApiKey) -> Self {
+        self.key = Some(key);
+        self.trust_key = false;
+        self
+    }
+
+    /// The key, only when the opt-in is on. Every place that attaches the key goes through here
+    /// (or passes `trust_key` to [`reuse_check`]).
+    fn sendable_key(&self) -> Option<&'static api_key::ApiKey> {
+        if self.trust_key {
+            self.key
+        } else {
+            None
+        }
     }
 
     #[cfg(test)]
@@ -414,8 +445,8 @@ impl Runtime {
         self
     }
 
-    /// The app's runtime: reuse on [`REUSE_ADDR`], built-in server on `127.0.0.1:0`, and the
-    /// key from `ARTIFICER_API_KEY`.
+    /// The app's runtime: reuse on [`REUSE_ADDR`], built-in server on `127.0.0.1:0`, the key
+    /// from `ARTIFICER_API_KEY` and the opt-in from `ARTIFICER_DESKTOP_TRUST_REUSE_KEY`.
     pub fn for_app(emit: Arc<EmitFn>) -> Self {
         let mut rt = Self::new(
             REUSE_ADDR,
@@ -426,6 +457,7 @@ impl Runtime {
             emit,
         );
         rt.key = api_key::from_env();
+        rt.trust_key = api_key::trust_from_env();
         rt
     }
 
@@ -454,7 +486,7 @@ impl Runtime {
         let mut client = artificer_client::Client::with_base_url(base_url)
             .unwrap_or_else(|_| artificer_client::Client::new());
         if send_key {
-            if let Some(key) = self.key {
+            if let Some(key) = self.sendable_key() {
                 if key.apply(&mut client) {
                     // F1 (0.1.2): a connect error or a reset from this server
                     // takes the key away at once. It comes back only through `probe` /
@@ -509,16 +541,17 @@ impl Runtime {
                 st.reuse_key = false;
             }
         }
-        let reuse = reuse_check(&self.reuse_addr, self.key);
+        let reuse = reuse_check(&self.reuse_addr, self.key, self.trust_key);
         let mut st = lock(&self.state);
         let (model, keyed) = match reuse {
             Reuse::Model { id, keyed } => (id, keyed),
-            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable => {
+            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable | Reuse::KeyNotTrusted => {
                 st.keyed = Some(KeyedNotice {
                     kind: match reuse {
                         Reuse::NeedsKey => "needs-key",
                         Reuse::KeyRejected => "key-rejected",
                         Reuse::KeyUnusable => "key-unusable",
+                        Reuse::KeyNotTrusted => "key-not-trusted",
                         _ => unreachable!(),
                     },
                     port: self.reuse_port(),
@@ -570,7 +603,7 @@ impl Runtime {
     /// needed, an unkeyed 401 then a keyed model list). On failure the key stays off and
     /// any notice is recorded the same way as [`Runtime::probe`].
     fn rehandshake_reused(&self, addr: &str) -> Found {
-        let reuse = reuse_check(addr, self.key);
+        let reuse = reuse_check(addr, self.key, self.trust_key);
         let mut st = lock(&self.state);
         let still = matches!(&st.active, Active::Reused(a) if a == addr);
         match reuse {
@@ -585,13 +618,16 @@ impl Runtime {
                     notice: None,
                 }
             }
-            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable if still => {
+            Reuse::NeedsKey | Reuse::KeyRejected | Reuse::KeyUnusable | Reuse::KeyNotTrusted
+                if still =>
+            {
                 st.reuse_key = false;
                 st.keyed = Some(KeyedNotice {
                     kind: match reuse {
                         Reuse::NeedsKey => "needs-key",
                         Reuse::KeyRejected => "key-rejected",
                         Reuse::KeyUnusable => "key-unusable",
+                        Reuse::KeyNotTrusted => "key-not-trusted",
                         _ => unreachable!(),
                     },
                     port: self.reuse_port(),
@@ -1121,8 +1157,10 @@ fn health_is_artificer(endpoint: &str) -> bool {
 /// The reuse check with key L2: `/health` must have the Artificer shape (it is open, so it is
 /// asked without the key). `/v1/models` is asked without the key first; only a `401` makes the
 /// app send the key (so a server that does not ask for a key never sees it). A server that
-/// copies both answers still gets the key: this checks shape, not identity.
-fn reuse_check(addr: &str, key: Option<&api_key::ApiKey>) -> Reuse {
+/// copies both answers still gets the key when the opt-in is on: this checks shape, not
+/// identity. With `trust` off the key is never applied to the client, so nothing keyed is sent;
+/// a server that asks for a key is `KeyNotTrusted` (or `NeedsKey` when no key is set).
+fn reuse_check(addr: &str, key: Option<&api_key::ApiKey>, trust: bool) -> Reuse {
     let Ok(mut client) = artificer_client::Client::with_base_url(format!("http://{addr}")) else {
         return Reuse::No;
     };
@@ -1145,6 +1183,9 @@ fn reuse_check(addr: &str, key: Option<&api_key::ApiKey>) -> Reuse {
     let Some(key) = key else {
         return Reuse::NeedsKey;
     };
+    if !trust {
+        return Reuse::KeyNotTrusted;
+    }
     if !key.apply(&mut client) {
         // The key was never sent, so this is not a rejection (C9).
         return Reuse::KeyUnusable;

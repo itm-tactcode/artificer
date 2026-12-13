@@ -22,6 +22,9 @@
     "The server already running on port {port} didn\u2019t accept the API key, so Artificer started its own."; // C9
   var KEY_UNUSABLE =
     "The server on port {port} needs an API key, and the one set for Artificer can\u2019t be used, so Artificer started its own.";
+  /* 0.1.4: a key is set, but the opt-in to send it to another server is off (README). */
+  var KEY_NOT_TRUSTED =
+    "The server on port {port} needs an API key. Artificer doesn\u2019t send its key to another server unless you allow it (see the README), so Artificer started its own.";
   /* The bridge's prefix for an ensure() that a newer one replaced (server.rs SUPERSEDED). */
   var SUPERSEDED = "superseded: ";
 
@@ -93,6 +96,7 @@
     if (notice.kind === "needs-key") return fill(KEY_NEEDED, "port", port);
     if (notice.kind === "key-rejected") return fill(KEY_REJECTED, "port", port);
     if (notice.kind === "key-unusable") return fill(KEY_UNUSABLE, "port", port);
+    if (notice.kind === "key-not-trusted") return fill(KEY_NOT_TRUSTED, "port", port);
     return null;
   }
 
@@ -141,6 +145,7 @@
     KEY_NEEDED: KEY_NEEDED,
     KEY_REJECTED: KEY_REJECTED,
     KEY_UNUSABLE: KEY_UNUSABLE,
+    KEY_NOT_TRUSTED: KEY_NOT_TRUSTED,
     SUPERSEDED: SUPERSEDED,
     isSuperseded: isSuperseded,
     changeDuringStart: changeDuringStart,

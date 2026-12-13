@@ -37,7 +37,11 @@ Repository: <https://github.com/itm-tactcode/artificer>
   size is under the cap.
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.1.3
+## New in 0.1.4
+
+0.1.4 has two changes that can break an existing setup. **Breaking:** a model whose byte-level BPE vocabulary names a `tokenizer.ggml.pre` that Artificer does not implement now fails to load with a clear error (`unsupported tokenizer pre-tokenizer ...`) instead of silently using the Llama-3 pre-tokenizer, which could give wrong token ids. A missing `tokenizer.ggml.pre` still means the GPT-2 pre-tokenizer, `llama-bpe` is accepted as Llama-3, and SentencePiece vocabularies are not affected. This refusal does not add support for such models (for example SmolLM2). **Behavior change:** the desktop app no longer sends `ARTIFICER_API_KEY` to a server already listening on `127.0.0.1:8080` unless `ARTIFICER_DESKTOP_TRUST_REUSE_KEY` is set to exactly `1` or `true`. On the CPU, the server now reuses the matching start of the previous turn's prompt from its KV cache, which is on unless `ARTIFICER_KV_PREFIX_REUSE` is `0`, `false`, `off` or `no`; `timings.reused_prompt_tokens` reports how many prompt tokens were reused. Tool calling accepts dotted ASCII tool names such as `fs.read`, refuses duplicate tool names (including names that differ only by case or by `.` against `_`), and takes up to 64 tools per request (was 32); an invalid tool name echoed in an error is sanitized. Tool calls are read only from the text after a thinking reply's first `</think>`, and a reply still inside an unclosed `<think>` returns no `tool_calls`. `artificer serve` stops gracefully on SIGTERM or SIGINT (Ctrl+C) on Unix, waiting up to 10 seconds for open connections. A successful `POST /v1/models/load` no longer returns `"path"`; it returns `id`, `object` and `backend`. The macOS desktop zip now includes `README.md`. Windows CUDA support is compile-checked in CI only and has not been runtime-tested on a Windows GPU; the Windows downloads stay CPU-only. The release keeps the same layout as before: six archives (the command-line binary and the desktop app for Linux x86_64, Windows x86_64 and macOS aarch64) plus `SHA256SUMS`. Long-chat memory is still experimental for all models. See [SECURITY.md](SECURITY.md).
+
+### 0.1.3
 
 0.1.3 adds per-request thinking off for `/v1/chat/completions` (`think`, `chat_template_kwargs` and `reasoning_effort`; see [Turning thinking off for one request](#turning-thinking-off-for-one-request)) and tighter limits on the server: an incoming `history_summary` over 30% of the model's context gets a 400, and the `tools` catalog now counts toward the 200,000-byte prompt limit and is itself limited to 100,000 bytes. The summarizer used for long-chat compression keeps every new fact, with newer values replacing older ones. Tool calls are handled more strictly: a call to a tool the request did not declare comes back as plain text, an unclosed `<tool_call>` keeps the calls parsed before it, and a reply that stopped at `max_tokens` reports `finish_reason` `"length"` even when it contains tool calls. In the desktop app, the context meter updates while a reply streams, the thinking timer leaves out the time spent reading the prompt, a note says when a reply stopped at the token limit before an answer and the question was not kept in the chat history, and scrolling up in the transcript stops it from following new text until you scroll back down or click **Jump to latest**. Long-chat memory is still experimental for all models. See [SECURITY.md](SECURITY.md).
 
@@ -65,6 +69,19 @@ errors. A non-loopback `--host` no longer starts without a key unless you pass `
 Please report bugs and problems in the repository's GitHub issues:
 <https://github.com/itm-tactcode/artificer/issues>. Include the OS, the CPU, the asset you downloaded, the model's
 architecture and the exact error text.
+
+## Model ids and local paths
+
+`GET /v1/models` returns the model **id**, never a filesystem path. By default the id is the
+file stem of the GGUF (for `path/to/your-model.gguf` that is `your-model`), or the name given
+with `--model-id`. Use `--model-id` when the file name itself should not be shown to clients.
+After `POST /v1/models/load`, the id is the file stem of the newly loaded GGUF.
+
+Choose a local GGUF by path on the command line: `artificer serve path/to/your-model.gguf`.
+`POST /v1/models/load` takes that same absolute path in its request body
+(`{"path": "<absolute path>"}`). A successful load answers with `id`, `object` and `backend`
+only; it does not echo the path. `GET /health` does not include a model id or a path.
+Load errors do not include file paths or model file content (since 0.1.1).
 
 ## Architecture support
 
@@ -154,7 +171,7 @@ How the target CPU is set:
 | Platform | CPU | CUDA | CI |
 |---|---|---|---|
 | Linux x86_64 | Ubuntu 22.04+ or equivalent (glibc ≥ 2.34) | Supported (optional `cuda` feature). Needs the NVIDIA driver (`libcuda.so.1`) and, at run time, `libcudart` and `libcublas` (`.so.13`, `.12` or `.11`) and NVRTC (`libnvrtc.so.13` or `.12`). Not needed to build. Tested on one local NVIDIA laptop GPU only | CPU: build + tests on every push. CUDA: compile only on every push (no GPU, no CUDA tests run) |
-| Windows x86_64 | Built and tested by CI only; **not verified on a Windows machine**. RAM is detected (total and available), so `--ctx` is shrunk to fit RAM as on Linux; peak RSS is Linux-only, so `bench` reports no RSS | **Not supported** (the CUDA loader looks for Linux `.so` names only) | CPU: build + tests on every push |
+| Windows x86_64 | Built and tested by CI only; **not verified on a Windows machine**. RAM is detected (total and available), so `--ctx` is shrunk to fit RAM as on Linux; peak RSS is Linux-only, so `bench` reports no RSS | **Compile-checked in CI only, not runtime-tested by TactCode** (no NVIDIA Windows machine). Needs the NVIDIA driver (`nvcuda.dll`) and, at run time, the CUDA 12 or 13 runtime DLLs (`cudart64_*.dll`, `cublas64_*.dll`, `nvrtc64_*_0.dll`) next to `artificer.exe` or in the toolkit's `bin` folder named by `CUDA_PATH`. The Windows downloads are CPU-only. Not needed to build. Reports welcome | CPU: build + tests on every push. CUDA: compile only on every push (no GPU, no CUDA tests run) |
 | macOS aarch64 | **Unverified.** No NEON kernels yet, so the CPU kernels are scalar. RAM is detected (total only, so `--ctx` is fitted to total RAM); peak RSS is Linux-only, as on Windows | **Not supported** (no CUDA, no Metal) | Build + tests on **manual dispatch only**; not run on the current commit |
 | Other (Linux aarch64, macOS x86_64, 32-bit) | Not built or tested | - | none |
 | Desktop app (`desktop/`, Tauri 2) | Release download on all three OS: Linux x86_64 `.tar.gz` (Ubuntu 22.04+ with WebKitGTK 4.1), Windows x86_64 `.exe` (WebView2), macOS aarch64 unsigned `Artificer.app`. Added in 0.1.0 | - (talks to `artificer serve`, which picks the backend) | Linux: build + desktop tests + `.tar.gz` on every push (Ubuntu 22.04 runner). Windows: build + zip on every push. macOS: `Artificer.app` on manual dispatch only |
@@ -163,6 +180,15 @@ How the target CPU is set:
 NVRTC and the driver are opened with `dlopen`, and the kernels in `crates/core/src/backend/cuda_kernels.cu` are
 compiled by NVRTC when the device starts. No CUDA toolkit or `nvcc` is needed to build. Without a GPU or the
 libraries, `--backend cuda` fails with an error; `serve --cpu-fallback` serves on the CPU instead.
+
+**Windows CUDA is compile-checked in CI only and has not been run by TactCode** (there is no NVIDIA Windows
+machine). On Windows the libraries are opened with `LoadLibraryExW` and never from the current directory or `PATH`:
+
+- the CUDA runtime, cuBLAS and NVRTC DLLs are looked up by file name in the folder of `artificer.exe` and in System32;
+  if they are not there, in `%CUDA_PATH%\bin\x64` and then `%CUDA_PATH%\bin`, but only when `CUDA_PATH` is a plain local drive
+  path such as `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0` (a UNC, network, device or relative path, or one
+  containing `..`, is ignored);
+- the NVIDIA driver (`nvcuda.dll`) is loaded from System32 only, never from the application folder or `CUDA_PATH`.
 
 Building from source needs Rust and the committed `Cargo.lock`. The toolchain is pinned to Rust 1.100.0 via `rust-toolchain.toml` (CI uses the same version); no MSRV is declared.
 
@@ -203,11 +229,11 @@ Get-FileHash .\<file> -Algorithm SHA256       # Windows: compare Hash with SHA25
 the CPU only and starts its own local server: pick (or paste the path of) a `.gguf` file and the app runs the Artificer
 server inside the app, on a free port on `127.0.0.1`, with that file; it stops that server when you quit. You do not
 need to start `artificer serve` first. If an Artificer server with a model loaded already answers on
-`http://127.0.0.1:8080`, the app can reuse that one and leave it running when you quit. If that server asks for a key and `ARTIFICER_API_KEY` is set where the app starts, the app can use that key to reuse the server. If it cannot (no key, a key the server refuses, or a key with spaces or non-ASCII characters), it starts its own server and shows a short notice. See [SECURITY.md](SECURITY.md) before you set a key for the app.
+`http://127.0.0.1:8080`, the app can reuse that one and leave it running when you quit. If that server asks for a key, the app does not send one by default: it starts its own server and shows a short notice. To let the app reuse a server that you started with a key, set both `ARTIFICER_API_KEY` (the key) and `ARTIFICER_DESKTOP_TRUST_REUSE_KEY=1` (or `true`; any other value, including `TRUE`, `yes` and an empty value, leaves it off) where the app starts. With both set, the app uses that key to reuse the server; if it cannot (a key the server refuses, or a key with spaces or non-ASCII characters), it starts its own server and shows a short notice. See [SECURITY.md](SECURITY.md) before you turn this on.
 
 - **GPU on Linux:** the desktop app has no GPU option of its own. Start the server on the GPU yourself, on the default
   port, e.g. `artificer serve path/to/your-model.gguf --backend cuda`; the app finds it on `127.0.0.1:8080` and
-  reuses it when it can (see the key note above).
+  reuses it when it can (a server that asks for a key needs the opt-in in the key note above).
 - **Windows tip:** if `artificer serve` stops with
   `error: could not listen on 127.0.0.1:8080 (… (os error 10013)). The port may be reserved by Windows or need more privileges; try --port <N>.`,
   Windows has reserved port 8080 (error 10013): rerun with another port, e.g. `--port 8081`. The desktop app does not
@@ -226,16 +252,16 @@ What each OS needs at run time:
 - **Windows x86_64:** a zip with `artificer-desktop.exe` (plus README, licenses, notices). It needs the Microsoft Edge
   WebView2 Runtime, which is preinstalled on Windows 11 and current Windows 10; otherwise install the WebView2 Runtime
   from Microsoft. CPU only.
-- **macOS aarch64:** a zip with the unsigned `Artificer.app` (plus licenses and notices); unzip it, move it to
+- **macOS aarch64:** a zip with the unsigned `Artificer.app` (plus README, licenses and notices); unzip it, move it to
   Applications and follow the Gatekeeper step above. CPU only.
 
 From a source checkout, `scripts/install.sh` builds the CLI and the desktop app and installs both (Linux; see
 [Build](#build)).
 
-- **Known issue (desktop app and API keys):** If `ARTIFICER_API_KEY` is set where the desktop app starts, the app sends it to the server on `127.0.0.1:8080` when that server asks for a key. The app cannot tell who is answering on that port, so a program on your computer that takes the port could receive the key. Until this is fixed, if that risk matters to you, don't set `ARTIFICER_API_KEY` where the desktop app starts, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). A fix is planned.
+- **Desktop app and API keys (opt-in):** The desktop app never sends `ARTIFICER_API_KEY` to the server on `127.0.0.1:8080` unless you also set `ARTIFICER_DESKTOP_TRUST_REUSE_KEY` to exactly `1` or `true` where the app starts. When you set both, the app sends the key when that server asks for one. The app cannot tell who is answering on that port, so with the opt-in on, a program on your computer that takes the port could receive the key. Turn it on only if you run your own keyed server on that port, and use a key you don't use anywhere else (see [SECURITY.md](SECURITY.md)). Stronger proof of who is answering is not part of this release.
 - **Known issue (desktop app and MoE):** the desktop app has no `--experimental-moe` option of its own, and its
   built-in server refuses MoE models. To use one from the desktop, start `artificer serve --experimental-moe` on the
-  default port 8080 with a model loaded; if that server asks for a key, set `ARTIFICER_API_KEY` where the app starts so the app can reuse it (see [SECURITY.md](SECURITY.md)). If the app does not reuse that server, the desktop shows the refusal as a model load
+  default port 8080 with a model loaded; if that server asks for a key, set `ARTIFICER_API_KEY` and `ARTIFICER_DESKTOP_TRUST_REUSE_KEY=1` where the app starts so the app can reuse it (see the key note above and [SECURITY.md](SECURITY.md)). If the app does not reuse that server, the desktop shows the refusal as a model load
   error.
 
 ## Numerics
@@ -282,6 +308,11 @@ Shared options (see `artificer <command> --help`):
 - `serve --api-key KEY` (or `ARTIFICER_API_KEY`): require `Authorization: Bearer KEY` on every route except
   `GET /health`. A non-loopback `--host` (`0.0.0.0`, `::`, a hostname) without a key is refused unless you pass
   `--allow-insecure-bind`
+- `serve` stops gracefully on SIGTERM or SIGINT (Ctrl+C) on Linux and macOS: it logs one line, stops listening, ends a
+  reply that is still streaming (the client gets the final chunk with `finish_reason: "user"` and `[DONE]`, as for
+  `POST /v1/chat/cancel`), waits up to 10 seconds for open connections, and exits 0. On Windows only Ctrl+C is handled
+  (there is no SIGTERM); closing the console window or killing the process (for example with `taskkill`) stops it at once. A signal during
+  the model load ends the process at once (the model is not served yet)
 - `serve --allowed-hosts H1,H2` / `--allowed-origins O1,O2` (or `ARTIFICER_ALLOWED_HOSTS` /
   `ARTIFICER_ALLOWED_ORIGINS`): extra `Host` / `Origin` values to accept; `*` turns that check off. By default only
   loopback names on the server's own port, and no `Origin` or a loopback one, are accepted, and every `POST` must be
@@ -387,6 +418,19 @@ curl -s http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' \
 
 Tool calling uses the OpenAI `tools` field; the model may answer with `tool_calls`, and the client runs the tools.
 
+Tool names are 1 to 64 ASCII characters: letters, digits, `_`, `-` and `.` (so `fs.read` and `mcp.server.tool` work).
+A name may not start or end with a dot or contain `..`. Two tools whose names match after trimming, lowercasing and
+reading `.` as `_` (`a.b` and `a_b`, or `Foo.Bar` and `foo.bar`) are refused with a 400, and so are exact duplicates.
+A request takes at most 64 tools. The rendered tool catalog is capped at 100,000 bytes and counts toward the
+200,000-byte prompt cap.
+
+A reply that thinks (a `<think>` block, or a template that opens one) is read for tool calls only after its
+first `</think>`. A call written inside the thinking is not returned as a `tool_call`, and a reply that is still
+inside an unclosed think block (cut off at `max_tokens`, or one that never closed) returns no tool calls: its text
+comes back as the message content with the usual `finish_reason`. The thinking text still stays in the content.
+Streaming and non-streaming replies, with and without `overflow`, follow the same rule. A reply with no thinking is
+read as before.
+
 Scripted walkthroughs:
 
 - `scripts/demo.sh path/to/your-model.gguf` (or `ARTIFICER_MODEL=...`) runs inspect → run → bench → serve, HTTP API
@@ -447,7 +491,7 @@ CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) runs on every 
 | Job | What it does |
 |---|---|
 | Linux x86_64 (CPU) | x86-64-v3 release build of `artificer-cli`, `cargo test --release --locked`, uploads the binary (7-day artifact) |
-| Windows x86_64 (CPU) | same, uploads `artificer.exe` |
+| Windows x86_64 (CPU) | same, uploads `artificer.exe`; then a compile-only `--features cuda` build and `cargo test --features cuda --no-run` (no artifact; Windows CUDA is not runtime-tested) |
 | Linux x86_64 `--features cuda` | compile only: builds `artificer-cli` with `cuda` and compiles the tests (`--no-run`). No GPU, no CUDA toolkit, no tests run |
 | Linux x86_64 desktop app | Ubuntu 22.04 runner: installs the WebKitGTK 4.1 / GTK 3 dev packages, x86-64-v3 release build of `artificer-desktop`, its tests, uploads the `.tar.gz` (`scripts/linux-desktop-tarball.sh`) |
 | Windows x86_64 desktop app | x86-64-v3 release build of `artificer-desktop.exe` (icon embedded by `tauri-build`), uploads the zip |

@@ -30,7 +30,13 @@ mod tests_overflow_pr2;
 #[cfg(test)]
 mod tests_pr7a;
 #[cfg(test)]
+mod tests_pre_load_error;
+#[cfg(test)]
+mod tests_prefix_reuse;
+#[cfg(test)]
 mod tests_session_caps;
+#[cfg(test)]
+mod tests_think_toolcalls;
 #[cfg(test)]
 mod tests_thinking;
 #[cfg(test)]
@@ -99,7 +105,68 @@ pub fn bind(host: &str, port: u16) -> std::io::Result<std::net::TcpListener> {
     })
 }
 
-/// Bind, load, and serve until the process is killed (the CLI's `artificer serve`).
+/// How long `artificer serve` waits for open connections after a stop signal before it
+/// exits anyway.
+const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolves when the process is asked to stop, and names the signal.
+///
+/// Unix: SIGTERM or SIGINT (Ctrl+C). Windows has no POSIX signals: only Ctrl+C is handled
+/// (tokio's `ctrl_c`); closing the console window or killing the process (for example with
+/// `taskkill`) ends it at once, with no drain.
+///
+/// The handlers are installed when this future is first polled, which `serve` does only once
+/// the model is loaded and the port is serving. Until then the default disposition applies,
+/// so Ctrl+C or SIGTERM during a long model load still ends the process immediately.
+#[cfg(unix)]
+async fn stop_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    async fn one(kind: SignalKind, name: &'static str) -> &'static str {
+        match signal(kind) {
+            Ok(mut s) => {
+                s.recv().await;
+                name
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for {name}: {e}");
+                std::future::pending().await
+            }
+        }
+    }
+    tokio::select! {
+        n = one(SignalKind::terminate(), "SIGTERM") => n,
+        n = one(SignalKind::interrupt(), "SIGINT") => n,
+    }
+}
+
+/// See the Unix version: here only Ctrl+C is handled.
+#[cfg(not(unix))]
+async fn stop_signal() -> &'static str {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "Ctrl+C",
+        Err(e) => {
+            tracing::warn!("cannot listen for Ctrl+C: {e}");
+            std::future::pending().await
+        }
+    }
+}
+
+/// [`stop_signal`] plus the one log line `artificer serve` prints when it fires.
+async fn shutdown_signal() {
+    let name = stop_signal().await;
+    tracing::info!(
+        "received {name}: shutting down (stopping the in-flight reply, waiting up to {}s for open connections)",
+        SHUTDOWN_DRAIN.as_secs()
+    );
+}
+
+/// Bind, load, and serve until the process is asked to stop (the CLI's `artificer serve`):
+/// SIGTERM or SIGINT (Ctrl+C) on Unix, Ctrl+C on Windows (see [`stop_signal`]).
+///
+/// On a stop the listener closes, the in-flight generation is cancelled (a stream ends with
+/// its final chunk, `finish_reason: "user"`, and `[DONE]`, as for `POST /v1/chat/cancel`) and
+/// open connections get up to 10 s to finish before this returns. A model load already in
+/// progress is not interrupted by the handlers; the default signal action ends it.
 ///
 /// The port is bound first ([`bind`]), so a busy or forbidden port is reported before a
 /// multi-GB model is loaded. A non-loopback `host` with no API key is refused before the
@@ -111,7 +178,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
         addr: bind_addr(&cfg.host, cfg.port),
         source,
     })?;
-    serve_with_listener(listener, cfg, std::future::pending::<()>()).await
+    serve_impl(listener, cfg, shutdown_signal(), Some(SHUTDOWN_DRAIN)).await
 }
 
 /// Load the model in `cfg`, then serve on an already-bound `listener` until `shutdown`
@@ -125,6 +192,22 @@ pub async fn serve_with_listener<F>(
     listener: std::net::TcpListener,
     cfg: ServerConfig,
     shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_impl(listener, cfg, shutdown, None).await
+}
+
+/// [`serve_with_listener`] with an optional bounded drain. With `drain: Some(limit)`, a
+/// shutdown also cancels the in-flight generation (and any that starts later), and the
+/// server stops waiting for open connections after `limit`. With `None` the shutdown only
+/// stops accepting and waits for in-flight requests, however long they take.
+async fn serve_impl<F>(
+    listener: std::net::TcpListener,
+    cfg: ServerConfig,
+    shutdown: F,
+    drain: Option<std::time::Duration>,
 ) -> Result<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -152,8 +235,18 @@ where
     tracing::info!("loading model {} ...", cfg.model_path.display());
     let t0 = Instant::now();
     let load_opts = cfg.load_opts.clone().unwrap_or_default();
-    let engine =
+    let mut engine =
         Engine::load_with(&cfg.model_path, load_opts.clone()).map_err(ServerError::from)?;
+    // KV-prefix reuse across chat turns (CPU only); `ARTIFICER_KV_PREFIX_REUSE=0` turns it off.
+    engine.set_prefix_reuse(artificer_runtime::prefix_reuse_from_env());
+    tracing::info!(
+        "kv prefix reuse: {}",
+        if engine.prefix_reuse_active() {
+            "on"
+        } else {
+            "off"
+        }
+    );
     if let Some(w) = engine.moe_warning() {
         tracing::warn!("{w}");
     }
@@ -246,7 +339,7 @@ where
         .layer(DefaultBodyLimit::max(cfg.limits.max_body_bytes));
     let mut app = security::apply(routes, security)
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     if cfg.permissive_cors {
         app = app.layer(
@@ -268,18 +361,52 @@ where
     tracing::info!("  POST /v1/chat/skip         (skip compressing; never stops a reply)");
     tracing::info!("  POST /mcp                  (MCP JSON-RPC)");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_stop = Arc::clone(&state);
+    let on_shutdown = async move {
+        shutdown.await;
+        if drain.is_some() {
+            // Without this a long reply would hold the drain open for its whole length.
+            if let Some(id) = state_stop.control.begin_shutdown() {
+                tracing::info!(%id, "stopping the in-flight completion");
+            }
+        }
+        let _ = stopping_tx.send(());
+    };
+    let server = axum::serve(listener, app).with_graceful_shutdown(on_shutdown);
+    let Some(limit) = drain else {
+        server.await?;
+        return Ok(());
+    };
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    tokio::select! {
+        done = &mut server => done?,
+        () = async {
+            if stopping_rx.await.is_ok() {
+                tokio::time::sleep(limit).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => tracing::warn!(
+            "open connections did not close within {}s; exiting anyway",
+            limit.as_secs()
+        ),
+    }
     Ok(())
 }
 
-/// Blocking entry used by the CLI (`artificer serve`).
+/// Blocking entry used by the CLI (`artificer serve`): runs [`serve`], so SIGTERM / SIGINT
+/// (Ctrl+C on Windows) stop it gracefully.
 pub fn serve_blocking(cfg: ServerConfig) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(serve(cfg))
+    let out = rt.block_on(serve(cfg));
+    // A generation is cancelled within a token, so this is normally instant; the bound keeps
+    // a stuck blocking task (say a model swap mid-load) from holding the exit.
+    rt.shutdown_timeout(SHUTDOWN_DRAIN);
+    out
 }
 
 /// Blocking [`serve_with_listener`] on its own multi-thread runtime, for an embedding app that
@@ -441,6 +568,123 @@ mod tests {
         }
         server.join().unwrap().unwrap();
         // The port is free again.
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+
+    /// Unix: `stop_signal` resolves on SIGTERM. (Windows has no SIGTERM: there only Ctrl+C
+    /// is handled, which a test cannot raise, so this test is Unix-only.)
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_signal_resolves_on_sigterm() {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Installed first, so the test process survives the signals below even before
+        // `stop_signal` is listening.
+        let _guard = signal(SignalKind::terminate()).unwrap();
+        let waiter = tokio::spawn(stop_signal());
+        let pid = std::process::id().to_string();
+        let name = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if waiter.is_finished() {
+                    return waiter.await.unwrap();
+                }
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .status();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("stop_signal did not resolve after SIGTERM");
+        assert_eq!(name, "SIGTERM");
+    }
+
+    /// Read from `s` until `needle` has appeared in the accumulated text.
+    fn read_until(s: &mut std::net::TcpStream, seen: &mut String, needle: &str) {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        while !seen.contains(needle) {
+            let n = s.read(&mut buf).expect("read from server");
+            assert!(n > 0, "connection closed before {needle:?}; got: {seen}");
+            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+
+    /// A shutdown while a reply is streaming cancels it: the stream ends cleanly (final
+    /// chunk `finish_reason: "user"` and `[DONE]`), the server returns well inside the drain
+    /// bound, and the port is free again. Without the cancel, a 400-token reply would hold
+    /// the graceful shutdown open for its whole length.
+    #[test]
+    fn shutdown_cancels_an_in_flight_stream_and_returns() {
+        use std::io::Write;
+        let Some(model) = crate::test_common::test_model("tiny-vicuna-1b.q4_k_m.gguf") else {
+            return;
+        };
+        let listener = bind("127.0.0.1", 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = rt.block_on(serve_impl(
+                listener,
+                cfg_for(&model, 0),
+                async {
+                    let _ = rx.await;
+                },
+                Some(SHUTDOWN_DRAIN),
+            ));
+            rt.shutdown_timeout(SHUTDOWN_DRAIN);
+            out
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut s = loop {
+            assert!(std::time::Instant::now() < deadline, "server never came up");
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "Write a very long story about a dragon, at least 500 words."}],
+            "max_tokens": 400,
+            "temperature": 0,
+            "stream": true,
+        })
+        .to_string();
+        write!(
+            s,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut seen = String::new();
+        read_until(&mut s, &mut seen, "\"content\":\"");
+        let stop = std::time::Instant::now();
+        tx.send(()).unwrap();
+        read_until(&mut s, &mut seen, "[DONE]");
+        assert!(
+            seen.contains("\"finish_reason\":\"user\""),
+            "stream did not end as a user stop: {seen}"
+        );
+        let deadline = SHUTDOWN_DRAIN + Duration::from_secs(5);
+        while !server.is_finished() {
+            assert!(
+                stop.elapsed() < deadline,
+                "server did not return after the shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap().unwrap();
+        assert!(
+            stop.elapsed() < SHUTDOWN_DRAIN,
+            "waited out the drain instead of cancelling: {:?}",
+            stop.elapsed()
+        );
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 }

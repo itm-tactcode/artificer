@@ -10,6 +10,12 @@ use gguf::TensorType;
 
 use crate::error::{CoreError, Result};
 
+// Library names and the CUDA_PATH check shared by the CUDA loaders; plain data, so its tests run on every OS.
+mod dll_names;
+
+#[cfg(all(feature = "cuda", not(any(target_os = "linux", target_os = "windows"))))]
+compile_error!("Artificer's `cuda` feature is only supported on Linux and Windows");
+
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(feature = "cuda")]
@@ -20,6 +26,8 @@ pub mod cuda_forward;
 pub mod cuda_hostops;
 #[cfg(feature = "cuda")]
 pub mod cuda_quant;
+#[cfg(all(feature = "cuda", target_os = "windows"))]
+mod cuda_win;
 
 /// Test-only: a GGUF for the model-backed unit tests at `$ARTIFICER_TEST_MODELS/<file>`. Prints a
 /// skip message and returns `None` when the variable is unset/empty or the file is absent.

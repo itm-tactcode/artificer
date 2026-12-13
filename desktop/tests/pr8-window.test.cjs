@@ -309,6 +309,20 @@ test("gap 7: an unusable env key uses the same HEALTH hint slot as P5/P6, with i
   assert.ok(ipc.indexOf(unusableKey) === -1, "key value must not appear in the IPC payload: " + ipc);
 });
 
+test("0.1.4 K1: a key that is set but not allowed uses the same HEALTH hint slot with its own line", async () => {
+  const w = boot();
+  await settle();
+  const hint = w.q("[data-health-hint]");
+  w.load(QWEN);
+  await settle();
+  w.ensures[0].resolve(found({ notice: { kind: "key-not-trusted", port: 8080 } }));
+  await settle(60);
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, "The server on port 8080 needs an API key. Artificer doesn’t send its key to another server unless you allow it (see the README), so Artificer started its own.");
+  assert.doesNotMatch(hint.textContent, /didn’t accept|didn't accept/);
+  assert.doesNotMatch(w.doc.body.textContent, /ARTIFICER_/);
+});
+
 test("a late load_local_weights rejection does not overwrite state 4", async () => {
   const w = boot();
   await settle();

@@ -23,9 +23,16 @@
 //!
 //! Toolkit exercised on the development machine: CUDA **13.4** (`/opt/cuda`), driver
 //! runtime via `libcudart.so.13`.
+//!
+//! ## Windows
+//! On Windows the same libraries are opened by `cuda_win.rs` with `LoadLibraryExW`; its header lists the
+//! search rules. That path is compile-checked in CI only and has not been run on a Windows machine with
+//! an NVIDIA GPU.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -190,6 +197,7 @@ impl Drop for CudaFns {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn dlsym_required(handle: *mut c_void, name: &str) -> Result<*mut c_void> {
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
@@ -206,6 +214,7 @@ pub(super) fn dlsym_required(handle: *mut c_void, name: &str) -> Result<*mut c_v
     Ok(p)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn dlopen_lib(candidates: &[&str]) -> Result<*mut c_void> {
     unsafe extern "C" {
         fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
@@ -230,25 +239,39 @@ pub(super) fn dlopen_lib(candidates: &[&str]) -> Result<*mut c_void> {
     )))
 }
 
+/// Open the NVIDIA driver library. On Linux this is the same search as [`dlopen_lib`].
+#[cfg(target_os = "linux")]
+pub(super) fn dlopen_driver(candidates: &[&str]) -> Result<*mut c_void> {
+    dlopen_lib(candidates)
+}
+
+/// Look up an optional symbol; `None` when the library does not export it.
+#[cfg(target_os = "linux")]
+fn sym_optional(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    }
+    let n = CString::new(name).unwrap();
+    // SAFETY: `handle` is a live dlopen handle and `n` is a NUL-terminated CString that outlives
+    // the call.
+    let p = unsafe { dlsym(handle, n.as_ptr()) };
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+#[cfg(target_os = "windows")]
+use super::cuda_win::sym_optional;
+#[cfg(target_os = "windows")]
+pub(super) use super::cuda_win::{dlopen_driver, dlopen_lib, dlsym_required};
+
 fn dlopen_cuda_stack() -> Result<CudaFns> {
-    const CUDART: &[&str] = &[
-        "libcudart.so.13",
-        "libcudart.so.12",
-        "libcudart.so.11",
-        "libcudart.so",
-        "/opt/cuda/lib64/libcudart.so.13",
-        "/opt/cuda/lib64/libcudart.so",
-        "/usr/local/cuda/lib64/libcudart.so",
-    ];
-    const CUBLAS: &[&str] = &[
-        "libcublas.so.13",
-        "libcublas.so.12",
-        "libcublas.so.11",
-        "libcublas.so",
-        "/opt/cuda/lib64/libcublas.so.13",
-        "/opt/cuda/lib64/libcublas.so",
-        "/usr/local/cuda/lib64/libcublas.so",
-    ];
+    #[cfg(target_os = "linux")]
+    use super::dll_names::{LINUX_CUBLAS as CUBLAS, LINUX_CUDART as CUDART};
+    #[cfg(target_os = "windows")]
+    use super::dll_names::{WINDOWS_CUBLAS as CUBLAS, WINDOWS_CUDART as CUDART};
 
     let handle = dlopen_lib(CUDART)?;
     let cublas_handle = dlopen_lib(CUBLAS).map_err(|e| {
@@ -270,17 +293,13 @@ fn dlopen_cuda_stack() -> Result<CudaFns> {
         }
         macro_rules! opt {
             ($h:expr, $name:expr) => {{
-                unsafe extern "C" {
-                    fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
-                }
-                let n = CString::new($name).unwrap();
-                let p = dlsym($h, n.as_ptr());
-                if p.is_null() {
-                    None
-                } else {
-                    // The target type is the `CudaFns` field the macro result is assigned to.
-                    #[allow(clippy::missing_transmute_annotations)]
-                    Some(std::mem::transmute(p))
+                match sym_optional($h, $name) {
+                    None => None,
+                    Some(p) => {
+                        // The target type is the `CudaFns` field the macro result is assigned to.
+                        #[allow(clippy::missing_transmute_annotations)]
+                        Some(std::mem::transmute(p))
+                    }
                 }
             }};
         }

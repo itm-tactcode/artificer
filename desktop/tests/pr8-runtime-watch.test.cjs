@@ -181,3 +181,20 @@ test("gap 7: an unusable env key uses a distinct line in the same P5/P6 HEALTH h
   const css = fs.readFileSync(path.join(DIST, "runtime-watch.css"), "utf8");
   assert.doesNotMatch(css, /key-unusable|unusable/, "no new CSS for this kind");
 });
+
+test("0.1.4 K1: a key that is set but not allowed gets its own HEALTH hint line, never C8 or C9", () => {
+  const line = "The server on port 8080 needs an API key. Artificer doesn’t send its key to another server unless you allow it (see the README), so Artificer started its own.";
+  assert.equal(W.KEY_NOT_TRUSTED, "The server on port {port} needs an API key. Artificer doesn’t send its key to another server unless you allow it (see the README), so Artificer started its own.");
+  const hint = W.keyedNotice({ kind: "key-not-trusted", port: 8080 });
+  assert.equal(hint, line);
+  assert.notEqual(hint, W.keyedNotice({ kind: "needs-key", port: 8080 }));
+  assert.notEqual(hint, W.keyedNotice({ kind: "key-rejected", port: 8080 }));
+  assert.doesNotMatch(hint, /didn’t accept|didn't accept/);
+  for (const re of [/\bcpu\b/i, /\bcuda\b/i, /\bgpu\b/i, /\bserve\b/i, /zenity/i, /ARTIFICER_/, /--api-key/, /:\d{2,5}\b/]) {
+    assert.doesNotMatch(W.KEY_NOT_TRUSTED, re);
+  }
+  assert.equal(W.keyedNotice({ kind: "key-not-trusted" }), null);
+  assert.equal(W.keyedNotice({ kind: "key-not-trusted", port: 0 }), null);
+  const ready = W.adjustView(S.viewFor("ready", { model: "Qwen3-4B-Q4_K_M", path: QWEN }), "ready", {}, { hint });
+  assert.equal(ready.hint, hint);
+});

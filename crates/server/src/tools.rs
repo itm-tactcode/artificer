@@ -16,8 +16,9 @@ use uuid::Uuid;
 
 use crate::api_types::{FunctionCall, FunctionDef, Tool, ToolCall, ToolChoice, ToolChoiceNamed};
 
-/// Max tools accepted per request (DoS guard).
-pub const MAX_TOOLS: usize = 32;
+/// Max tools accepted per request (DoS guard). The byte budgets below, not this count, are
+/// the real bound on a request: a higher count only helps clients with many small tools.
+pub const MAX_TOOLS: usize = 64;
 /// Max characters for a single tool name.
 pub const MAX_TOOL_NAME_LEN: usize = 64;
 /// Max characters for tool description text.
@@ -25,8 +26,8 @@ pub const MAX_TOOL_DESC_LEN: usize = 4_096;
 /// Max serialized size of a parameters JSON schema.
 pub const MAX_TOOL_PARAMS_CHARS: usize = 16_384;
 /// Max bytes of the tools catalog in one request, measured as the catalog JSON is rendered
-/// into the prompt (pretty printed, with JSON escapes; see [`catalog_bytes`]). A fixed bound, checked in [`validate_tools`]: at the per-tool caps, 32 tools
-/// could reach about 650 KB compact, and deep nesting or escaped characters render far larger
+/// into the prompt (pretty printed, with JSON escapes; see [`catalog_bytes`]). A fixed bound, checked in [`validate_tools`]: at the per-tool caps, 64 tools
+/// could reach about 1.3 MB compact, and deep nesting or escaped characters render far larger
 /// than their compact size. The catalog's bytes also count inside the prompt cap
 /// (`RequestLimits::max_prompt_chars`) together with the messages, and are never trimmed.
 pub const MAX_TOOLS_CATALOG_BYTES: usize = 100_000;
@@ -272,6 +273,66 @@ pub fn request_catalog_bytes(
     }
 }
 
+/// Whether a (trimmed) tool name uses only the allowed characters: ASCII letters and digits,
+/// `_`, `-` and `.`. Look-alike dots (U+2024, U+FF0E) and every other non-ASCII character fail.
+fn name_charset_ok(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Dots are allowed inside a name (`fs.read`, `mcp.server.tool`) but not at either end and not
+/// twice in a row (`.a`, `a.`, `a..b`).
+fn dot_placement_ok(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
+}
+
+/// The spelling two names are compared in for the duplicate check: ASCII lowercase, with `.` read
+/// as `_`. So `a.b`, `a_b` and `A.B` are one name. `-` is left alone (`a-b` and `a_b` differ).
+fn duplicate_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '.' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Refuses a list in which two names are the same after [`duplicate_key`]. The names are the
+/// trimmed spelling, and every name is already known to pass the charset check. The message
+/// echoes names through [`echo_safe`], capped like the other name errors.
+fn check_duplicate_names(tools: &[Tool]) -> Result<(), String> {
+    let mut seen: std::collections::HashMap<String, &str> =
+        std::collections::HashMap::with_capacity(tools.len());
+    for t in tools {
+        let name = t.function.name.trim();
+        match seen.entry(duplicate_key(name)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(name);
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let first = *o.get();
+                return Err(if first == name {
+                    format!("duplicate tool name `{}`", echo_safe(name))
+                } else {
+                    format!(
+                        "tool name `{}` collides with `{}` (names are compared ignoring case, with `.` read as `_`)",
+                        echo_safe(name),
+                        echo_safe(first)
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the tool list: at most [`MAX_TOOLS`] tools; each of type `function` with a name of
+/// 1 to [`MAX_TOOL_NAME_LEN`] bytes (after trimming) made of `[A-Za-z0-9_.-]`, no dot first,
+/// last or doubled; description and schema caps; no two names equal under [`duplicate_key`];
+/// and the catalog within [`MAX_TOOLS_CATALOG_BYTES`].
 pub fn validate_tools(tools: &[Tool]) -> Result<(), String> {
     if tools.len() > MAX_TOOLS {
         return Err(format!("too many tools (max {MAX_TOOLS})"));
@@ -289,12 +350,16 @@ pub fn validate_tools(tools: &[Tool]) -> Result<(), String> {
                 "tool name too long (max {MAX_TOOL_NAME_LEN} chars)"
             ));
         }
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !name_charset_ok(name) {
             return Err(format!(
-                "tool name `{name}` must be alphanumeric/underscore/hyphen"
+                "tool name `{}` must be alphanumeric/underscore/hyphen/dot",
+                echo_safe(name)
+            ));
+        }
+        if !dot_placement_ok(name) {
+            return Err(format!(
+                "tool name `{}` must not start or end with `.` or contain `..`",
+                echo_safe(name)
             ));
         }
         if let Some(desc) = &t.function.description {
@@ -313,7 +378,8 @@ pub fn validate_tools(tools: &[Tool]) -> Result<(), String> {
             }
         }
     }
-    // After the per-tool checks, so every existing per-tool error keeps its message.
+    // After the per-tool checks, so every per-tool error keeps its message.
+    check_duplicate_names(tools)?;
     // Measured as rendered (pretty JSON with escapes), not as compact input.
     if catalog_bytes(tools) > MAX_TOOLS_CATALOG_BYTES {
         return Err(format!(
@@ -482,6 +548,25 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     }
 
     None
+}
+
+/// The part of a finished reply that tool calls may be parsed from, or `None` when the reply
+/// ended while still inside its thinking.
+///
+/// A reply is inside a think block when the prompt opened one (`prompt_opens_think`, as for
+/// templates that end in `<think>`) or the text starts with `<think>` (after leading
+/// whitespace). Then only the text after the FIRST `</think>` counts: a call inside the
+/// thinking is never returned, and a block that never closed has no answer at all, whatever the
+/// finish reason. A later `</think>` or `<think>` in the answer is ordinary text, the same
+/// first-close rule as the summarizer's `summary_from_output`. A reply that neither opened
+/// thinking nor starts with `<think>` is all answer, even if it contains a stray `</think>`.
+pub fn tool_call_span(text: &str, prompt_opens_think: bool) -> Option<&str> {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    if !(prompt_opens_think || text.trim_start().starts_with(OPEN)) {
+        return Some(text);
+    }
+    text.find(CLOSE).map(|i| &text[i + CLOSE.len()..])
 }
 
 /// The names the request declared (`tools`, or the legacy `functions`), for

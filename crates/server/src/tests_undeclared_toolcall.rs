@@ -227,13 +227,14 @@ fn non_stream_message_for_a_declared_call_is_unchanged() {
 }
 
 #[test]
-fn max_tools_is_still_32() {
-    assert_eq!(MAX_TOOLS, 32);
-    let tools: Vec<Tool> = (0..33).map(|i| tool(&format!("t{i}"))).collect();
+fn max_tools_is_64() {
+    assert_eq!(MAX_TOOLS, 64);
+    let tools: Vec<Tool> = (0..65).map(|i| tool(&format!("t{i}"))).collect();
     assert_eq!(
         validate_tools(&tools).unwrap_err(),
-        "too many tools (max 32)"
+        "too many tools (max 64)"
     );
+    assert!(validate_tools(&tools[..64]).is_ok());
     assert!(validate_tools(&tools[..32]).is_ok());
 }
 
@@ -516,29 +517,25 @@ fn tool_names_are_stored_trimmed() {
     assert!(e.contains("alphanumeric"), "{e}");
 }
 
-// With names stored trimmed, " x" and "x" collapse to the same declared
-// name. Duplicates are still accepted (characterize_duplicate_tool_names_accepted) until the
-// backlog's duplicate-name 400 lands; this pins the collision so it stays visible.
+// With names stored trimmed, " x" and "x" collapse to the same declared name. That used to be
+// accepted (both were listed); it is now a 400, so every declared name is unique and a call
+// to it matches exactly one tool.
 #[test]
-fn trimmed_names_that_collide_become_duplicates() {
-    let (list, mode) =
-        resolve_tools(&Some(vec![tool(" x"), tool("x")]), &None, &None, &None).unwrap();
-    assert_eq!(mode, ToolMode::Auto);
-    assert_eq!(
-        declared_names(&list),
-        vec!["x".to_string(), "x".to_string()]
-    );
-    let catalog = tools_system_message(&list, &mode).unwrap().content;
-    assert_eq!(catalog.matches("\"name\": \"x\"").count(), 2, "{catalog}");
-    assert!(parse_declared_tool_calls(&call("x"), &declared_names(&list)).is_some());
-    let (_, mode) = resolve_tools(
+fn trimmed_names_that_collide_are_refused_as_duplicates() {
+    let e = resolve_tools(&Some(vec![tool(" x"), tool("x")]), &None, &None, &None).unwrap_err();
+    assert_eq!(e, "duplicate tool name `x`");
+    let e = resolve_tools(
         &Some(vec![tool(" x"), tool("x")]),
         &Some(named(" x")),
         &None,
         &None,
     )
-    .unwrap();
-    assert_eq!(mode, ToolMode::Named("x".into()));
+    .unwrap_err();
+    assert_eq!(e, "duplicate tool name `x`");
+    // One padded name on its own is still stored trimmed and declared.
+    let (list, _) = resolve_tools(&Some(vec![tool(" x")]), &None, &None, &None).unwrap();
+    assert_eq!(declared_names(&list), vec!["x".to_string()]);
+    assert!(parse_declared_tool_calls(&call("x"), &declared_names(&list)).is_some());
 }
 
 // ── A named tool_choice is enforced ──────────────────────────

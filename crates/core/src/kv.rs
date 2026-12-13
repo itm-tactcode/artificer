@@ -115,6 +115,21 @@ impl KvCache {
         }
     }
 
+    /// Keep only the first `len` positions (no-op when the cache is not longer). Rows past
+    /// `len` stay allocated and are overwritten by later writes. The CUDA device length is
+    /// cut too, for completeness; the runtime reuses prefixes on the CPU only.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(d) = self.device.as_mut() {
+            if len < d.kv.len {
+                d.kv.len = len;
+            }
+        }
+    }
+
     /// Approximate heap bytes for K+V storage.
     pub fn storage_bytes(&self) -> usize {
         match self.elem {

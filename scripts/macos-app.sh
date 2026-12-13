@@ -4,7 +4,7 @@
 # Usage: scripts/macos-app.sh <path/to/artificer-desktop> <out-dir>
 # Writes <out-dir>/Artificer.app and <out-dir>/artificer-<version>-macos-aarch64-desktop.zip. The zip holds
 # Artificer.app (with THIRD-PARTY-NOTICES.md in Contents/Resources, added before signing) and, beside it,
-# THIRD-PARTY-NOTICES.md, LICENSE-APACHE and LICENSE-MIT, byte-identical to the repository files.
+# README.md, THIRD-PARTY-NOTICES.md, LICENSE-APACHE and LICENSE-MIT, byte-identical to the repository files.
 set -euo pipefail
 [ $# -eq 2 ] || { sed -n 2,5p "$0" >&2; exit 2; }
 BIN="$1"; OUT="$2"
@@ -28,7 +28,7 @@ STAGE="$OUT/zip-stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/Artificer.app"
-install -m 0644 "$ROOT/THIRD-PARTY-NOTICES.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" "$STAGE/"
+install -m 0644 "$ROOT/README.md" "$ROOT/THIRD-PARTY-NOTICES.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" "$STAGE/"
 codesign --verify --strict --verbose=2 "$STAGE/Artificer.app"
 ZIP="$OUT/artificer-$VERSION-macos-aarch64-desktop.zip"
 rm -f "$ZIP"

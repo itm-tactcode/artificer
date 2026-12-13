@@ -2,7 +2,8 @@
 //!
 //! These pin what main does TODAY so a later product decision shows up as a deliberate test
 //! edit. Nothing here asks for a behavior change. Tests named `characterize_*` pin a known gap
-//! that waits on a product decision. The cap stays 32 tools, dotted names stay rejected, a reply whose
+//! that waits on a product decision. The cap is 64 tools, dotted names are accepted (but not
+//! first, last or doubled), duplicate names are refused, a reply whose
 //! tool call names an undeclared tool comes back as plain text (the parser alone still
 //! returns any name), the tools catalog's bytes count inside the 200,000-byte prompt cap,
 //! and an unclosed `<tool_call>` keeps the calls parsed before it.
@@ -38,7 +39,7 @@ use crate::RequestLimits;
 
 const TINY: &str = "tiny-vicuna-1b.q4_k_m.gguf";
 const NEMOTRON: &str = "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf";
-const TOO_MANY: &str = "too many tools (max 32)";
+const TOO_MANY: &str = "too many tools (max 64)";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -73,7 +74,24 @@ fn resolve(tools: Vec<Tool>, choice: Option<ToolChoice>) -> Result<(Vec<Tool>, T
 }
 
 fn charset_msg(name: &str) -> String {
-    format!("tool name `{name}` must be alphanumeric/underscore/hyphen")
+    format!(
+        "tool name `{}` must be alphanumeric/underscore/hyphen/dot",
+        echo_safe(name)
+    )
+}
+
+fn dot_msg(name: &str) -> String {
+    format!("tool name `{name}` must not start or end with `.` or contain `..`")
+}
+
+fn dup_msg(name: &str) -> String {
+    format!("duplicate tool name `{name}`")
+}
+
+fn collide_msg(name: &str, first: &str) -> String {
+    format!(
+        "tool name `{name}` collides with `{first}` (names are compared ignoring case, with `.` read as `_`)"
+    )
 }
 
 /// The names `parse_tool_calls` returned, in order (None when it found no call).
@@ -146,7 +164,7 @@ fn tiny_state(test: &str) -> Option<Arc<AppState>> {
 }
 
 /// One Nemotron engine shared by the Nemotron tests (the tests run in parallel; load it once).
-fn nemotron_state(test: &str) -> Option<Arc<AppState>> {
+pub(super) fn nemotron_state(test: &str) -> Option<Arc<AppState>> {
     static STATE: OnceLock<Option<Arc<AppState>>> = OnceLock::new();
     let s = STATE.get_or_init(|| load_state(NEMOTRON)).clone();
     if s.is_none() {
@@ -155,7 +173,7 @@ fn nemotron_state(test: &str) -> Option<Arc<AppState>> {
     s
 }
 
-async fn chat(state: &Arc<AppState>, v: Value) -> (StatusCode, Value, String) {
+pub(super) async fn chat(state: &Arc<AppState>, v: Value) -> (StatusCode, Value, String) {
     let req: ChatCompletionRequest = serde_json::from_value(v).unwrap();
     let resp = routes::chat_completions(State(Arc::clone(state)), Json(req)).await;
     let (code, b) = body_of(resp).await;
@@ -174,16 +192,18 @@ fn tool_json(name: &str) -> Value {
 // ── The tool-count cap (a hard 400, not truncation) ─────────────────
 
 #[test]
-fn tools_count_boundary_32_33() {
-    assert_eq!(MAX_TOOLS, 32);
+fn tools_count_boundary_64_65() {
+    assert_eq!(MAX_TOOLS, 64);
     validate_tools(&tools_n(0)).unwrap();
     validate_tools(&tools_n(1)).unwrap();
     validate_tools(&tools_n(32)).unwrap();
-    assert_eq!(validate_tools(&tools_n(33)).unwrap_err(), TOO_MANY);
-    let (list, mode) = resolve(tools_n(32), None).unwrap();
-    assert_eq!(list.len(), 32);
+    validate_tools(&tools_n(33)).unwrap();
+    validate_tools(&tools_n(64)).unwrap();
+    assert_eq!(validate_tools(&tools_n(65)).unwrap_err(), TOO_MANY);
+    let (list, mode) = resolve(tools_n(64), None).unwrap();
+    assert_eq!(list.len(), 64);
     assert_eq!(mode, ToolMode::Auto);
-    assert_eq!(resolve(tools_n(33), None).unwrap_err(), TOO_MANY);
+    assert_eq!(resolve(tools_n(65), None).unwrap_err(), TOO_MANY);
     // The legacy `functions` list has the same cap.
     let fns = |n: usize| -> Option<Vec<FunctionDef>> {
         Some(
@@ -196,25 +216,55 @@ fn tools_count_boundary_32_33() {
                 .collect(),
         )
     };
-    let (list, _) = resolve_tools(&None, &None, &fns(32), &None).unwrap();
-    assert_eq!(list.len(), 32);
+    let (list, _) = resolve_tools(&None, &None, &fns(64), &None).unwrap();
+    assert_eq!(list.len(), 64);
     assert_eq!(
-        resolve_tools(&None, &None, &fns(33), &None).unwrap_err(),
+        resolve_tools(&None, &None, &fns(65), &None).unwrap_err(),
         TOO_MANY
     );
 }
 
 #[test]
-fn tools_count_characterization_64_128() {
-    for n in [64usize, 128] {
+fn tools_count_characterization_65_128() {
+    for n in [65usize, 128] {
         assert_eq!(validate_tools(&tools_n(n)).unwrap_err(), TOO_MANY, "{n}");
         assert_eq!(resolve(tools_n(n), None).unwrap_err(), TOO_MANY, "{n}");
     }
-    // The count is checked before any name, and `tool_choice: "none"` does not skip it.
-    let bad: Vec<Tool> = (0..33).map(|_| tool("bad name!")).collect();
+    // The count is checked before any name or duplicate, and `tool_choice: "none"` does not
+    // skip it.
+    let bad: Vec<Tool> = (0..65).map(|_| tool("bad name!")).collect();
     assert_eq!(validate_tools(&bad).unwrap_err(), TOO_MANY);
+    let same: Vec<Tool> = (0..65).map(|_| tool("x")).collect();
+    assert_eq!(validate_tools(&same).unwrap_err(), TOO_MANY);
     assert_eq!(
-        resolve(tools_n(33), Some(mode_choice("none"))).unwrap_err(),
+        resolve(tools_n(65), Some(mode_choice("none"))).unwrap_err(),
+        TOO_MANY
+    );
+}
+
+#[test]
+fn sixty_four_dotted_tools_pass_and_a_65th_is_refused() {
+    let dotted =
+        |n: usize| -> Vec<Tool> { (0..n).map(|i| tool(&format!("ns.sub.op_{i}"))).collect() };
+    let (list, mode) = resolve(dotted(64), None).unwrap();
+    assert_eq!((list.len(), mode), (64, ToolMode::Auto));
+    assert_eq!(resolve(dotted(65), None).unwrap_err(), TOO_MANY);
+    // The legacy `functions` list takes the same names and the same cap.
+    let fns = |n: usize| -> Option<Vec<FunctionDef>> {
+        Some(
+            (0..n)
+                .map(|i| FunctionDef {
+                    name: format!("ns.fn_{i}"),
+                    description: None,
+                    parameters: None,
+                })
+                .collect(),
+        )
+    };
+    let (list, _) = resolve_tools(&None, &None, &fns(64), &None).unwrap();
+    assert_eq!(list.len(), 64);
+    assert_eq!(
+        resolve_tools(&None, &None, &fns(65), &None).unwrap_err(),
         TOO_MANY
     );
 }
@@ -223,8 +273,8 @@ fn tools_count_characterization_64_128() {
 
 /// Model-free half: the route turns the resolve error into this exact OpenAI shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn err_response_for_33_tools_is_the_openai_400_shape() {
-    let msg = resolve(tools_n(33), None).unwrap_err();
+async fn err_response_for_65_tools_is_the_openai_400_shape() {
+    let msg = resolve(tools_n(65), None).unwrap_err();
     let (code, b) = body_of(err_response(StatusCode::BAD_REQUEST, msg)).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{b}");
     let j: Value = serde_json::from_str(&b).unwrap();
@@ -236,11 +286,11 @@ async fn err_response_for_33_tools_is_the_openai_400_shape() {
 /// The handler half needs an `AppState`, so an engine: tiny-vicuna (the 400 is decided before
 /// the engine is used; the metrics counter proves no model call started).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handler_33_tools_returns_400_plain_and_overflow() {
-    let Some(state) = tiny_state("handler_33_tools_returns_400_plain_and_overflow") else {
+async fn handler_65_tools_returns_400_plain_and_overflow() {
+    let Some(state) = tiny_state("handler_65_tools_returns_400_plain_and_overflow") else {
         return;
     };
-    let tools: Vec<Value> = (0..33).map(|i| tool_json(&format!("tool_{i}"))).collect();
+    let tools: Vec<Value> = (0..65).map(|i| tool_json(&format!("tool_{i}"))).collect();
     // No overflow field (plain route, after the default-overflow pre-check), then both
     // overflow routes that run on the 2k test model (compress is refused earlier there).
     for overflow in [None, Some("error"), Some("drop")] {
@@ -270,6 +320,10 @@ async fn handler_33_tools_returns_400_plain_and_overflow() {
 
 // ── The catalog is bounded and counts inside the prompt cap ────────────
 
+/// How many `big_tool`s the catalog tests send. 32 of them are about 645 KB. This stays at 32
+/// when `MAX_TOOLS` is 64, because 64 would not fit in the 1 MiB request body limit.
+const BIG_TOOLS: usize = 32;
+
 fn big_tool(i: usize) -> Value {
     // At the per-tool caps: a description of MAX_TOOL_DESC_LEN bytes and a parameters schema
     // a little over 16,000 characters (under MAX_TOOL_PARAMS_CHARS).
@@ -294,7 +348,7 @@ fn big_tool(i: usize) -> Value {
 fn catalog_bytes_bounded_and_counted_in_prompt_cap() {
     let limits = RequestLimits::default();
     assert_eq!(limits.max_prompt_chars, 200_000);
-    let tools: Vec<Value> = (0..MAX_TOOLS).map(big_tool).collect();
+    let tools: Vec<Value> = (0..BIG_TOOLS).map(big_tool).collect();
     let v = json!({
         "messages": [{"role": "user", "content": "hi"}], "overflow": "error", "tools": tools
     });
@@ -334,7 +388,7 @@ fn catalog_bytes_bounded_and_counted_in_prompt_cap() {
 fn prompt_cap_still_counts_messages_and_per_tool_caps_hold() {
     let limits = RequestLimits::default();
     let user = |n: usize| json!([{"role": "user", "content": "a".repeat(n)}]);
-    let tools: Vec<Value> = (0..MAX_TOOLS).map(big_tool).collect();
+    let tools: Vec<Value> = (0..BIG_TOOLS).map(big_tool).collect();
     // Flipped: a message at the cap no longer passes beside a catalog, because the
     // catalog's bytes count in the cap. (A full 32-tool catalog is over the catalog budget, so
     // it fails to resolve and the route refuses it on its own; see
@@ -387,15 +441,99 @@ fn prompt_cap_still_counts_messages_and_per_tool_caps_hold() {
 // ── Name rules ──────────────────────────────────────────────────────
 
 #[test]
-fn dotted_name_rejected() {
-    for name in ["fs.read", "mcp.server.tool"] {
+fn dotted_name_accepted() {
+    for name in [
+        "fs.read",
+        "fs.read_file",
+        "mcp.server.tool",
+        "ns.sub.op",
+        "a.b-c.d",
+        "v1.0",
+        "A.B",
+    ] {
+        validate_tools(&[tool(name)]).unwrap();
+        let (list, mode) = resolve(vec![tool(name)], None).unwrap();
+        assert_eq!(list[0].function.name, name, "stored verbatim");
+        assert_eq!(mode, ToolMode::Auto);
+        let catalog = tools_system_message(&list, &mode).unwrap().content;
+        assert!(
+            catalog.contains(&format!("\"name\": \"{name}\"")),
+            "{catalog}"
+        );
+        // A reply naming the dotted tool exactly is a declared call; any other spelling is not.
+        let text = format!(r#"{{"name":"{name}","arguments":{{}}}}"#);
+        assert!(parse_declared_tool_calls(&text, &declared_names(&list)).is_some());
+        let other = name.replace('.', "_");
+        let text = format!(r#"{{"name":"{other}","arguments":{{}}}}"#);
+        assert!(parse_declared_tool_calls(&text, &declared_names(&list)).is_none());
+    }
+}
+
+#[test]
+fn misplaced_dot_names_are_refused() {
+    for name in [
+        ".a", "a.", "a..b", "a...b", "..a", "a..", ".", "..", ".a.b", "a.b.",
+    ] {
         assert_eq!(
             validate_tools(&[tool(name)]).unwrap_err(),
-            charset_msg(name)
+            dot_msg(name),
+            "{name}"
         );
         assert_eq!(
             resolve(vec![tool(name)], None).unwrap_err(),
-            charset_msg(name)
+            dot_msg(name),
+            "{name}"
+        );
+    }
+    // Surrounding whitespace is trimmed first, so the rule sees the bare name.
+    assert_eq!(
+        resolve(vec![tool(" .a ")], None).unwrap_err(),
+        dot_msg(".a")
+    );
+    // A misplaced dot in any tool of a list refuses the list, with that tool's name.
+    let e = resolve(vec![tool("ok.name"), tool("a..b")], None).unwrap_err();
+    assert_eq!(e, dot_msg("a..b"));
+}
+
+#[test]
+fn look_alike_dots_and_non_ascii_names_are_refused() {
+    for name in [
+        "a\u{2024}b",
+        "a\u{FF0E}b",
+        "a\u{3002}b",
+        "a\u{200B}b",
+        "\u{e9}",
+        "fs.\u{e9}",
+        "\u{65e5}\u{672c}",
+        "a/b",
+        "a b",
+        "a:b",
+    ] {
+        assert_eq!(
+            validate_tools(&[tool(name)]).unwrap_err(),
+            charset_msg(name),
+            "{name:?}"
+        );
+        assert_eq!(
+            resolve(vec![tool(name)], None).unwrap_err(),
+            charset_msg(name),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_and_blank_names_are_refused() {
+    for name in ["", " ", "   ", "\t\n", "\u{a0}", "\u{2003}"] {
+        assert_eq!(
+            validate_tools(&[tool(name)]).unwrap_err(),
+            "tool function.name must not be empty",
+            "{name:?}"
+        );
+        assert_eq!(
+            resolve(vec![tool(name)], None).unwrap_err(),
+            "tool function.name must not be empty",
+            "{name:?}"
         );
     }
 }
@@ -404,11 +542,19 @@ fn dotted_name_rejected() {
 fn dotted_name_characterization_matrix() {
     let long64 = "a".repeat(MAX_TOOL_NAME_LEN);
     let long65 = "a".repeat(MAX_TOOL_NAME_LEN + 1);
-    // Only [A-Za-z0-9_-]{1,64} after a Unicode-whitespace trim is accepted. A dot, a slash, an
-    // inner space, the one-dot leader, the fullwidth dot, a zero-width space and non-ASCII
-    // letters are refused.
+    // Only [A-Za-z0-9_.-]{1,64} after a Unicode-whitespace trim is accepted, and a dot may not
+    // be first, last or doubled. A slash, an inner space, the one-dot leader, the fullwidth
+    // dot, a zero-width space and non-ASCII letters are refused.
     let cases: Vec<(String, bool)> = vec![
-        ("a.b".into(), false),
+        ("a.b".into(), true),
+        ("fs.read_file".into(), true),
+        ("ns.sub.op".into(), true),
+        ("a.b-c.d".into(), true),
+        ("a-.b".into(), true),
+        ("a.-b".into(), true),
+        ("a...b".into(), false),
+        (".".into(), false),
+        ("..".into(), false),
         ("a_b".into(), true),
         ("a-b".into(), true),
         ("a..b".into(), false),
@@ -439,6 +585,12 @@ fn dotted_name_characterization_matrix() {
         let r = validate_tools(&[tool(name)]);
         assert_eq!(r.is_ok(), *ok, "{name:?}: {r:?}");
     }
+    // 64 bytes with dots inside are fine; 65 are not.
+    let dotted64 = format!("{}.{}", "a".repeat(31), "b".repeat(32));
+    assert_eq!(dotted64.len(), MAX_TOOL_NAME_LEN);
+    validate_tools(&[tool(&dotted64)]).unwrap();
+    let e = validate_tools(&[tool(&format!("{dotted64}b"))]).unwrap_err();
+    assert_eq!(e, "tool name too long (max 64 chars)");
     // Messages: empty, too long, and a charset error.
     let e = validate_tools(&[tool("   ")]).unwrap_err();
     assert_eq!(e, "tool function.name must not be empty");
@@ -617,45 +769,261 @@ fn parsed_name_must_be_declared_to_become_a_tool_call() {
 
 #[test]
 fn tool_choice_named_dotted() {
-    // Declared dotted: the tool is refused first.
-    let e = resolve(vec![tool("fs.read")], Some(named("fs.read"))).unwrap_err();
-    assert_eq!(e, charset_msg("fs.read"));
-    // Declared clean, named dotted: no such tool.
-    let e = resolve(vec![tool("fs_read")], Some(named("fs.read"))).unwrap_err();
-    assert_eq!(e, "tool_choice names unknown function `fs.read`");
+    // Declared dotted and named by the same spelling: the named mode holds it.
+    let (_, mode) = resolve(vec![tool("fs.read")], Some(named("fs.read"))).unwrap();
+    assert_eq!(mode, ToolMode::Named("fs.read".into()));
+    // The choice lookup is exact: the underscore spelling, another case or a dotted name that
+    // was not declared is an unknown function (only the duplicate check folds names).
+    for (declared, wanted) in [
+        ("fs.read", "fs_read"),
+        ("fs.read", "FS.read"),
+        ("fs_read", "fs.read"),
+    ] {
+        let e = resolve(vec![tool(declared)], Some(named(wanted))).unwrap_err();
+        assert_eq!(
+            e,
+            format!("tool_choice names unknown function `{wanted}`"),
+            "{declared} / {wanted}"
+        );
+    }
     // The legacy pair behaves the same.
     let fns = Some(vec![FunctionDef {
         name: "fs.read".into(),
         description: None,
         parameters: None,
     }]);
-    let e = resolve_tools(&None, &None, &fns, &Some(json!({"name": "fs.read"}))).unwrap_err();
-    assert_eq!(e, charset_msg("fs.read"));
+    let (_, mode) = resolve_tools(&None, &None, &fns, &Some(json!({"name": "fs.read"}))).unwrap();
+    assert_eq!(mode, ToolMode::Named("fs.read".into()));
+    let e = resolve_tools(&None, &None, &fns, &Some(json!({"name": "fs_read"}))).unwrap_err();
+    assert_eq!(e, "tool_choice names unknown function `fs_read`");
 }
 
 // ── Duplicate names ────────────────────────────────────────────────────
 
-// Pins current behavior (if dots are ever allowed, duplicates could become a
-// 400, exact ones and `a.b` against `a_b`). Today duplicates are accepted and both are listed.
+// Changed (was `characterize_duplicate_tool_names_accepted`, which pinned that duplicates were
+// accepted and both listed). Two tools whose names are the same after a trim, an ASCII
+// lowercase and `.` read as `_` are a 400, and so are exact duplicates.
 #[test]
-fn characterize_duplicate_tool_names_accepted() {
-    let (list, mode) = resolve(vec![tool("x"), tool("x")], None).unwrap();
-    assert_eq!((list.len(), mode), (2, ToolMode::Auto));
-    let catalog = tools_system_message(&list, &ToolMode::Auto)
-        .unwrap()
-        .content;
-    assert_eq!(catalog.matches("\"name\": \"x\"").count(), 2);
-    // A named choice over duplicates is fine.
-    let (_, mode) = resolve(vec![tool("x"), tool("x")], Some(named("x"))).unwrap();
-    assert_eq!(mode, ToolMode::Named("x".into()));
-    // Names that differ only by case, by hyphen / underscore, or by surrounding space.
-    for pair in [("X", "x"), ("a_b", "a-b"), (" x", "x")] {
+fn duplicate_tool_names_are_refused() {
+    // Exact duplicates, plain and dotted, in `tools` and in the legacy `functions` list.
+    for name in ["x", "fs.read"] {
+        let two = vec![tool(name), tool(name)];
+        assert_eq!(validate_tools(&two).unwrap_err(), dup_msg(name));
+        assert_eq!(resolve(two.clone(), None).unwrap_err(), dup_msg(name));
+        // A named choice, or `tool_choice: "none"`, does not skip the check.
+        assert_eq!(
+            resolve(two.clone(), Some(named(name))).unwrap_err(),
+            dup_msg(name)
+        );
+        assert_eq!(
+            resolve(two, Some(mode_choice("none"))).unwrap_err(),
+            dup_msg(name)
+        );
+        let fns = Some(vec![
+            FunctionDef {
+                name: name.into(),
+                description: None,
+                parameters: None,
+            },
+            FunctionDef {
+                name: name.into(),
+                description: None,
+                parameters: None,
+            },
+        ]);
+        let e = resolve_tools(&None, &None, &fns, &Some(json!({"name": name}))).unwrap_err();
+        assert_eq!(e, dup_msg(name));
+    }
+    // A duplicate anywhere in a longer list is found, and names the second one.
+    let mut list = tools_n(10);
+    list.push(tool("ns.op"));
+    list.push(tool("tool_3"));
+    assert_eq!(resolve(list, None).unwrap_err(), dup_msg("tool_3"));
+}
+
+#[test]
+fn names_equal_after_trim_are_duplicates() {
+    for pair in [(" x", "x"), ("x ", " x"), ("\tfs.read\n", "fs.read")] {
+        let list = vec![tool(pair.0), tool(pair.1)];
+        let want = dup_msg(pair.1.trim());
+        // `validate_tools` trims too, so it does not depend on `resolve_tools` having done it.
+        assert_eq!(validate_tools(&list).unwrap_err(), want, "{pair:?}");
+        assert_eq!(resolve(list, None).unwrap_err(), want, "{pair:?}");
+    }
+}
+
+#[test]
+fn dot_and_underscore_spellings_collide() {
+    for (first, second) in [
+        ("a.b", "a_b"),
+        ("a_b", "a.b"),
+        ("ns.sub.op", "ns_sub_op"),
+        ("ns.sub.op", "ns.sub_op"),
+        ("a.b.c", "a_b_c"),
+        ("fs.read", " fs_read "),
+    ] {
+        let list = vec![tool(first), tool(second)];
+        let want = collide_msg(second.trim(), first);
+        assert_eq!(
+            validate_tools(&list).unwrap_err(),
+            want,
+            "{first} / {second}"
+        );
+        assert_eq!(
+            resolve(list.clone(), None).unwrap_err(),
+            want,
+            "{first} / {second}"
+        );
+        // Forcing either spelling does not rescue the request.
+        for forced in [first, second] {
+            let e = resolve(list.clone(), Some(named(forced))).unwrap_err();
+            assert_eq!(e, want, "{forced}");
+        }
+    }
+}
+
+#[test]
+fn case_only_differences_collide() {
+    for (first, second) in [
+        ("X", "x"),
+        ("x", "X"),
+        ("Foo.Bar", "foo.bar"),
+        ("Foo.Bar", "foo_bar"),
+        ("foo_bar", "FOO.BAR"),
+        ("Get-Thing", "get-thing"),
+    ] {
+        let list = vec![tool(first), tool(second)];
+        let want = collide_msg(second, first);
+        assert_eq!(
+            validate_tools(&list).unwrap_err(),
+            want,
+            "{first} / {second}"
+        );
+        assert_eq!(resolve(list, None).unwrap_err(), want, "{first} / {second}");
+    }
+}
+
+#[test]
+fn names_that_stay_distinct_after_the_fold_are_accepted() {
+    // `-` is not folded to `_`, and the fold maps one dot to one underscore.
+    for pair in [
+        ("a_b", "a-b"),
+        ("a.b", "a-b"),
+        ("a.b", "a.bc"),
+        ("ab", "a.b"),
+        ("a_b", "a__b"),
+        ("a.b", "a._b"),
+        ("fs.read", "fs.write"),
+        ("ns.a.b", "ns.a"),
+    ] {
         let r = resolve(vec![tool(pair.0), tool(pair.1)], None);
         assert!(r.is_ok(), "{pair:?}: {r:?}");
+        // Both stay addressable by their own exact name.
+        let (_, mode) = resolve(vec![tool(pair.0), tool(pair.1)], Some(named(pair.1))).unwrap();
+        assert_eq!(mode, ToolMode::Named(pair.1.into()));
     }
-    // The dotted twin of an underscore name is refused, so that pair is not a duplicate today.
-    let e = resolve(vec![tool("a.b"), tool("a_b")], None).unwrap_err();
-    assert_eq!(e, charset_msg("a.b"));
+}
+
+#[test]
+fn duplicate_check_order_against_the_other_rules() {
+    // The count is checked first (see tools_count_characterization_65_128), a per-tool error
+    // before the duplicate check, and the duplicate check before the catalog budget.
+    let mut over = tool("a.b");
+    over.function.description = Some("d".repeat(MAX_TOOL_DESC_LEN + 1));
+    let e = validate_tools(&[tool("a_b"), over]).unwrap_err();
+    assert_eq!(
+        e,
+        format!("tool description too long for `a.b` (max {MAX_TOOL_DESC_LEN})")
+    );
+    let e = validate_tools(&[tool("a.b"), tool("bad name"), tool("a_b")]).unwrap_err();
+    assert_eq!(e, charset_msg("bad name"));
+    let big = |name: &str| Tool {
+        type_: "function".into(),
+        function: FunctionDef {
+            name: name.into(),
+            description: Some("d".repeat(MAX_TOOL_DESC_LEN)),
+            parameters: None,
+        },
+    };
+    let twins: Vec<Tool> = (0..30).map(|_| big("same")).collect();
+    assert!(catalog_bytes(&twins) > MAX_TOOLS_CATALOG_BYTES);
+    assert_eq!(validate_tools(&twins).unwrap_err(), dup_msg("same"));
+    // Unique names with the same payload hit the budget instead.
+    let distinct: Vec<Tool> = (0..30).map(|i| big(&format!("n.{i}"))).collect();
+    assert_eq!(
+        validate_tools(&distinct).unwrap_err(),
+        format!("tools catalog too large (max {MAX_TOOLS_CATALOG_BYTES} bytes)")
+    );
+}
+
+/// Model-free half: the route turns a duplicate-name error into the OpenAI 400 shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn err_response_for_duplicate_tool_names_is_the_openai_400_shape() {
+    for (a, b, want) in [
+        ("x", "x", dup_msg("x")),
+        ("a.b", "a_b", collide_msg("a_b", "a.b")),
+        ("Foo.Bar", "foo.bar", collide_msg("foo.bar", "Foo.Bar")),
+    ] {
+        let msg = resolve(vec![tool(a), tool(b)], None).unwrap_err();
+        let (code, body) = body_of(err_response(StatusCode::BAD_REQUEST, msg)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["error"]["message"], want.as_str(), "{body}");
+        assert_eq!(j["error"]["type"], "invalid_request_error");
+        assert!(j["error"]["code"].is_null(), "{body}");
+    }
+}
+
+/// Handler half (tiny-vicuna): bad names and duplicates are a 400 before any model call, on
+/// every route, with the exact message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_bad_names_and_duplicate_names_return_400() {
+    let Some(state) = tiny_state("handler_bad_names_and_duplicate_names_return_400") else {
+        return;
+    };
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (vec![".a"], dot_msg(".a")),
+        (vec!["a."], dot_msg("a.")),
+        (vec!["a..b"], dot_msg("a..b")),
+        (vec!["a\u{FF0E}b"], charset_msg("a\u{FF0E}b")),
+        (vec!["x", "x"], dup_msg("x")),
+        (vec!["x", " x "], dup_msg("x")),
+        (vec!["a.b", "a_b"], collide_msg("a_b", "a.b")),
+        (
+            vec!["Foo.Bar", "foo.bar"],
+            collide_msg("foo.bar", "Foo.Bar"),
+        ),
+        (
+            vec!["Foo.Bar", "foo_bar"],
+            collide_msg("foo_bar", "Foo.Bar"),
+        ),
+    ];
+    for (names, want) in &cases {
+        let tools: Vec<Value> = names.iter().map(|n| tool_json(n)).collect();
+        for overflow in [None, Some("error"), Some("drop")] {
+            for stream in [false, true] {
+                let mut v = json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 2, "stream": stream, "tools": tools
+                });
+                if let Some(m) = overflow {
+                    v["overflow"] = json!(m);
+                }
+                let (code, j, b) = chat(&state, v).await;
+                assert_eq!(
+                    code,
+                    StatusCode::BAD_REQUEST,
+                    "{names:?}/{overflow:?}/{stream}: {b}"
+                );
+                assert_eq!(j["error"]["message"], want.as_str(), "{names:?}: {b}");
+            }
+        }
+    }
+    assert_eq!(
+        state.metrics.snapshot().requests_started,
+        0,
+        "a model call started"
+    );
 }
 
 // ── Tools off means no tool parsing ────────────────────────────────────
@@ -761,11 +1129,15 @@ async fn rejected_name_with_control_chars_and_quotes_is_json_escaped_in_400() {
     // No leading or trailing whitespace (that would be trimmed away before the check).
     let name = "bad\"na\nme\u{1}\\x<";
     let e = validate_tools(&[tool(name)]).unwrap_err();
-    assert_eq!(e, charset_msg(name), "the Rust message echoes the raw name");
+    assert_eq!(
+        e,
+        charset_msg(name),
+        "the Rust message echoes the name through echo_safe"
+    );
     let (code, b) = body_of(err_response(StatusCode::BAD_REQUEST, e.clone())).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(!b.bytes().any(|c| c < 0x20), "raw control byte in {b:?}");
-    assert!(b.contains(r#"bad\"na\nme\u0001\\x<"#), "{b}");
+    assert!(b.contains(r#"bad\"na\\nme\\u{1}\\x<"#), "{b}");
     let j: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(j["error"]["message"].as_str().unwrap(), e);
     // A too-long name is refused without echoing it.
@@ -840,12 +1212,13 @@ fn name_whitespace_trimmed_for_validation_and_stored_trimmed() {
 
 // ── Nemotron (skip without ARTIFICER_TEST_MODELS) ────────────────────
 //
-// Today these requests are refused at the request gate, so these tests assert the 400 and never
-// generate. The case of more than 32 tools on the model is dropped while the cap stays at 32.
+// The dotted-name request now passes the request gate and generates a couple of tokens, so
+// that test needs the model. The duplicate and misplaced-dot refusals are covered without a
+// model reply by the handler test above (tiny-vicuna).
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nemotron_dotted_tool_names_are_400() {
-    let Some(state) = nemotron_state("nemotron_dotted_tool_names_are_400") else {
+async fn nemotron_dotted_tool_names_are_accepted() {
+    let Some(state) = nemotron_state("nemotron_dotted_tool_names_are_accepted") else {
         return;
     };
     for name in ["fs.read", "mcp.server.tool"] {
@@ -863,13 +1236,9 @@ async fn nemotron_dotted_tool_names_are_400() {
             if let Some(m) = overflow {
                 v["overflow"] = json!(m);
             }
-            let (code, j, b) = chat(&state, v).await;
-            assert_eq!(
-                code,
-                StatusCode::BAD_REQUEST,
-                "{name}/{overflow:?}/{stream}: {b}"
-            );
-            assert_eq!(j["error"]["message"], charset_msg(name).as_str(), "{b}");
+            // Only the request gate is under test; the two generated tokens are not looked at.
+            let (code, _j, b) = chat(&state, v).await;
+            assert_eq!(code, StatusCode::OK, "{name}/{overflow:?}/{stream}: {b}");
         }
     }
 }
@@ -885,14 +1254,14 @@ async fn nemotron_collision_a_dot_b_vs_a_underscore_b_is_400() {
             "max_tokens": 2, "tools": tools, "tool_choice": choice
         })
     };
-    let want_charset = charset_msg("a.b");
-    // Both declared: the dotted one stops the request whichever tool is forced.
+    let want_collision = collide_msg("a_b", "a.b");
+    // Both declared: the collision stops the request whichever tool is forced.
     for forced in ["a.b", "a_b"] {
         let choice = json!({"type": "function", "function": {"name": forced}});
         let both = vec![tool_json("a.b"), tool_json("a_b")];
         let (code, j, b) = chat(&state, ask(both, choice)).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{forced}: {b}");
-        assert_eq!(j["error"]["message"], want_charset.as_str(), "{b}");
+        assert_eq!(j["error"]["message"], want_collision.as_str(), "{b}");
     }
     // Only the underscore one declared: forcing the dotted name is an unknown function.
     let choice = json!({"type": "function", "function": {"name": "a.b"}});

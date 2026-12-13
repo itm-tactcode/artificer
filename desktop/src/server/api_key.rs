@@ -5,16 +5,38 @@
 //! built-in server never gets it (it has no key). The check is a shape check, not proof of who
 //! answers: whatever program answers on that port in that shape would get the key.
 //!
+//! Since 0.1.4 the key is sent only after an explicit opt-in: [`TRUST_ENV`]
+//! ([`trust_from_value`]). Without it the app never offers the key to an existing server on
+//! the reuse address; it reports `key-not-trusted` and starts its own server.
+//!
 //! - Never saved, logged or shown: no `Display`, a redacted `Debug`, no `Serialize`, and no
 //!   error text built from it. Its bytes are zeroed on drop (best effort).
 //! - No comparison happens here; the server compares in constant time (`security.rs` `ct_eq`).
 //! - There is no Options key field (that needs OS keychain storage; deferred).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::sync::OnceLock;
 
 /// The variable the app reads (the same one `artificer serve` reads).
 pub const ENV: &str = "ARTIFICER_API_KEY";
+
+/// The opt-in the app reads before it sends [`ENV`] to a server it did not start. Only the
+/// exact values `1` and `true` turn it on.
+pub const TRUST_ENV: &str = "ARTIFICER_DESKTOP_TRUST_REUSE_KEY";
+
+/// Whether [`TRUST_ENV`] allows sending the key. Strict: the value must be exactly `1` or
+/// `true` (lowercase). Unset, empty, `0`, `false`, `yes`, `TRUE`, a value with spaces and
+/// anything else is off.
+pub fn trust_from_value(raw: Option<&OsStr>) -> bool {
+    matches!(raw.and_then(OsStr::to_str), Some("1" | "true"))
+}
+
+static TRUST_FROM_ENV: OnceLock<bool> = OnceLock::new();
+
+/// [`TRUST_ENV`], read once per app run.
+pub fn trust_from_env() -> bool {
+    *TRUST_FROM_ENV.get_or_init(|| trust_from_value(std::env::var_os(TRUST_ENV).as_deref()))
+}
 
 /// The key from the environment. `usable` is false for a value the client would refuse to put
 /// in a header (not UTF-8, or anything outside visible ASCII); such a key is never sent. A
@@ -104,6 +126,33 @@ mod tests {
         let k = ApiKey::from_value(Some(OsString::from_vec(vec![0x66, 0xff]))).unwrap();
         let mut c = artificer_client::Client::new();
         assert!(!k.apply(&mut c));
+    }
+
+    #[test]
+    fn the_opt_in_is_exactly_1_or_true() {
+        for on in ["1", "true"] {
+            assert!(trust_from_value(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in [
+            "", "0", "false", "yes", "no", "on", "TRUE", "True", "tRuE", " 1", "1 ", " 1 ",
+            " true", "true ", "true\n", "1\n", "11", "01", "+1", "truee", "t", "y", "enabled",
+            "\u{ff11}",
+        ] {
+            assert!(!trust_from_value(Some(OsStr::new(off))), "{off:?}");
+        }
+        assert!(!trust_from_value(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_opt_in_is_off() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!trust_from_value(Some(OsStr::from_bytes(&[0x31, 0xff]))));
+    }
+
+    #[test]
+    fn the_opt_in_variable_name_is_fixed() {
+        assert_eq!(TRUST_ENV, "ARTIFICER_DESKTOP_TRUST_REUSE_KEY");
     }
 
     #[test]

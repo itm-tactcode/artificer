@@ -253,6 +253,10 @@ pub struct Outcome {
     pub prefill_ms: f64,
     /// `finish_reason == "length"` while the model was still thinking.
     pub limit_hit_in_thinking: bool,
+    /// The prompt ended inside an open <think> block (the template opened thinking), so the
+    /// reply starts in thinking. Server-side input to the tool-call span rule; not serialized.
+    #[serde(skip)]
+    pub prompt_opens_think: bool,
     /// Present when `finish_reason == "error"`: `{"message": …, "type": "server_error"}`
     /// (OpenAI error shape, so existing clients surface the message). A refusal with a code
     /// (`context_length_exceeded`) has `type: "invalid_request_error"`, as its non-stream 400.
@@ -294,6 +298,7 @@ impl Outcome {
             thinking_ms: round3(out.thinking.ms.unwrap_or(0.0)),
             prefill_ms: round3(out.timings.prefill_ms),
             limit_hit_in_thinking: out.limit_hit_in_thinking(),
+            prompt_opens_think: out.prompt_opens_think,
             error: None,
         }
     }
@@ -311,6 +316,7 @@ impl Outcome {
             thinking_ms: 0.0,
             prefill_ms: 0.0,
             limit_hit_in_thinking: false,
+            prompt_opens_think: false,
             error: Some(ErrorInfo {
                 message: message.into(),
                 kind: "server_error",

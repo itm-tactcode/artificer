@@ -81,6 +81,7 @@ embed-resource 3.0.12 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows
 embed_plist 1.2.2 desktop:macos-aarch64
 equivalent 1.0.3 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 erased-serde 0.4.11 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
+errno 0.3.14 cli:linux-x86_64,cli:macos-aarch64,desktop:linux-x86_64,desktop:macos-aarch64
 fastrand 2.5.0 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 fdeflate 0.3.7 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 field-offset 0.3.6 desktop:linux-x86_64
@@ -248,6 +249,7 @@ servo_arc 0.4.3 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_6
 sha2 0.10.9 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 sharded-slab 0.1.7 cli:linux-x86_64,cli:macos-aarch64,cli:windows-x86_64
 shlex 2.0.1 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
+signal-hook-registry 1.4.8 cli:linux-x86_64,cli:macos-aarch64,desktop:linux-x86_64,desktop:macos-aarch64
 simd-adler32 0.3.10 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 siphasher 1.0.4 desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64
 slab 0.4.12 cli:linux-x86_64,cli:macos-aarch64,cli:windows-x86_64,desktop:linux-x86_64,desktop:macos-aarch64,desktop:windows-x86_64

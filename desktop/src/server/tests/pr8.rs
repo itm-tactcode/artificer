@@ -1159,3 +1159,206 @@ fn key_l2_ensure_does_not_restore_the_key_if_the_rehandshake_fails() {
     assert!(ext.auth_since(before).is_empty());
     let _ = std::fs::remove_dir_all(d);
 }
+
+// ---- 0.1.4: the key is sent only after the opt-in (ARTIFICER_DESKTOP_TRUST_REUSE_KEY) ----
+// Tests that use `keyed_runtime` / `with_key` run with the opt-in on, so they pin the behaviour
+// that is unchanged once it is on. The tests below pin the default (opt-in off).
+
+fn untrusted_runtime(addr: &str, key: &'static ApiKey) -> (Runtime, Events) {
+    let (events, emit) = recorder();
+    let rt = Runtime::new(
+        addr,
+        real_bind(),
+        fake_serve(Arc::default(), Arc::default()),
+        emit,
+    )
+    .with_untrusted_key(key);
+    (rt, events)
+}
+
+fn not_trusted(port: u16) -> Option<KeyedNotice> {
+    Some(KeyedNotice {
+        kind: "key-not-trusted",
+        port,
+    })
+}
+
+#[test]
+fn k1_default_probe_and_retry_never_send_the_key_to_a_keyed_server() {
+    let ext = Keyed::start(Some("s3cret-key"));
+    let (rt, events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
+    assert_eq!(rt.probe(), None, "launch: not reused, nothing started");
+    // RETRY is another probe.
+    assert_eq!(rt.probe(), None, "retry: still not reused");
+    assert!(ext.head_count() >= 4, "both probes asked, unkeyed");
+    assert!(
+        ext.heads_with_auth().is_empty(),
+        "no Authorization header on the wire: {:?}",
+        ext.heads_with_auth()
+    );
+    {
+        let st = lock(&rt.state);
+        assert!(!st.reuse_key && matches!(st.active, Active::None));
+        assert_eq!(st.keyed, not_trusted(ext.port()));
+    }
+    assert!(!rt.client().has_bearer_token());
+    assert!(kinds(&events).is_empty());
+
+    // The window then starts its own server and shows the notice, once.
+    let (d, p) = gguf_file("k1-probe", b"fake");
+    let found = rt.ensure(&p).unwrap();
+    assert!(found.loaded && !found.reused);
+    assert_eq!(found.notice, not_trusted(ext.port()));
+    let json = serde_json::to_value(&found).unwrap();
+    assert_eq!(json["notice"]["kind"], "key-not-trusted");
+    assert_eq!(json["notice"]["port"], ext.port());
+    let shown = format!("{found:?} {json}");
+    assert!(!shown.contains("s3cret-key"), "{shown}");
+    assert_eq!(rt.ensure(&p).unwrap().notice, None, "once only");
+    assert!(ext.heads_with_auth().is_empty());
+    assert!(
+        !rt.client().has_bearer_token(),
+        "the built-in server never gets it"
+    );
+    assert!(rt.shutdown(EXIT_JOIN));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn k1_default_never_sends_any_kind_of_key_not_a_wrong_one_and_not_an_unusable_one() {
+    for (name, value) in [
+        ("right", "s3cret-key"),
+        ("wrong", "wrong-key-value"),
+        ("unusable", "a b"),
+    ] {
+        let ext = Keyed::start(Some("s3cret-key"));
+        let (rt, _events) = untrusted_runtime(&ext.addr, leak_key(value));
+        assert_eq!(rt.probe(), None, "{name}");
+        let (d, p) = gguf_file("k1-kinds", b"fake");
+        let found = rt.ensure(&p).unwrap();
+        assert_eq!(
+            found.notice,
+            not_trusted(ext.port()),
+            "{name}: neither key-rejected nor key-unusable"
+        );
+        assert!(ext.heads_with_auth().is_empty(), "{name}");
+        let shown = format!("{found:?} {}", serde_json::to_string(&found).unwrap());
+        assert!(!shown.contains(value), "{name}: {shown}");
+        assert!(rt.shutdown(EXIT_JOIN));
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn k1_default_ensure_on_an_active_reused_server_does_not_rehandshake_with_the_key() {
+    // A reused server whose key was dropped goes through `rehandshake_reused` on the next
+    // ensure; with the opt-in off that handshake must not send the key either.
+    let ext = Keyed::start(Some("s3cret-key"));
+    let (rt, _events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
+    {
+        let mut st = lock(&rt.state);
+        st.active = Active::Reused(ext.addr.clone());
+        st.reuse_key = false;
+        st.serial = 1;
+    }
+    let (d, p) = gguf_file("k1-rehandshake", b"fake");
+    let found = rt.ensure(&p).unwrap();
+    assert!(found.reused && !found.loaded);
+    assert_eq!(found.model, None);
+    assert!(ext.head_count() >= 2, "the handshake ran");
+    assert!(ext.heads_with_auth().is_empty());
+    {
+        let st = lock(&rt.state);
+        assert!(!st.reuse_key);
+        assert_eq!(st.keyed, not_trusted(ext.port()));
+    }
+    assert!(!rt.client().has_bearer_token());
+    // Calling it again, and through the client, still sends nothing.
+    let again = rt.rehandshake_reused(&ext.addr);
+    assert!(again.reused && again.model.is_none());
+    let _ = rt.client().loaded_model();
+    assert!(ext.heads_with_auth().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn k1_default_client_never_attaches_the_key_even_if_reuse_key_were_set() {
+    // Defence in depth: `client()` asks the opt-in itself, not only the handshake.
+    let ext = Keyed::start(Some("s3cret-key"));
+    let (rt, _events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
+    {
+        let mut st = lock(&rt.state);
+        st.active = Active::Reused(ext.addr.clone());
+        st.reuse_key = true;
+        st.serial = 1;
+    }
+    let client = rt.client();
+    assert!(!client.has_bearer_token());
+    let err = client.loaded_model().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            artificer_client::ClientError::Status { status: 401, .. }
+        ),
+        "{err}"
+    );
+    assert!(ext.heads_with_auth().is_empty());
+}
+
+#[test]
+fn k1_default_still_reuses_a_server_that_needs_no_key_and_sends_it_nothing() {
+    let ext = Keyed::start(None);
+    let (rt, _events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
+    let found = rt.probe().unwrap();
+    assert!(found.reused && found.notice.is_none());
+    assert_eq!(found.model.as_deref(), Some("fake-model"));
+    assert!(!rt.client().has_bearer_token());
+    assert!(ext.heads_with_auth().is_empty());
+}
+
+#[test]
+fn k1_default_without_a_key_a_keyed_server_is_still_needs_key() {
+    // No key set at all: the notice is the existing "needs-key", not "key-not-trusted".
+    let ext = Keyed::start(Some("s3cret-key"));
+    let (rt, _events) = keyed_runtime(&ext.addr, None);
+    assert_eq!(rt.probe(), None);
+    assert_eq!(
+        lock(&rt.state).keyed,
+        Some(KeyedNotice {
+            kind: "needs-key",
+            port: ext.port()
+        })
+    );
+    assert!(ext.heads_with_auth().is_empty());
+}
+
+#[test]
+fn k1_opted_in_sends_the_key_on_the_reuse_check_and_on_the_rehandshake() {
+    let ext = Keyed::start(Some("s3cret-key"));
+    let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("s3cret-key")));
+    let found = rt.probe().unwrap();
+    assert!(found.reused);
+    assert_eq!(found.model.as_deref(), Some("fake-model"));
+    let authed = ext.heads_with_auth();
+    assert!(!authed.is_empty());
+    assert!(
+        authed.iter().all(|h| h.starts_with("GET /v1/models ")),
+        "the key goes only to /v1/models, after the unkeyed 401: {authed:?}"
+    );
+    assert!(rt.client().has_bearer_token());
+
+    // The key was dropped (a connect error, a failed watchdog tick): ensure re-handshakes and
+    // sends it again.
+    rt.drop_reuse_key();
+    assert!(!rt.client().has_bearer_token());
+    let before = ext.head_count();
+    let (d, p) = gguf_file("k1-optin", b"fake");
+    let found = rt.ensure(&p).unwrap();
+    assert!(found.reused && !found.loaded);
+    assert_eq!(found.model.as_deref(), Some("fake-model"));
+    let again = ext.auth_since(before);
+    assert!(!again.is_empty(), "the opted-in handshake sends the key");
+    assert!(again.iter().all(|h| h.starts_with("GET /v1/models ")));
+    assert!(rt.client().has_bearer_token());
+    let _ = std::fs::remove_dir_all(d);
+}

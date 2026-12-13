@@ -225,9 +225,10 @@ impl TurnEngine for Engine {
             );
             ids
         };
-        let out = self
-            .generate_tokens_cancellable(&ids, cfg, |_| on_token(), is_cancelled)
-            .map_err(|e| e.to_string())?;
+        let out = self.generate_tokens_cancellable(&ids, cfg, |_| on_token(), is_cancelled);
+        // The summary prompt is not part of the chat: the next chat turn starts cold.
+        self.invalidate_prefix_cache();
+        let out = out.map_err(|e| e.to_string())?;
         Ok(SummaryOut {
             text: out.text,
             finish: out.finish_reason,
@@ -850,7 +851,10 @@ pub(super) async fn chat_completions(
             finish_reason: Some(choice_reason),
         }],
         usage: Usage::from_output(&out),
-        timings: Some(timings_json(&out.timings)),
+        timings: Some(timings_json_with_reuse(
+            &out.timings,
+            out.reused_prompt_tokens,
+        )),
         outcome,
         compressed: report.compressed,
         trimmed_messages: report.trimmed_messages,
@@ -963,7 +967,10 @@ fn stream_overflow(
                 let _ = tx.blocking_send(StreamMsg::FinishWith {
                     choice_reason: Some(choice_reason),
                     usage: Some(Usage::from_output(&out)),
-                    timings: Some(timings_json(&out.timings)),
+                    timings: Some(timings_json_with_reuse(
+                        &out.timings,
+                        out.reused_prompt_tokens,
+                    )),
                     outcome,
                     extra: report.extra(),
                 });

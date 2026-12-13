@@ -15,17 +15,28 @@ pub enum PreType {
 }
 
 impl PreType {
-    pub fn from_gguf_pre(pre: Option<&str>) -> Self {
-        match pre.unwrap_or("default") {
+    /// The pre-tokenizer for a GGUF `tokenizer.ggml.pre` value, or `None` when this engine does
+    /// not implement it. A missing key (`None` in) is the classic GPT-2 default, as in llama.cpp.
+    /// Names follow llama.cpp `llama-vocab.cpp` (8642541); `llama-bpe` is its Llama-3 type.
+    /// There is deliberately no fallback for an unknown name: guessing a scheme changes token
+    /// ids with no error (the SmolLM2 case), so callers decide what an unknown name means.
+    pub fn try_from_gguf_pre(pre: Option<&str>) -> Option<Self> {
+        Some(match pre.unwrap_or("default") {
             "default" | "gpt2" | "gpt-2" | "mpt" | "olmo" | "jais" | "trillion"
             | "granite-docling" => Self::Gpt2,
-            "llama3" | "llama-3" | "llama-v3" | "robotrons" | "dbrx" | "smaug" | "pixtral"
-            | "falcon3" | "falcon-h1" | "midm-2.0" | "lfm2" | "jina-v5-nano" | "chatglm-bpe"
-            | "chatglm4" => Self::Llama3,
+            "llama3" | "llama-3" | "llama-v3" | "llama-bpe" | "robotrons" | "dbrx" | "smaug"
+            | "pixtral" | "falcon3" | "falcon-h1" | "midm-2.0" | "lfm2" | "jina-v5-nano"
+            | "chatglm-bpe" | "chatglm4" => Self::Llama3,
             "qwen2" | "stablelm2" | "hunyuan" | "solar-open" | "qwen2vl" => Self::Qwen2,
-            // Unknown → Llama3 is a safe modern default for many gpt2+pre models.
-            _ => Self::Llama3,
-        }
+            _ => return None,
+        })
+    }
+
+    /// Lenient form kept for unit tests of the name table only; unknown names map to
+    /// Llama-3. Production code uses [`Self::try_from_gguf_pre`].
+    #[cfg(test)]
+    pub fn from_gguf_pre(pre: Option<&str>) -> Self {
+        Self::try_from_gguf_pre(pre).unwrap_or(Self::Llama3)
     }
 
     /// Whether whole-word vocab hits should skip BPE merges (Llama-3 / pixtral).
@@ -333,5 +344,76 @@ mod tests {
         let joined: String = p.concat();
         assert_eq!(joined, "12345");
         assert!(p.iter().all(|s| s.len() <= 3));
+    }
+    /// E1: the supported names and their schemes, unchanged from before except `llama-bpe`
+    /// (llama.cpp `LLAMA_VOCAB_PRE_TYPE_LLAMA3`, the old silent fallback's answer).
+    #[test]
+    fn try_from_gguf_pre_known_names() {
+        use PreType::*;
+        let table: &[(&str, PreType)] = &[
+            ("default", Gpt2),
+            ("gpt2", Gpt2),
+            ("gpt-2", Gpt2),
+            ("mpt", Gpt2),
+            ("olmo", Gpt2),
+            ("jais", Gpt2),
+            ("trillion", Gpt2),
+            ("granite-docling", Gpt2),
+            ("llama3", Llama3),
+            ("llama-3", Llama3),
+            ("llama-v3", Llama3),
+            ("llama-bpe", Llama3),
+            ("robotrons", Llama3),
+            ("dbrx", Llama3),
+            ("smaug", Llama3),
+            ("pixtral", Llama3),
+            ("falcon3", Llama3),
+            ("falcon-h1", Llama3),
+            ("midm-2.0", Llama3),
+            ("lfm2", Llama3),
+            ("jina-v5-nano", Llama3),
+            ("chatglm-bpe", Llama3),
+            ("chatglm4", Llama3),
+            ("qwen2", Qwen2),
+            ("stablelm2", Qwen2),
+            ("hunyuan", Qwen2),
+            ("solar-open", Qwen2),
+            ("qwen2vl", Qwen2),
+        ];
+        for (name, want) in table {
+            assert_eq!(
+                PreType::try_from_gguf_pre(Some(name)),
+                Some(*want),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            PreType::try_from_gguf_pre(None),
+            Some(Gpt2),
+            "missing key is GPT-2"
+        );
+    }
+
+    /// E1: no silent guess. These real or plausible names are not implemented.
+    #[test]
+    fn try_from_gguf_pre_refuses_unknown_names() {
+        for name in [
+            "smollm",
+            "smollm2",
+            "qwen35",
+            "",
+            "LLAMA-BPE",
+            "llama-bpe ",
+            " qwen2",
+            "command-r",
+            "deepseek-llm",
+            "falcon",
+            "starcoder",
+            "refact",
+            "\u{0}",
+            "no-such-scheme",
+        ] {
+            assert_eq!(PreType::try_from_gguf_pre(Some(name)), None, "{name:?}");
+        }
     }
 }
