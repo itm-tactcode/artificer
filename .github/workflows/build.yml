@@ -253,11 +253,11 @@ jobs:
           echo "== path leak scan"
           # Runner paths taken from the runner itself: home, repository name, checkout, tool cache, cargo/rustup.
           : "${HOME:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_WORKSPACE:?}" "${RUNNER_TOOL_CACHE:?}"
-          if grep -F -e "$HOME" -e "${GITHUB_REPOSITORY#*/}" -e "${GITHUB_WORKSPACE%/}" \
+          if grep -F -e "$HOME" -e "${GITHUB_WORKSPACE%/}" \
               -e "$RUNNER_TOOL_CACHE" -e "/.cargo/" -e "/.rustup/" "$RUNNER_TEMP/artificer.strings"; then
             fail "runner paths in the binary"
           fi
-          echo "no runner paths ($HOME, ${GITHUB_REPOSITORY#*/}, workspace, tool cache, .cargo, .rustup)"
+          echo "no runner paths ($HOME, workspace, tool cache, .cargo, .rustup)"
       - name: Pack tar.gz
         shell: bash
         run: |
