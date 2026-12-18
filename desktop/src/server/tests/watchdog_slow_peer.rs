@@ -37,7 +37,7 @@ fn drip_listener(drip_for: Duration) -> (String, JoinHandle<()>) {
 }
 
 #[test]
-fn f2_the_watchdog_check_ends_within_twice_its_probe_timeout_against_a_drip() {
+fn the_watchdog_check_ends_within_twice_its_probe_timeout_against_a_drip() {
     let (addr, server) = drip_listener(Duration::from_secs(9));
     let t0 = Instant::now();
     let check = watchdog::check(&addr);
@@ -51,7 +51,7 @@ fn f2_the_watchdog_check_ends_within_twice_its_probe_timeout_against_a_drip() {
 }
 
 #[test]
-fn f2_the_launch_probe_is_not_held_by_a_drip_either() {
+fn the_launch_probe_is_not_held_by_a_drip_either() {
     // `probe` / RETRY / the key handshake all call `Client::health` with PROBE_TIMEOUT.
     let (addr, server) = drip_listener(Duration::from_secs(9));
     let (rt, _events) = {

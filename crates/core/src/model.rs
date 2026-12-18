@@ -724,7 +724,7 @@ pub(crate) mod moe_slice_tests {
     }
 }
 
-/// F2: shared-expert (`qwen2moe`) tensor shape checks, model-free.
+/// Shared-expert (`qwen2moe`) tensor shape checks, model-free.
 #[cfg(test)]
 mod shexp_shape_tests {
     use super::{check_shared_expert_shapes, SharedExpertWeights, WeightTensor};

@@ -686,7 +686,7 @@ fn quick_gelu_is_used_without_use_gelu() {
     assert_ne!(ea, eb);
 }
 
-// N2 (review note on #54): committed preprocessing reference. Pillow 13.0.0 outputs
+// Committed preprocessing reference. Pillow 13.0.0 outputs
 // (Image.resize with BICUBIC and LANCZOS) on a deterministic 13x9 RGB pattern; llama.cpp's
 // resize_pillow ports the same Pillow code. The padded case follows llama.cpp
 // img_tool::resize with PAD_CEIL: fit with the size rounded up, centred, black border.

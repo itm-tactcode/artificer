@@ -6,7 +6,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const S = require("../dist/app-state.js");
 
-test("pr3: the % boxes take whole numbers in range only", () => {
+test("The % boxes take whole numbers in range only", () => {
   assert.deepEqual(S.checkPct("80", S.COMPRESS_AT_PCT), { ok: true, value: 80 });
   assert.deepEqual(S.checkPct(" 50 ", S.COMPRESS_AT_PCT), { ok: true, value: 50 });
   assert.equal(S.checkPct("90", S.COMPRESS_AT_PCT).ok, true);
@@ -17,7 +17,7 @@ test("pr3: the % boxes take whole numbers in range only", () => {
   assert.equal(S.checkPct("31", S.SUMMARY_SIZE_PCT).ok, false);
 });
 
-test("pr3: saved percentages read back in range, else follow the server", () => {
+test("Saved percentages read back in range, else follow the server", () => {
   assert.deepEqual(S.defaultOverflowSettings(), { compress_at: null, summary_size: null });
   assert.deepEqual(S.readOverflowSettings(null), { compress_at: null, summary_size: null });
   assert.deepEqual(S.readOverflowSettings({ compress_at: 70, summary_size: 10 }), { compress_at: 70, summary_size: 10 });
@@ -28,7 +28,7 @@ test("pr3: saved percentages read back in range, else follow the server", () => 
   assert.deepEqual(S.effectivePct({ compress_at: 60 }, { compressAt: 0.75, summaryTarget: 0.1 }), { trigger: 60, summary: 10 });
 });
 
-test("pr3: token counts as the server computes them (A5)", () => {
+test("Token counts as the server computes them", () => {
   assert.equal(S.triggerTokens(80, 8192), 6553);
   assert.equal(S.summaryTokens(20, 8192), 1638);
   assert.equal(S.triggerTokens(80, 2048), 1638);
@@ -45,7 +45,7 @@ test("pr3: token counts as the server computes them (A5)", () => {
   assert.equal(S.compressAllowed(4095), false);
 });
 
-test("pr3: the no-loop rule (A9): a 30% summary at 8k needs Compress at 69% or higher", () => {
+test("The no-loop rule: a 30% summary at 8k needs Compress at 69% or higher", () => {
   assert.equal(S.minTriggerFor(30, 8192), 69);
   assert.equal(S.noLoopOk(69, 30, 8192), true);
   assert.equal(S.noLoopOk(68, 30, 8192), false);
@@ -59,7 +59,7 @@ test("pr3: the no-loop rule (A9): a 30% summary at 8k needs Compress at 69% or h
   assert.equal(S.pairConflict(60, 30, null, "compress"), null);
 });
 
-test("pr3: rule 4 (A9b): on a 2k model Drop at can be 87% at most", () => {
+test("Rule 4: on a 2k model Drop at can be 87% at most", () => {
   assert.equal(S.maxTriggerFor(2048), 87);
   assert.equal(S.maxTriggerFor(8192), 90);
   assert.equal(S.maxTriggerFor(null), 90);
@@ -70,7 +70,7 @@ test("pr3: rule 4 (A9b): on a 2k model Drop at can be 87% at most", () => {
   assert.equal(S.pairConflict(60, 30, 2048, "compress"), null);
 });
 
-test("pr3: the reply cap follows the server's max_reply_tokens, 4,096 when it isn't reported", () => {
+test("The reply cap follows the server's max_reply_tokens, 4,096 when it isn't reported", () => {
   const base = S.defaultSettings();
   assert.equal(S.replyCeiling(undefined), 4096);
   assert.equal(S.replyCeiling(null), 4096);
@@ -89,7 +89,7 @@ test("pr3: the reply cap follows the server's max_reply_tokens, 4,096 when it is
   assert.equal(S.presetHelp(8192, true), "This model (8k, thinking): 512 / 2,048 / 4,096 tokens.");
 });
 
-test("pr3: send limits carry the saved shares, only with a mode the pair fits", () => {
+test("Send limits carry the saved shares, only with a mode the pair fits", () => {
   const info = { nCtx: 8192, maxReply: 4096 };
   assert.deepEqual(S.sendLimits(null, info, "compress"), { max_reply_tokens: 4096 });
   assert.deepEqual(S.sendLimits({ compress_at: 70, summary_size: 10 }, info, "compress"), { compress_at: 0.7, summary_target: 0.1, max_reply_tokens: 4096 });
@@ -99,7 +99,7 @@ test("pr3: send limits carry the saved shares, only with a mode the pair fits", 
   assert.deepEqual(S.sendLimits({ compress_at: 90 }, { nCtx: 2048 }, "drop"), {});
 });
 
-test("pr3: meter numbers and the tick (fk, D1)", () => {
+test("Meter numbers and the tick", () => {
   assert.equal(S.fmtK(0), "0");
   assert.equal(S.fmtK(3180), "3.2k");
   assert.equal(S.fmtK(8192), "8.2k");
@@ -110,7 +110,7 @@ test("pr3: meter numbers and the tick (fk, D1)", () => {
   assert.equal(S.meterTrigger({ compress_at: 0.69 }, { nCtx: 8192, compressAtTokens: 6144 }), 5652);
 });
 
-test("pr3: meter states and their tooltip lines (B1-B8)", () => {
+test("Meter states and their tooltip lines", () => {
   const base = { nCtx: 8192, trigger: 6553, mode: "compress" };
   assert.equal(S.meterView({ used: 10, nCtx: null }), null);
   let v = S.meterView(Object.assign({ used: 3180 }, base));
@@ -147,7 +147,7 @@ test("pr3: meter states and their tooltip lines (B1-B8)", () => {
   assert.equal(v.usedText, "\u2014");
 });
 
-test("pr3: Compress is off below 4,096 tokens: the boundary is 4,095 / 4,096", () => {
+test("Compress is off below 4,096 tokens: the boundary is 4,095 / 4,096", () => {
   assert.equal(S.compressAllowed(4095), false);
   assert.equal(S.compressAllowed(4096), true);
   const both = ["compress", "drop"];
@@ -162,7 +162,7 @@ test("pr3: Compress is off below 4,096 tokens: the boundary is 4,095 / 4,096", (
   assert.equal(S.shownOverflow("drop", "cpu", 2048), "drop");
 });
 
-test("pr3: max_reply_tokens is held to the u32 range before it reaches the bridge (Eng2 F2)", () => {
+test("max_reply_tokens is held to the u32 range before it reaches the bridge", () => {
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 1e12 }, "drop").max_reply_tokens, 4294967295);
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 4294967295 }, "drop").max_reply_tokens, 4294967295);
   assert.equal(S.sendLimits(null, { nCtx: 8192, maxReply: 4294967296 }, "drop").max_reply_tokens, 4294967295);
@@ -173,7 +173,7 @@ test("pr3: max_reply_tokens is held to the u32 range before it reaches the bridg
   assert.equal(S.replyMaxTokens(Object.assign(S.defaultSettings(), { max_tokens: 4000 }), 8192, false, 1e12).value, 4000);
 });
 
-test("pr3: while compressing, 'Compressing.' ends the tooltip and aria text at every width (F3, Lawyer)", () => {
+test("While compressing, 'Compressing.' ends the tooltip and aria text at every width", () => {
   const base = { nCtx: 8192, trigger: 6553, mode: "compress", used: 6400, state: "compressing" };
   for (const narrow of [false, true]) {
     const v = S.meterView(Object.assign({ narrow }, base));
@@ -188,7 +188,7 @@ test("pr3: while compressing, 'Compressing.' ends the tooltip and aria text at e
   assert.ok(!S.meterView(Object.assign({}, base, { state: null })).text.includes("Compressing."));
 });
 
-test("pr3: an unknown token count keeps the visible '\u2014' and says so in the tooltip and aria (F7, Lawyer)", () => {
+test("An unknown token count keeps the visible '\u2014' and says so in the tooltip and aria", () => {
   const m = { nCtx: 8192, trigger: 6553, used: null };
   let v = S.meterView(Object.assign({ mode: "compress" }, m));
   assert.equal(v.text, "Token count not known yet. Compress starts at 6,553 tokens.");

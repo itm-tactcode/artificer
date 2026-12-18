@@ -1,4 +1,4 @@
-//! 0.2 Item T: the small-model compress gate (Q5) on synthetic GGUFs (`gguf::synth`, no model
+//! 0.2: the small-model compress gate on synthetic GGUFs (`gguf::synth`, no model
 //! files, so these run in every CI job). Under 1B parameters the default overflow is drop,
 //! compress is a 400 (request) or a startup error (`--overflow compress`) unless overridden, and
 //! `/health` reports the parameter count, the gate and the chat template source.

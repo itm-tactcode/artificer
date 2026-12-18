@@ -1299,7 +1299,7 @@ async fn nemotron_tool_call_parse_matches_reply_shape() {
     let choice = &j["choices"][0];
     let msg = &choice["message"];
     if let Some(calls) = msg["tool_calls"].as_array() {
-        eprintln!("M4: the reply carried {} tool call(s)", calls.len());
+        eprintln!("the reply carried {} tool call(s)", calls.len());
         // A tool-call reply that stopped at max_tokens reports "length", so the
         // choice reason follows the top-level outcome instead of always being "tool_calls".
         let want = if j["finish_reason"] == "length" { "length" } else { "tool_calls" };
@@ -1313,7 +1313,7 @@ async fn nemotron_tool_call_parse_matches_reply_shape() {
         }
     } else {
         let text = msg["content"].as_str().expect("content or tool_calls");
-        eprintln!("M4: plain text reply, {} bytes", text.len());
+        eprintln!("plain text reply, {} bytes", text.len());
         assert!(
             parse_declared_tool_calls(text, &["get_weather".to_string()]).is_none(),
             "text had a declared call but no tool_calls: {b}"

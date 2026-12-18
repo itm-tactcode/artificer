@@ -67,7 +67,7 @@ pub struct ServerConfig {
     /// path is used (no sibling-file discovery); it is never logged at INFO or reported by any
     /// endpoint. `None`: text only, and the 1 MiB body cap applies to every request.
     pub mmproj_path: Option<PathBuf>,
-    /// Image limits for vision requests (the `--image-*` flags; scope Q4 defaults).
+    /// Image limits for vision requests (the `--image-*` flags).
     pub vision_limits: crate::vision::VisionLimits,
 }
 

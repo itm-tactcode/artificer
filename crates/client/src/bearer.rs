@@ -1,5 +1,5 @@
 //! Optional `Authorization: Bearer` for a server started with `--api-key` / `ARTIFICER_API_KEY`
-//! (0.1.2, desktop key option L2). The token is never printed: `Debug` is redacted, there is no
+//! (0.1.2, desktop key option). The token is never printed: `Debug` is redacted, there is no
 //! `Display`, and the setter's error never echoes it. Only visible ASCII is accepted, so the
 //! value can never break the request head (no CR/LF header injection).
 

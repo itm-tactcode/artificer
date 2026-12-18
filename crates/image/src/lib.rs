@@ -26,11 +26,11 @@
 //!    data** after `IEND` is refused (polyglot files, appended payloads). For a JPEG, only the first image is used:
 //!    the walk finds the `EOI` that ends it (structurally, never by searching for `FF D9`, so an `FF D9` inside an
 //!    EXIF thumbnail or MPF index does not end it early), and every byte after it is discarded without being parsed,
-//!    stored, logged or forwarded (owner decision, 9:51 PM ET Dec 16; this accepts motion photos and MPO). The 8 MiB
+//!    stored, logged or forwarded (this accepts motion photos and MPO). The 8 MiB
 //!    cap applies to the whole upload, before slicing; the pixel limits apply to the decoded first image. The same
 //!    walk refuses JPEG **Extended XMP** APP1 segments and caps the number (`ImageLimits::max_jpeg_metadata_segments`,
 //!    default 64) and bytes (`ImageLimits::max_jpeg_metadata_bytes`, default 1 MiB) of APPn/COM segments of the first
-//!    image, before the decoder sees them (red-team finding V2-01: unbounded Extended XMP made zune-jpeg quadratic in CPU).
+//!    image, before the decoder sees them (unbounded Extended XMP made zune-jpeg quadratic in CPU).
 //! 4. Decode into a buffer reserved with `try_reserve_exact` (allocation failure is [`ImageError::OutOfMemory`],
 //!    not an abort). The decoders are configured with the exact dimensions from step 3 as their own limits, and
 //!    their headers must agree with the walk.
@@ -108,7 +108,7 @@ pub struct ImageLimits {
     /// Most pixels summed over all images of one request ([`decode_request`]).
     pub max_total_pixels_per_request: u64,
     /// Most APPn (APP0-APP15) and COM segments in one JPEG, counted over the first image only. Bounds decoder work on
-    /// metadata, which is ignored anyway (red-team finding V2-01).
+    /// metadata, which is ignored anyway.
     pub max_jpeg_metadata_segments: usize,
     /// Most bytes of APPn and COM segments in one JPEG (marker, length field and payload), first image only.
     pub max_jpeg_metadata_bytes: usize,
@@ -225,7 +225,7 @@ pub enum ImageError {
     #[error("{0} image is truncated")]
     Truncated(&'static str),
     #[error("{0} image has trailing data after its end marker")]
-    // Only PNG raises this: JPEG trailing bytes are discarded (owner decision, 9:51 PM ET Dec 16).
+    // Only PNG raises this: JPEG trailing bytes are discarded.
     TrailingData(&'static str),
     #[error("{format} image is malformed: {reason}")]
     Malformed {

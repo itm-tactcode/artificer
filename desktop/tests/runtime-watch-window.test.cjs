@@ -1,6 +1,6 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.1.2 in the whole window (dist/*.js in a minimal fake DOM, fake Tauri bridge): Option B
-// (P1, P2), the watchdog states (P3, P4) and the keyed-server hint (P5). The fake DOM is a copy
+// 0.1.2 in the whole window (dist/*.js in a minimal fake DOM, fake Tauri bridge): CHANGE while starting,
+// the watchdog states and the keyed-server hint. The fake DOM is a copy
 // of launch-caps.test.cjs's (that file is not changed), plus the HEALTH hint span.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -173,14 +173,14 @@ function boot() {
 const settle = (ms) => new Promise((r) => setTimeout(r, ms || 20));
 const found = (extra) => Object.assign({ endpoint: "127.0.0.1:41873", reused: false, loaded: true, model: "Qwen3-4B-Q4_K_M" }, extra || {});
 
-test("P1/P2 Option B: CHANGE while starting switches files; the superseded start is never shown", async () => {
+test("CHANGE while starting switches files; the superseded start is never shown", async () => {
   const w = boot();
   await settle();
   w.load(QWEN);
   await settle();
   assert.equal(w.ensures.length, 1);
   assert.equal(w.line(), "Starting runtime… Loading Qwen3-4B-Q4_K_M.gguf");
-  assert.equal(w.q(".weights-change").disabled, false, "P1: CHANGE enabled while starting");
+  assert.equal(w.q(".weights-change").disabled, false, "CHANGE enabled while starting");
   assert.equal(w.q(".weights-change").hasAttribute("data-emphasis"), false, "outline, not primary");
   assert.equal(w.q("[data-weights-status]").textContent, "Loading…");
   w.picks.push(LLAMA);
@@ -189,7 +189,7 @@ test("P1/P2 Option B: CHANGE while starting switches files; the superseded start
   assert.equal(w.ensures.length, 2);
   assert.equal(w.ensures[1].path, LLAMA);
   assert.equal(w.line(), "Switching to Llama-3.2-3B-Instruct-Q4_K_M.gguf…");
-  // The new start's own "starting" event keeps the P2 line.
+  // The new start's own "starting" event keeps the switching line.
   w.emit({ kind: "starting", endpoint: "127.0.0.1:41873", reused: false, error: null });
   await settle();
   assert.equal(w.line(), "Switching to Llama-3.2-3B-Instruct-Q4_K_M.gguf…");
@@ -209,7 +209,7 @@ test("P1/P2 Option B: CHANGE while starting switches files; the superseded start
   assert.equal(w.q("[data-health-model]").textContent, "model: Llama-3.2-3B-Instruct-Q4_K_M");
 });
 
-test("P3 watchdog mid-chat: stopped responding shows the card at the end of the transcript; RETRY reloads", async () => {
+test("Watchdog mid-chat: stopped responding shows the card at the end of the transcript; RETRY reloads", async () => {
   const w = boot();
   await settle();
   w.load(QWEN);
@@ -241,7 +241,7 @@ test("P3 watchdog mid-chat: stopped responding shows the card at the end of the 
   assert.equal(block.classList.contains("retry-card"), false);
 });
 
-test("P4 watchdog: exited in an empty transcript is state 4 in place", async () => {
+test("Watchdog: exited in an empty transcript is state 4 in place", async () => {
   const w = boot();
   await settle();
   w.load(QWEN);
@@ -259,7 +259,7 @@ test("P4 watchdog: exited in an empty transcript is state 4 in place", async () 
   assert.equal(w.q("[data-empty-retry]").hidden, false);
 });
 
-test("P5 keyed server: the HEALTH hint shows once the own server is up, until the next load", async () => {
+test("Keyed server: the HEALTH hint shows once the own server is up, until the next load", async () => {
   const w = boot();
   await settle();
   const hint = w.q("[data-health-hint]");
@@ -278,7 +278,7 @@ test("P5 keyed server: the HEALTH hint shows once the own server is up, until th
   assert.equal(hint.hidden, true, "shown once");
 });
 
-test("P5: if the own server fails to start, only the normal start-failure line shows", async () => {
+test("If the own server fails to start, only the normal start-failure line shows", async () => {
   const w = boot();
   await settle();
   w.load(QWEN);
@@ -289,7 +289,7 @@ test("P5: if the own server fails to start, only the normal start-failure line s
   assert.equal(w.q("[data-health-hint]").hidden, true);
 });
 
-test("gap 7: an unusable env key uses the same HEALTH hint slot as P5/P6, with its own line, never C9", async () => {
+test("An unusable env key uses the same HEALTH hint slot as the keyed-server hint, with its own line", async () => {
   const w = boot();
   await settle();
   const hint = w.q("[data-health-hint]");
@@ -309,7 +309,7 @@ test("gap 7: an unusable env key uses the same HEALTH hint slot as P5/P6, with i
   assert.ok(ipc.indexOf(unusableKey) === -1, "key value must not appear in the IPC payload: " + ipc);
 });
 
-test("0.1.4 K1: a key that is set but not allowed uses the same HEALTH hint slot with its own line", async () => {
+test("0.1.4: a key that is set but not allowed uses the same HEALTH hint slot with its own line", async () => {
   const w = boot();
   await settle();
   const hint = w.q("[data-health-hint]");

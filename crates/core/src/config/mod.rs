@@ -440,7 +440,7 @@ pub struct ContextBudgetReport {
     pub capped: bool,
 }
 
-/// Refuse any RoPE scaling other than plain RoPE (F3 guard). `apply_rope` /
+/// Refuse any RoPE scaling other than plain RoPE. `apply_rope` /
 /// `apply_rope_neox` have no `freq_scale`, YaRN, LongRoPE or attention-factor handling, so a
 /// scaled model would load and run but be silently wrong at every position.
 ///
@@ -503,7 +503,7 @@ pub(crate) fn check_plain_rope(meta: &gguf::Metadata, p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse per-dimension RoPE frequency factors (F3 guard, companion to [`check_plain_rope`]).
+/// Refuse per-dimension RoPE frequency factors (companion to [`check_plain_rope`]).
 /// llama.cpp passes a `rope_freqs.weight` tensor (llama3-style scaling) — or Phi-3 LongRoPE's
 /// `rope_factors_long/short.weight` — to `ggml_rope_ext` as per-dimension freq divisors. Our
 /// RoPE ignores them, so such a model would load and be silently wrong at every position.
@@ -982,7 +982,7 @@ mod moe_gate_tests {
     }
 }
 
-/// F2: Qwen1.5-MoE (`qwen2moe`) config parsing, model-free (synthetic metadata / in-memory GGUF).
+/// Qwen1.5-MoE (`qwen2moe`) config parsing, model-free (synthetic metadata / in-memory GGUF).
 #[cfg(test)]
 mod qwen2moe_config_tests {
     use super::{

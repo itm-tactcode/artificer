@@ -1,4 +1,4 @@
-//! 0.1.2: Option B (I), the watchdog (J) and key L2 with the keyed-server notice (L).
+//! 0.1.2: CHANGE while starting, the watchdog and the key with the keyed-server notice.
 //! New tests only; they reuse the helpers of `server::tests`.
 
 use super::*;
@@ -60,12 +60,12 @@ fn slow_first(load: Duration, block_until_shutdown: usize) -> SlowFirst {
 }
 
 #[test]
-fn option_b_a_change_mid_start_supersedes_it_and_exactly_one_server_runs_the_new_file() {
+fn change_mid_start_supersedes_it_and_exactly_one_server_runs_the_new_file() {
     let (events, emit) = recorder();
     let f = slow_first(Duration::from_millis(400), 1);
     let rt = Runtime::new(unused_addr(), real_bind(), Arc::clone(&f.serve), emit);
-    let (d1, p1) = gguf_file("optb-first", b"fake");
-    let (d2, p2) = gguf_file("optb-second", b"fake");
+    let (d1, p1) = gguf_file("midstart-first", b"fake");
+    let (d2, p2) = gguf_file("midstart-second", b"fake");
     std::thread::scope(|s| {
         let first = s.spawn(|| rt.ensure(&p1));
         assert!(wait_for(|| f.calls.load(Ordering::SeqCst) == 1));
@@ -91,13 +91,13 @@ fn option_b_a_change_mid_start_supersedes_it_and_exactly_one_server_runs_the_new
 }
 
 #[test]
-fn option_b_quick_changes_end_on_the_last_file() {
+fn quick_changes_during_start_end_on_the_last_file() {
     let (_events, emit) = recorder();
     let f = slow_first(Duration::from_millis(50), 2);
     let rt = Runtime::new(unused_addr(), real_bind(), Arc::clone(&f.serve), emit);
-    let (d1, p1) = gguf_file("optb-q1", b"fake");
-    let (d2, p2) = gguf_file("optb-q2", b"fake");
-    let (d3, p3) = gguf_file("optb-q3", b"fake");
+    let (d1, p1) = gguf_file("midstart-q1", b"fake");
+    let (d2, p2) = gguf_file("midstart-q2", b"fake");
+    let (d3, p3) = gguf_file("midstart-q3", b"fake");
     std::thread::scope(|s| {
         let a = s.spawn(|| rt.ensure(&p1));
         assert!(wait_for(|| f.calls.load(Ordering::SeqCst) == 1));
@@ -118,14 +118,14 @@ fn option_b_quick_changes_end_on_the_last_file() {
 }
 
 #[test]
-fn option_b_a_load_that_outlasts_the_limit_is_never_doubled() {
+fn a_load_that_outlasts_the_limit_is_never_doubled() {
     let (_events, emit) = recorder();
     // The first "load" outlasts the (shortened) ready limit plus the exit join (3 s).
     let f = slow_first(Duration::from_millis(4500), 1);
     let rt = Runtime::new(unused_addr(), real_bind(), Arc::clone(&f.serve), emit)
         .with_ready_limit(Duration::from_millis(300));
-    let (d1, p1) = gguf_file("optb-long1", b"fake");
-    let (d2, p2) = gguf_file("optb-long2", b"fake");
+    let (d1, p1) = gguf_file("midstart-long1", b"fake");
+    let (d2, p2) = gguf_file("midstart-long2", b"fake");
     std::thread::scope(|s| {
         let first = s.spawn(|| rt.ensure(&p1));
         assert!(wait_for(|| f.calls.load(Ordering::SeqCst) == 1));
@@ -203,7 +203,7 @@ fn watchdog_a_silent_built_in_server_is_unresponsive_then_retry_starts_a_new_one
     assert_eq!(ev.window_s, Some(30));
     assert_eq!(ev.endpoint.as_deref(), Some(first.endpoint.as_str()));
     assert!(!ev.reused);
-    // Host:port only, never credentials (C3).
+    // Host:port only, never credentials.
     let json = serde_json::to_string(&ev).unwrap();
     assert!(!json.contains('@') && !json.contains("http"), "{json}");
     // Given up on: no longer handed out, and the built-in thread was stopped.
@@ -381,12 +381,12 @@ fn keyed_runtime(addr: &str, key: Option<&'static ApiKey>) -> (Runtime, Events) 
 }
 
 #[test]
-fn key_l2_no_key_a_keyed_server_is_not_reused_and_the_notice_comes_once_the_own_server_is_up() {
+fn keyed_no_key_a_keyed_server_is_not_reused_and_the_notice_comes_once_the_own_server_is_up() {
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, events) = keyed_runtime(&ext.addr, None);
     assert_eq!(rt.probe(), None, "launch: not reused, nothing started");
     assert!(kinds(&events).is_empty());
-    let (d, p) = gguf_file("l2-nokey", b"fake");
+    let (d, p) = gguf_file("key-nokey", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.loaded && !found.reused);
     assert_eq!(
@@ -408,11 +408,11 @@ fn key_l2_no_key_a_keyed_server_is_not_reused_and_the_notice_comes_once_the_own_
 }
 
 #[test]
-fn key_l2_wrong_key_is_key_rejected_and_the_key_is_never_in_any_text() {
+fn keyed_wrong_key_is_key_rejected_and_the_key_is_never_in_any_text() {
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("wrong-key-value")));
     assert_eq!(rt.probe(), None);
-    let (d, p) = gguf_file("l2-wrong", b"fake");
+    let (d, p) = gguf_file("key-wrong", b"fake");
     let found = rt.ensure(&p).unwrap();
     let notice = found.notice.clone().unwrap();
     assert_eq!(notice.kind, "key-rejected");
@@ -427,7 +427,7 @@ fn key_l2_wrong_key_is_key_rejected_and_the_key_is_never_in_any_text() {
 }
 
 #[test]
-fn key_l2_right_key_reuses_the_keyed_server_and_every_client_call_sends_it() {
+fn keyed_right_key_reuses_the_keyed_server_and_every_client_call_sends_it() {
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("s3cret-key")));
     let found = rt.probe().unwrap();
@@ -455,7 +455,7 @@ fn key_l2_right_key_reuses_the_keyed_server_and_every_client_call_sends_it() {
 }
 
 #[test]
-fn key_l2_a_key_less_server_never_sees_the_key_and_the_built_in_one_never_gets_it() {
+fn keyed_a_key_less_server_never_sees_the_key_and_the_built_in_one_never_gets_it() {
     let ext = Keyed::start(None);
     let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("s3cret-key")));
     assert!(rt.probe().unwrap().reused);
@@ -464,7 +464,7 @@ fn key_l2_a_key_less_server_never_sees_the_key_and_the_built_in_one_never_gets_i
     drop(ext);
     // No reuse server: the built-in one; its client has no key either.
     let (rt, _events) = keyed_runtime(&unused_addr(), Some(leak_key("s3cret-key")));
-    let (d, p) = gguf_file("l2-builtin", b"fake");
+    let (d, p) = gguf_file("key-builtin", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert_eq!(found.notice, None);
     assert!(!rt.client().has_bearer_token());
@@ -473,7 +473,7 @@ fn key_l2_a_key_less_server_never_sees_the_key_and_the_built_in_one_never_gets_i
 }
 
 #[test]
-fn key_l2_if_the_own_server_fails_to_start_there_is_no_notice_only_the_start_failure() {
+fn keyed_if_the_own_server_fails_to_start_there_is_no_notice_only_the_start_failure() {
     let ext = Keyed::start(Some("s3cret-key"));
     let held = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port();
@@ -484,7 +484,7 @@ fn key_l2_if_the_own_server_fails_to_start_there_is_no_notice_only_the_start_fai
         fake_serve(Arc::default(), Arc::default()),
         emit,
     );
-    let (d, p) = gguf_file("l2-startfail", b"fake");
+    let (d, p) = gguf_file("key-startfail", b"fake");
     let err = rt.ensure(&p).unwrap_err();
     assert!(err.starts_with(RUNTIME_FAILED), "{err}");
     assert!(
@@ -505,14 +505,14 @@ fn reuse_port_is_the_detected_port() {
 }
 
 #[test]
-fn key_l2_an_unusable_env_key_is_never_sent_and_is_reported_as_key_unusable() {
-    // Gap 7: spaces / non-ASCII are never put in a header. The notice is
-    // key-unusable, not C9 (the key was never sent, so the server did not reject it).
+fn keyed_an_unusable_env_key_is_never_sent_and_is_reported_as_key_unusable() {
+    // Spaces / non-ASCII are never put in a header. The notice is
+    // key-unusable, not key-rejected (the key was never sent, so the server did not reject it).
     let unusable = "a b";
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, events) = keyed_runtime(&ext.addr, Some(leak_key(unusable)));
     assert_eq!(rt.probe(), None);
-    let (d, p) = gguf_file("l2-unusable", b"fake");
+    let (d, p) = gguf_file("key-unusable", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.loaded && !found.reused);
     assert_eq!(
@@ -532,7 +532,7 @@ fn key_l2_an_unusable_env_key_is_never_sent_and_is_reported_as_key_unusable() {
     assert!(!shown.contains("key-rejected"), "{shown}");
     assert!(
         !shown.contains("didn't accept") && !shown.contains("didn’t accept"),
-        "C9 must not appear for an unusable key: {shown}"
+        "the rejected-key notice must not appear for an unusable key: {shown}"
     );
     assert!(!shown.contains(unusable), "{shown}");
     assert!(rt.shutdown(EXIT_JOIN));
@@ -540,7 +540,7 @@ fn key_l2_an_unusable_env_key_is_never_sent_and_is_reported_as_key_unusable() {
 }
 
 #[test]
-fn key_l2_a_401_mid_session_does_not_receive_the_key_after_the_first_refused_connect() {
+fn keyed_a_401_mid_session_does_not_receive_the_key_after_the_first_refused_connect() {
     // After a keyed reuse, one refused connect drops reuse_key (before the two-refuse
     // "exited" verdict). A mid-session 401 from whatever then answers is unkeyed.
     let ext = Keyed::start(Some("s3cret-key"));
@@ -593,7 +593,7 @@ fn key_l2_a_401_mid_session_does_not_receive_the_key_after_the_first_refused_con
 }
 
 #[test]
-fn key_l2_a_health_that_is_not_artificer_never_receives_the_key() {
+fn keyed_a_health_that_is_not_artificer_never_receives_the_key() {
     // /health with status ok but no Artificer `backend` object: reuse_check must not
     // send the key, even though /v1/models would 401 and look like a keyed server.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -638,7 +638,7 @@ fn key_l2_a_health_that_is_not_artificer_never_receives_the_key() {
     });
     let (rt, events) = keyed_runtime(&addr, Some(leak_key("s3cret-key")));
     assert_eq!(rt.probe(), None);
-    let (d, p) = gguf_file("l2-not-artificer", b"fake");
+    let (d, p) = gguf_file("key-not-artificer", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.loaded && !found.reused);
     assert_eq!(found.notice, None);
@@ -659,7 +659,7 @@ fn key_l2_a_health_that_is_not_artificer_never_receives_the_key() {
 }
 
 #[test]
-fn key_l2_a_stand_in_with_no_refused_connect_does_not_keep_receiving_the_key() {
+fn keyed_a_stand_in_with_no_refused_connect_does_not_keep_receiving_the_key() {
     // The original keyed server is replaced in place: same listener, /health becomes
     // status-ok with no Artificer `backend`. The watchdog still sees Check::Ok, but
     // the identity change drops the key; it is not sent to the stand-in.
@@ -707,10 +707,10 @@ fn key_l2_a_stand_in_with_no_refused_connect_does_not_keep_receiving_the_key() {
 }
 
 #[test]
-fn key_l2_refused_then_back_requires_the_l2_handshake_before_the_key_is_sent() {
+fn keyed_refused_then_back_requires_the_reuse_handshake_before_the_key_is_sent() {
     // After a refuse drops the key, the original Artificer-shaped server coming back
     // is not enough: a watchdog Check::Ok must not restore it. Only probe/ensure
-    // (the L2 handshake) may send the key again.
+    // (the reuse handshake) may send the key again.
     let ext = Keyed::start(Some("s3cret-key"));
     let addr = ext.addr.clone();
     let (rt, _events) = keyed_runtime(&addr, Some(leak_key("s3cret-key")));
@@ -769,8 +769,8 @@ fn key_l2_refused_then_back_requires_the_l2_handshake_before_the_key_is_sent() {
 }
 
 #[test]
-fn xread_two_ensures_during_a_stuck_stop_start_a_second_server_beside_the_hung_one() {
-    // probe: two ensures while a hung server is being stopped must not start
+fn two_ensures_during_a_stuck_stop_start_a_second_server_beside_the_hung_one() {
+    // Probe: two ensures while a hung server is being stopped must not start
     // a second built-in server. After the fix, both callers get state 4 and peak == 1.
     let (_events, emit) = recorder();
     let release = Arc::new(AtomicBool::new(false));
@@ -810,9 +810,9 @@ fn xread_two_ensures_during_a_stuck_stop_start_a_second_server_beside_the_hung_o
         res
     });
     let rt = Runtime::new(unused_addr(), real_bind(), serve, emit);
-    let (d1, p1) = gguf_file("xr1", b"fake");
-    let (d2, p2) = gguf_file("xr2", b"fake");
-    let (d3, p3) = gguf_file("xr3", b"fake");
+    let (d1, p1) = gguf_file("stuck-stop-1", b"fake");
+    let (d2, p2) = gguf_file("stuck-stop-2", b"fake");
+    let (d3, p3) = gguf_file("stuck-stop-3", b"fake");
     rt.ensure(&p1).unwrap();
     let target = rt.watch_target().unwrap();
     // Watchdog gives up on the hung built-in server: dead, stop() waits 3 s and fails, it is put back.
@@ -938,8 +938,8 @@ fn ensure_during_shutdown_never_starts_a_second_server() {
         res
     });
     let rt = Runtime::new(unused_addr(), real_bind(), serve, emit);
-    let (d1, p1) = gguf_file("n1-a", b"fake");
-    let (d2, p2) = gguf_file("n1-b", b"fake");
+    let (d1, p1) = gguf_file("shutdown-race-a", b"fake");
+    let (d2, p2) = gguf_file("shutdown-race-b", b"fake");
     rt.ensure(&p1).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(running.load(Ordering::SeqCst), 1);
@@ -1065,9 +1065,9 @@ fn reap_of_a_hung_start_does_not_start_a_second_server() {
 }
 
 #[test]
-fn key_l2_a_transient_failed_check_is_restored_by_ensure_after_a_new_handshake() {
-    // N-A: a Silent check drops the key; a later Check::Ok does not put it back.
-    // The next ensure must re-run the L2 handshake and only then send the key.
+fn keyed_a_transient_failed_check_is_restored_by_ensure_after_a_new_handshake() {
+    // A Silent check drops the key; a later Check::Ok does not put it back.
+    // The next ensure must re-run the reuse handshake and only then send the key.
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("s3cret-key")));
     assert!(rt.probe().unwrap().reused);
@@ -1118,7 +1118,7 @@ fn key_l2_a_transient_failed_check_is_restored_by_ensure_after_a_new_handshake()
 }
 
 #[test]
-fn key_l2_ensure_does_not_restore_the_key_if_the_rehandshake_fails() {
+fn keyed_ensure_does_not_restore_the_key_if_the_rehandshake_fails() {
     // After the drop, /health is no longer Artificer-shaped: reuse_check fails,
     // reuse_key stays false, and the key is never sent.
     let ext = Keyed::start(Some("s3cret-key"));
@@ -1184,7 +1184,7 @@ fn not_trusted(port: u16) -> Option<KeyedNotice> {
 }
 
 #[test]
-fn k1_default_probe_and_retry_never_send_the_key_to_a_keyed_server() {
+fn key_opt_in_default_probe_and_retry_never_send_the_key_to_a_keyed_server() {
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
     assert_eq!(rt.probe(), None, "launch: not reused, nothing started");
@@ -1205,7 +1205,7 @@ fn k1_default_probe_and_retry_never_send_the_key_to_a_keyed_server() {
     assert!(kinds(&events).is_empty());
 
     // The window then starts its own server and shows the notice, once.
-    let (d, p) = gguf_file("k1-probe", b"fake");
+    let (d, p) = gguf_file("optin-probe", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.loaded && !found.reused);
     assert_eq!(found.notice, not_trusted(ext.port()));
@@ -1225,7 +1225,7 @@ fn k1_default_probe_and_retry_never_send_the_key_to_a_keyed_server() {
 }
 
 #[test]
-fn k1_default_never_sends_any_kind_of_key_not_a_wrong_one_and_not_an_unusable_one() {
+fn key_opt_in_default_never_sends_any_kind_of_key_not_a_wrong_one_and_not_an_unusable_one() {
     for (name, value) in [
         ("right", "s3cret-key"),
         ("wrong", "wrong-key-value"),
@@ -1234,7 +1234,7 @@ fn k1_default_never_sends_any_kind_of_key_not_a_wrong_one_and_not_an_unusable_on
         let ext = Keyed::start(Some("s3cret-key"));
         let (rt, _events) = untrusted_runtime(&ext.addr, leak_key(value));
         assert_eq!(rt.probe(), None, "{name}");
-        let (d, p) = gguf_file("k1-kinds", b"fake");
+        let (d, p) = gguf_file("optin-kinds", b"fake");
         let found = rt.ensure(&p).unwrap();
         assert_eq!(
             found.notice,
@@ -1250,7 +1250,7 @@ fn k1_default_never_sends_any_kind_of_key_not_a_wrong_one_and_not_an_unusable_on
 }
 
 #[test]
-fn k1_default_ensure_on_an_active_reused_server_does_not_rehandshake_with_the_key() {
+fn key_opt_in_default_ensure_on_an_active_reused_server_does_not_rehandshake_with_the_key() {
     // A reused server whose key was dropped goes through `rehandshake_reused` on the next
     // ensure; with the opt-in off that handshake must not send the key either.
     let ext = Keyed::start(Some("s3cret-key"));
@@ -1261,7 +1261,7 @@ fn k1_default_ensure_on_an_active_reused_server_does_not_rehandshake_with_the_ke
         st.reuse_key = false;
         st.serial = 1;
     }
-    let (d, p) = gguf_file("k1-rehandshake", b"fake");
+    let (d, p) = gguf_file("optin-rehandshake", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.reused && !found.loaded);
     assert_eq!(found.model, None);
@@ -1282,7 +1282,7 @@ fn k1_default_ensure_on_an_active_reused_server_does_not_rehandshake_with_the_ke
 }
 
 #[test]
-fn k1_default_client_never_attaches_the_key_even_if_reuse_key_were_set() {
+fn key_opt_in_default_client_never_attaches_the_key_even_if_reuse_key_were_set() {
     // Defence in depth: `client()` asks the opt-in itself, not only the handshake.
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
@@ -1306,7 +1306,7 @@ fn k1_default_client_never_attaches_the_key_even_if_reuse_key_were_set() {
 }
 
 #[test]
-fn k1_default_still_reuses_a_server_that_needs_no_key_and_sends_it_nothing() {
+fn key_opt_in_default_still_reuses_a_server_that_needs_no_key_and_sends_it_nothing() {
     let ext = Keyed::start(None);
     let (rt, _events) = untrusted_runtime(&ext.addr, leak_key("s3cret-key"));
     let found = rt.probe().unwrap();
@@ -1317,7 +1317,7 @@ fn k1_default_still_reuses_a_server_that_needs_no_key_and_sends_it_nothing() {
 }
 
 #[test]
-fn k1_default_without_a_key_a_keyed_server_is_still_needs_key() {
+fn key_opt_in_default_without_a_key_a_keyed_server_is_still_needs_key() {
     // No key set at all: the notice is the existing "needs-key", not "key-not-trusted".
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = keyed_runtime(&ext.addr, None);
@@ -1333,7 +1333,7 @@ fn k1_default_without_a_key_a_keyed_server_is_still_needs_key() {
 }
 
 #[test]
-fn k1_opted_in_sends_the_key_on_the_reuse_check_and_on_the_rehandshake() {
+fn key_opt_in_enabled_sends_the_key_on_the_reuse_check_and_on_the_rehandshake() {
     let ext = Keyed::start(Some("s3cret-key"));
     let (rt, _events) = keyed_runtime(&ext.addr, Some(leak_key("s3cret-key")));
     let found = rt.probe().unwrap();
@@ -1352,7 +1352,7 @@ fn k1_opted_in_sends_the_key_on_the_reuse_check_and_on_the_rehandshake() {
     rt.drop_reuse_key();
     assert!(!rt.client().has_bearer_token());
     let before = ext.head_count();
-    let (d, p) = gguf_file("k1-optin", b"fake");
+    let (d, p) = gguf_file("optin-enabled", b"fake");
     let found = rt.ensure(&p).unwrap();
     assert!(found.reused && !found.loaded);
     assert_eq!(found.model.as_deref(), Some("fake-model"));

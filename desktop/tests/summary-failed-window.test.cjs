@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.1.2 server (F5 notice): app.js wiring of the summary-failed note in the
+// 0.1.2 server (summary-failed notice): app.js wiring of the summary-failed note in the
 // whole window (launch-caps.test.cjs's fake DOM and bridge). applyTurn shows one muted
 // compress note above the reply when the final turn says summary_failed (also on the
 // early-compressed path), and none when a fallback note is shown or the flag is absent.

@@ -62,7 +62,7 @@ function open(opts) {
 
 const done = (extra) => Object.assign({ content: "ok", model: MODEL, finish_reason: "stop" }, extra || {});
 
-test("pr3 F6: a streamed turn that returns after another model was loaded leaves the new meter at 0", { timeout: 60000 }, async () => {
+test("A streamed turn that returns after another model was loaded leaves the new meter at 0", { timeout: 60000 }, async () => {
   const w = open();
   await w.ready();
   assert.equal(frac(w), "0 / 8.2k");
@@ -79,7 +79,7 @@ test("pr3 F6: a streamed turn that returns after another model was loaded leaves
   assert.equal(w.q(".ctx-word").hidden, true);
 });
 
-test("pr3 F6: a late 'compressing' status or a failure from the old turn doesn't touch the new meter either", { timeout: 60000 }, async () => {
+test("A late 'compressing' status or a failure from the old turn doesn't touch the new meter either", { timeout: 60000 }, async () => {
   const w = open();
   await w.ready();
   w.send("one");
@@ -96,7 +96,7 @@ test("pr3 F6: a late 'compressing' status or a failure from the old turn doesn't
   assert.equal(w.q(".ctx-word").hidden, true);
 });
 
-test("pr3 F6: the same holds without streaming (chat_complete)", { timeout: 60000 }, async () => {
+test("The same holds without streaming (chat_complete)", { timeout: 60000 }, async () => {
   const w = open({ stream: false });
   await w.ready();
   w.send("one");
@@ -109,7 +109,7 @@ test("pr3 F6: the same holds without streaming (chat_complete)", { timeout: 6000
   assert.equal(title(w), "0 of 2,048 tokens in context. Older messages drop at 1,638.");
 });
 
-test("pr3 F6: with no model switch the turn's count still lands, and the new model's next turn reads its own", { timeout: 60000 }, async () => {
+test("With no model switch the turn's count still lands, and the new model's next turn reads its own", { timeout: 60000 }, async () => {
   const w = open();
   await w.ready();
   w.send("one");

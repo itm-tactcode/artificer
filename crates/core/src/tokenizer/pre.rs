@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(joined, "12345");
         assert!(p.iter().all(|s| s.len() <= 3));
     }
-    /// E1: the supported names and their schemes, unchanged from before except `llama-bpe`
+    /// The supported names and their schemes, unchanged from before except `llama-bpe`
     /// (llama.cpp `LLAMA_VOCAB_PRE_TYPE_LLAMA3`, the old silent fallback's answer).
     #[test]
     fn try_from_gguf_pre_known_names() {
@@ -422,7 +422,7 @@ mod tests {
         );
     }
 
-    /// E1: no silent guess. These real or plausible names are not implemented.
+    /// No silent guess. These real or plausible names are not implemented.
     #[test]
     fn try_from_gguf_pre_refuses_unknown_names() {
         for name in [

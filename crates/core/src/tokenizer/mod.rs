@@ -102,7 +102,7 @@ pub enum Segment<'a> {
 /// `true`. llama.cpp (pinned 8642541, `llama_vocab::impl::load`) starts every BPE vocab at
 /// `add_bos = false` and only the llama3-style pre-tokenizers turn it on; Qwen1.5-MoE GGUFs
 /// (`gpt2` + pre `qwen2`) omit the key, so llama.cpp prepends no BOS there. Scoped to that
-/// case (F2): `gpt2` + `qwen2` gets llama.cpp's `false`; every other vocab keeps `true`.
+/// case: `gpt2` + `qwen2` gets llama.cpp's `false`; every other vocab keeps `true`.
 pub(crate) fn default_add_bos(tokenizer_model: Option<&str>, pre: Option<&str>) -> bool {
     !(tokenizer_model == Some("gpt2") && pre == Some("qwen2"))
 }
@@ -195,7 +195,7 @@ impl Tokenizer {
             }
         };
 
-        // E1: a BPE vocabulary must name a pre-tokenizer we implement (a missing key is GPT-2);
+        // A BPE vocabulary must name a pre-tokenizer we implement (a missing key is GPT-2);
         // guessing one changes token ids with no error. Other vocabularies never read `pre` for
         // splitting, so an odd value there is not a load failure.
         let pre = match kind {
@@ -1396,7 +1396,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// F2: key-absent BOS default. llama.cpp gives BPE (`gpt2`) vocabs with pre `qwen2` no BOS
+    /// Key-absent BOS default. llama.cpp gives BPE (`gpt2`) vocabs with pre `qwen2` no BOS
     /// (Qwen1.5-MoE GGUFs omit `add_bos_token`); everything else keeps Artificer's `true`, and
     /// an explicit key always wins.
     #[test]
@@ -1644,7 +1644,7 @@ pub(crate) mod tests {
         Tokenizer::from_gguf(&model)
     }
 
-    /// E1: supported BPE `pre` values load and pick the scheme llama.cpp does, including
+    /// Supported BPE `pre` values load and pick the scheme llama.cpp does, including
     /// `llama-bpe` (llama.cpp's Llama-3 type, `ggml-vocab-llama-bpe.gguf`); a missing key is GPT-2.
     #[test]
     fn bpe_known_pre_values_load_with_their_scheme() {
@@ -1663,7 +1663,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// E1: a BPE vocabulary with an unsupported `pre` fails with the typed error carrying the
+    /// A BPE vocabulary with an unsupported `pre` fails with the typed error carrying the
     /// raw value (no file path), instead of silently using the Llama-3 scheme. Includes the
     /// empty string, which is not the same as a missing key.
     #[test]
@@ -1683,7 +1683,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// E1: BPE chosen by a model name containing "bpe" is BPE too.
+    /// BPE chosen by a model name containing "bpe" is BPE too.
     #[test]
     fn bpe_by_name_variants_also_fail_loud() {
         assert!(matches!(
@@ -1692,7 +1692,7 @@ pub(crate) mod tests {
         ));
     }
 
-    /// E1: non-BPE vocabularies never use `pre` to split, so an unknown value there still loads
+    /// Non-BPE vocabularies never use `pre` to split, so an unknown value there still loads
     /// (unchanged behavior).
     #[test]
     fn non_bpe_vocab_with_unknown_pre_still_loads() {

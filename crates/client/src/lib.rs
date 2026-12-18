@@ -294,7 +294,7 @@ pub struct ChatExtras {
     /// `"empty"`, `"small_context"`, …).
     #[serde(default, deserialize_with = "lenient")]
     pub compress_fallback: Option<String>,
-    /// A summary was lost while compressing this turn (F5 notice): some earlier messages
+    /// A summary was lost while compressing this turn (summary-failed notice): some earlier messages
     /// were left out of the summary, so the model can't see them.
     #[serde(default, deserialize_with = "lenient")]
     pub summary_failed: Option<bool>,
@@ -1148,7 +1148,7 @@ fn exchange_read_timeout(
     let addr = addrs
         .next()
         .ok_or_else(|| ClientError::Invalid(format!("resolve {addr}: no addresses")))?;
-    // F2 (0.1.2): `timeout` is also a TOTAL deadline for connect + write + read when the read
+    // 0.1.2: `timeout` is also a TOTAL deadline for connect + write + read when the read
     // is bounded. A peer that drips one byte per second no longer keeps a 2 s probe alive for
     // as long as it keeps dripping. `read_timeout: None` (a compress turn) is still unbounded.
     // `connect_timeout` is the TCP connect budget only (defaults to `timeout`; a caller may
@@ -3438,7 +3438,7 @@ mod overflow_tests {
         assert_eq!(acc.extras, ChatExtras::default());
     }
 
-    /// F5 notice: `summary_failed` on the final chunk reaches the extras; an odd value is
+    /// Summary-failed notice: `summary_failed` on the final chunk reaches the extras; an odd value is
     /// ignored like the other extras.
     #[test]
     fn summary_failed_on_the_final_chunk_reaches_the_extras() {
@@ -3464,7 +3464,7 @@ mod overflow_tests {
 /// 0.1.2 (desktop Options and context meter): the trigger and summary-size request
 /// fields, the `/v1/models` reply cap and trigger fields, and the compressed flags.
 #[cfg(test)]
-mod pr3_tests {
+mod options_and_meter_request_tests {
     use super::*;
 
     #[test]

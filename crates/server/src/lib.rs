@@ -28,9 +28,9 @@ mod test_common;
 #[cfg(test)]
 mod tests_0_1_2;
 #[cfg(test)]
-mod tests_overflow_pr2;
+mod tests_overflow_defaults_and_triggers;
 #[cfg(test)]
-mod tests_pr7a;
+mod tests_llama_tool_call_end;
 #[cfg(test)]
 mod tests_pre_load_error;
 #[cfg(test)]

@@ -951,7 +951,7 @@ pub async fn chat_completions_http(
         if bytes.len() > text_cap {
             return body_too_large(text_cap, true);
         }
-        // N2 / V5-06: strip slot delimiters here too, as the content-part path does.
+        // Strip slot delimiters here too, as the content-part path does.
         let bytes = strip_string_path(&bytes).unwrap_or(bytes);
         let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
         return match Json::<ChatCompletionRequest>::from_request(req, &state).await {
@@ -1069,7 +1069,7 @@ pub(crate) async fn read_body_capped(
     Ok(buf)
 }
 
-/// Read a chat body on a vision server (V5-03), entirely in memory (V2-06: request bytes
+/// Read a chat body on a vision server, entirely in memory (request bytes
 /// are never written to disk). The body is buffered up to the vision cap, but as soon as it
 /// passes the text cap and nothing in it so far can be an image part (no image_url key, no
 /// data:image/ URL, and no JSON escape, backslash plus u, that could spell the key
@@ -1158,7 +1158,7 @@ fn may_hide_slot_chars(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Strip the slot delimiter characters from a string-content request (N2 / V5-06), so the
+/// Strip the slot delimiter characters from a string-content request, so the
 /// string path and the content-part path treat them the same. Returns the re-serialized
 /// body when something was stripped, else None (the original bytes are parsed as before).
 pub(crate) fn strip_string_path(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1665,7 +1665,7 @@ async fn stream_chat(
     });
 
     if has_images {
-        // V5-01: a kept image that does not decode is a 400, sent before the SSE response
+        // A kept image that does not decode is a 400, sent before the SSE response
         // starts. The task has checked it once the prompt is built.
         if let Ok(Some(msg)) = ready_rx.await {
             return err_response(StatusCode::BAD_REQUEST, msg);
@@ -1675,7 +1675,7 @@ async fn stream_chat(
 }
 
 /// [`sse_response`] for an unbounded channel (image streams, which may hold the response
-/// back until the kept images are checked, V5-01).
+/// back until the kept images are checked).
 fn sse_response_rx(
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     id: String,

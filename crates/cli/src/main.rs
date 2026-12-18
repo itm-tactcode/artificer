@@ -1033,7 +1033,7 @@ impl ServeOverflowArgs {
     }
 }
 
-/// `serve` vision flags (0.2.0). Every limit defaults to the 0.2.0 decision (scope Q4); a value
+/// `serve` vision flags (0.2.0). Every limit defaults to the 0.2.0 decision; a value
 /// out of range stops the server with one line naming the flag.
 #[derive(clap::Args, Debug, Default)]
 struct ServeVisionArgs {
@@ -1583,7 +1583,7 @@ mod tests {
 
 /// 0.1.2: `run --max-tokens` and the reply cap.
 #[cfg(test)]
-mod pr2_tests {
+mod run_max_tokens_tests {
     use super::run_max_tokens;
 
     #[test]
@@ -1598,7 +1598,7 @@ mod pr2_tests {
 
 /// 0.1.2: `run --hide-thinking`.
 #[cfg(test)]
-mod pr7b_tests {
+mod hide_thinking_tests {
     use super::{run_stdout_body, Cli, Commands};
     use artificer_runtime::FinishReason;
     use clap::{CommandFactory, Parser};

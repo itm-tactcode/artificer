@@ -1,6 +1,6 @@
 // node --test desktop/tests/  (no dependencies)
 // 0.1.2 in the whole window (launch-caps.test.cjs's fake DOM and bridge, plus a titlebar):
-// the "Compress at" / "Summary size" boxes (O4), the send `limits`, the server's
+// the "Compress at" / "Summary size" boxes, the send `limits`, the server's
 // reply cap, and the context meter under the composer.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -70,7 +70,7 @@ function plain(answer, extra) {
 
 function frac(w) { return w.q(".ctx-frac").textContent; }
 
-test("pr3 window: defaults show Compress at 80% and Summary size 20% with token counts, and the new footnote", { timeout: 40000 }, async () => {
+test("Window: defaults show Compress at 80% and Summary size 20% with token counts, and the new footnote", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   w.q(".opt-btn").click();
@@ -86,7 +86,7 @@ test("pr3 window: defaults show Compress at 80% and Summary size 20% with token 
   assert.equal(w.q("#opt-trigger").className, "pct");
 });
 
-test("pr3 window: Drop relabels the trigger and turns the summary size off", { timeout: 40000 }, async () => {
+test("Window: Drop relabels the trigger and turns the summary size off", { timeout: 40000 }, async () => {
   const w = open({ info: Object.assign({}, INFO, { backend: "cpu" }) });
   await w.ready();
   w.q(".opt-btn").click();
@@ -98,7 +98,7 @@ test("pr3 window: Drop relabels the trigger and turns the summary size off", { t
   assert.ok(w.q("#opt-summary").closest(".field").classList.contains("is-off"));
 });
 
-test("pr3 window: a valid trigger saves and is sent as a share; a conflicting summary isn't saved", { timeout: 40000 }, async () => {
+test("Window: a valid trigger saves and is sent as a share; a conflicting summary isn't saved", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   w.q(".opt-btn").click();
@@ -128,7 +128,7 @@ test("pr3 window: a valid trigger saves and is sent as a share; a conflicting su
   assert.equal(w.sends[0].options.overflow, "compress");
 });
 
-test("pr3 window: Drop at on a 2k model is held to 87%", { timeout: 40000 }, async () => {
+test("Window: Drop at on a 2k model is held to 87%", { timeout: 40000 }, async () => {
   const w = open({ info: Object.assign({}, INFO, { n_ctx: 2048, backend: "cpu" }) });
   await w.ready();
   w.q(".opt-btn").click();
@@ -142,7 +142,7 @@ test("pr3 window: Drop at on a 2k model is held to 87%", { timeout: 40000 }, asy
   assert.equal(w.q("#opt-conflict").hidden, true);
 });
 
-test("pr3 window: saved percentages load, are sent, and Reset to defaults clears them", { timeout: 40000 }, async () => {
+test("Window: saved percentages load, are sent, and Reset to defaults clears them", { timeout: 40000 }, async () => {
   const w = open({ overflow: { compress_at: 70, summary_size: 10 } });
   await w.ready();
   w.q(".opt-btn").click();
@@ -158,7 +158,7 @@ test("pr3 window: saved percentages load, are sent, and Reset to defaults clears
   assert.equal(w.q("#opt-trigger").value, "80");
 });
 
-test("pr3 window: the server's max_reply_tokens caps the reply and is passed to the bridge", { timeout: 40000 }, async () => {
+test("Window: the server's max_reply_tokens caps the reply and is passed to the bridge", { timeout: 40000 }, async () => {
   const saved = Object.assign(S.defaultSettings(), { max_tokens: 6000 });
   const w = open({ saved, info: Object.assign({}, INFO, { n_ctx: 32768, max_reply_tokens: 2048 }) });
   await w.ready();
@@ -170,7 +170,7 @@ test("pr3 window: the server's max_reply_tokens caps the reply and is passed to 
   assert.deepEqual(w.sends[0].limits, { max_reply_tokens: 2048 });
 });
 
-test("pr3 window: the meter sits in a strip with the key hint and starts at 0 on a model load", { timeout: 40000 }, async () => {
+test("Window: the meter sits in a strip with the key hint and starts at 0 on a model load", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   const strip = w.q(".ctx-strip");
@@ -188,7 +188,7 @@ test("pr3 window: the meter sits in a strip with the key hint and starts at 0 on
   assert.equal(w.q(".ctx-word").hidden, true);
 });
 
-test("pr3 window: the meter follows total_tokens: near, compressed (with the cut line), then dropped", { timeout: 40000 }, async () => {
+test("Window: the meter follows total_tokens: near, compressed (with the cut line), then dropped", { timeout: 40000 }, async () => {
   const compressedTurn = async (args, ch) => {
     ch.onmessage({ artificer_status: { phase: "writing", elapsed_ms: 10, tokens: 1, budget: 1000 } });
     await settle(20);
@@ -229,7 +229,7 @@ test("pr3 window: the meter follows total_tokens: near, compressed (with the cut
   assert.equal(m.getAttribute("aria-valuenow"), "2000");
 });
 
-test("pr3 window: the tick follows the server's compress_at_tokens and the user's trigger", { timeout: 40000 }, async () => {
+test("Window: the tick follows the server's compress_at_tokens and the user's trigger", { timeout: 40000 }, async () => {
   const w = open({ info: Object.assign({}, INFO, { compress_at: 0.75, compress_at_tokens: 6144 }) });
   await w.ready();
   const m = w.q(".ctx-meter");
@@ -241,7 +241,7 @@ test("pr3 window: the tick follows the server's compress_at_tokens and the user'
   assert.equal(m.getAttribute("title"), "0 of 8,192 tokens in context. Compress starts at 5,734.");
 });
 
-test("pr3 window (O2): at n_ctx 4095 Compress is off with the note and Drop is in force; at 4096 it is on", { timeout: 40000 }, async () => {
+test("Window: at n_ctx 4095 Compress is off with the note and Drop is in force; at 4096 it is on", { timeout: 40000 }, async () => {
   const compressRadio = (w) => w.doc.querySelectorAll("[data-overflow]").filter((n) => n.getAttribute("data-overflow") === "compress")[0];
   const dropRadio = (w) => w.doc.querySelectorAll("[data-overflow]").filter((n) => n.getAttribute("data-overflow") === "drop")[0];
   const w = open({ info: Object.assign({}, INFO, { n_ctx: 4095 }) }); // CUDA: Compress is the default
@@ -282,7 +282,7 @@ test("pr3 window (O2): at n_ctx 4095 Compress is off with the note and Drop is i
   assert.equal(w2.sends[0].options.overflow, "compress");
 });
 
-test("pr3 window (O3): the token count beside a box follows the number typed in it, even while 'Not saved:' shows", { timeout: 40000 }, async () => {
+test("Window: the token count beside a box follows the number typed in it, even while 'Not saved:' shows", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   w.q(".opt-btn").click();
@@ -313,7 +313,7 @@ test("pr3 window (O3): the token count beside a box follows the number typed in 
   assert.equal(w2.q("#opt-conflict").hidden, false);
 });
 
-test("pr3 window (F3, F7): aria-valuetext and title say 'Compressing.' mid-compress and aria-label stays Context (the unknown-count text is in the state tests)", { timeout: 40000 }, async () => {
+test("Window: aria-valuetext and title say 'Compressing.' mid-compress and aria-label stays Context (the unknown-count text is in the state tests)", { timeout: 40000 }, async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const turn = async (args, ch) => {

@@ -28,13 +28,13 @@
   var emptySub = document.querySelector("[data-empty-sub]");
   var emptyDetail = document.querySelector("[data-empty-detail]");
   var retry = document.querySelector("[data-empty-retry]");
-  /* 0.1.2 (runtime-watch.js): Option B, watchdog, keyed-server notice. Absent → as 0.1.1. */
+  /* 0.1.2 (runtime-watch.js): CHANGE while starting, watchdog, keyed-server notice. Absent → as 0.1.1. */
   var RW = window.ArtificerRuntimeWatch || null;
   var healthHint = document.querySelector("[data-health-hint]");
-  var switchingTo = ""; // the file a CHANGE during a start switched to (P2)
-  var watchState = null; // the watchdog's copy while state 4 shows it (P3, P4)
-  var keyedHint = null; // C8 / C9 for the model loaded last (P5, P6)
-  var loadToken = 0; // the newest loadChosen; older results are ignored (Option B)
+  var switchingTo = ""; // the file a CHANGE during a start switched to
+  var watchState = null; // the watchdog's copy while state 4 shows it
+  var keyedHint = null; // the key notice for the model loaded last
+  var loadToken = 0; // the newest loadChosen; older results are ignored (CHANGE while starting)
 
   var tauri = window.__TAURI__;
   var invoke = tauri && tauri.core && tauri.core.invoke;
@@ -77,7 +77,7 @@
      while a reply streams (app-state.js liveMeterUsed), shown instead of used until the turn
      ends; never written into used, so a turn without a server count keeps the last real one. */
   var meter = { used: null, state: null, summaryCut: false, summaryOmitted: false, live: null };
-  /* F6: counts the meter's resets (a model load, a new conversation). A turn remembers the epoch it
+  /* Counts the meter's resets (a model load, a new conversation). A turn remembers the epoch it
      started in; if the meter was reset since, its count and states belong to the old model and are
      dropped. */
   var meterEpoch = 0;
@@ -240,7 +240,7 @@
     if (v.focusComposer && draft.focus) draft.focus();
   }
 
-  /* P3: with turns in the transcript, state 4's line/detail/RETRY block shows as a dashed card
+  /* With turns in the transcript, state 4's line/detail/RETRY block shows as a dashed card
      at the end of the transcript (the same element, so RETRY keeps its handler). */
   function placeRetryCard(card) {
     if (!emptyState) return;
@@ -894,10 +894,10 @@
       setAppState("path-invalid", { path: path, error: problem });
       return;
     }
-    // Option B: a CHANGE while the runtime starts replaces that start (P2 "Switching to …").
+    // A CHANGE while the runtime starts replaces that start ("Switching to …").
     var switching = RW && RW.changeDuringStart(appState, appCtx, server) ? path : "";
     var token = ++loadToken;
-    keyedHint = null; // C8 / C9 show until the next model load
+    keyedHint = null; // the key notice shows until the next model load
     pendingPath = path;
     chatEnabled = false;
     resetConversation(); // a new model starts a new conversation (and drops the cached summary)
@@ -1057,7 +1057,7 @@
         if (epoch === meterEpoch) setMeterState(chunk.artificer_status.phase === "done" ? null : "compressing");
       }
       if (chunk.artificer_compressed) {
-        // Kept from here on even if the reply is stopped (r6 §11.1).
+        // Kept from here on even if the reply is stopped.
         view.compressed = chunk.artificer_compressed;
         endCompressing(view);
         if (epoch === meterEpoch) setMeterState("compressed");
@@ -1386,7 +1386,7 @@
   /* A reply finished: the server's total_tokens (held when the turn has none) and the word. */
   /* 0.1.3: a delta arrived: the live estimate (app-state.js liveMeterUsed) from the count at send.
      Not while a compress runs or after one (the history it counted from was replaced; the done
-     event brings the real count), and not for a turn from before a meter reset (F6). */
+     event brings the real count), and not for a turn from before a meter reset. */
   function liveMeter(view) {
     if (!view || view.ended || view.meterEpoch !== meterEpoch || view.compressed || view.compressing) return;
     if (meter.state === "compressing" || meter.state === "compressed") return;
@@ -1397,7 +1397,7 @@
   }
 
   function meterAfterTurn(turn, early, epoch) {
-    if (epoch !== meterEpoch) return; // F6: the meter was reset (another model) since this turn started
+    if (epoch !== meterEpoch) return; // the meter was reset (another model) since this turn started
     meter.live = null; // the server's count (or the last real one) replaces the estimate
     var t = turn || {};
     if (typeof t.total_tokens === "number" && t.total_tokens >= 0) meter.used = t.total_tokens;
@@ -1417,7 +1417,7 @@
   }
 
   /* A reply finished (any outcome). `sent` is the exact list that was sent; the server's
-     trimmed_messages / compressed apply to it before the answer joins (r5 test 18). */
+     trimmed_messages / compressed apply to it before the answer joins. */
   function applyTurn(sent, turn, answer, article, early) {
     var t = turn || {};
     if (early && !t.compressed) t = { compressed: early, trimmed_messages: t.trimmed_messages, compress_fallback: t.compress_fallback, summary_failed: t.summary_failed };
@@ -1783,7 +1783,7 @@
       t.appendChild(chip);
       body.appendChild(t);
       body.appendChild(el("span", "h", o[2]));
-      // Under 4,096 tokens of context Compress is off, with the reason right under it (O2).
+      // Under 4,096 tokens of context Compress is off, with the reason right under it.
       var note = null;
       if (o[0] === "compress") {
         note = el("span", "note", S.COMPRESS_SMALL_NOTE);
@@ -1818,7 +1818,7 @@
     });
     s3.appendChild(group);
     s3.appendChild(el("p", "hint", "Default is Drop on CPU only, Compress with an NVIDIA GPU."));
-    // 0.1.2 (O4): the trigger and the summary size, as whole percentages.
+    // 0.1.2: the trigger and the summary size, as whole percentages.
     var pct = {};
     [
       ["trigger", "opt-trigger", "Compress at", S.COMPRESS_AT_PCT],
@@ -2034,7 +2034,7 @@
     }
   }
 
-  /* The trigger and summary-size boxes for the shown mode (O4). A box being
+  /* The trigger and summary-size boxes for the shown mode. A box being
      edited with a rejected value keeps its text. */
   function renderPct(o, mode) {
     var eff = S.effectivePct(overflowPrefs, modelInfo);
@@ -2069,7 +2069,7 @@
   }
 
   /* A saved pair that doesn't fit the model now loaded, or the mode now chosen (a model load,
-     a changed context, a Drop / Compress switch): the O3 look, an amber border on the box that
+     a changed context, a Drop / Compress switch): an amber border on the box that
      doesn't fit and one muted line, "Not used with this model: ...". The values stay as saved
      and the pair isn't sent (sendLimits). Editing the pair so that it fits clears it. A rejected
      edit being typed keeps its own "Not saved:" marks and line instead. */

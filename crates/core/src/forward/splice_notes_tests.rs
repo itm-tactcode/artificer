@@ -1,5 +1,5 @@
-//! Vision V4 review notes: embedding rows enter the model unscaled on Gemma-style models (N2),
-//! and the spliced-prompt refusal branches (N3). Synthetic in-memory models only, so these run
+//! Vision V4: embedding rows enter the model unscaled on Gemma-style models,
+//! and the spliced-prompt refusal branches. Synthetic in-memory models only, so these run
 //! in every CI job.
 
 use gguf::synth::SynthModel;
@@ -282,7 +282,7 @@ fn run_tokens(m: &LlamaModel, toks: &[u32]) -> Out {
 }
 
 // ---------------------------------------------------------------------------
-// N2: Gemma-style embedding scale
+// Gemma-style embedding scale
 // ---------------------------------------------------------------------------
 
 /// Tiny gemma2 from the synthetic model builder (llama tensor layout); gemma* scales token embeddings.
@@ -396,7 +396,7 @@ fn unscaled_embed_token(m: &LlamaModel, t: u32) -> Vec<f32> {
     row
 }
 
-/// N2: on a Gemma-style model (`scale_embeddings`), embedding rows enter layer 0 as they are,
+/// On a Gemma-style model (`scale_embeddings`), embedding rows enter layer 0 as they are,
 /// while token rows keep the sqrt(d) scale.
 ///
 /// - Spans holding the tokens' SCALED embeddings (raw x sqrt(d), what `embed_token` returns)
@@ -478,7 +478,7 @@ fn gemma_embedding_rows_enter_unscaled_and_token_rows_keep_the_scale() {
 }
 
 // ---------------------------------------------------------------------------
-// N3: refusal branches
+// Refusal branches
 // ---------------------------------------------------------------------------
 
 /// A backend that reports itself as CUDA. Only `kind` is consulted by the refusal.
@@ -541,7 +541,7 @@ fn rows(m: &LlamaModel, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// N3: embedding input on a backend that is not the CPU is refused with the backend error,
+/// Embedding input on a backend that is not the CPU is refused with the backend error,
 /// by the geometry check and by the prefill, before anything runs.
 #[test]
 fn non_cpu_backend_refuses_embedding_input() {
@@ -581,7 +581,7 @@ fn with_moe(mut m: LlamaModel) -> LlamaModel {
     m
 }
 
-/// N3: a model that cannot use the batched CPU prefill (MoE) refuses bidirectional spans with
+/// A model that cannot use the batched CPU prefill (MoE) refuses bidirectional spans with
 /// the specific message; causal spans still run, row by row.
 #[test]
 fn non_batchable_model_refuses_bidirectional_spans() {
@@ -604,7 +604,7 @@ fn non_batchable_model_refuses_bidirectional_spans() {
     assert_eq!(out.cache.len, 4);
 }
 
-/// N3: a bidirectional span with a cache whose row width differs from the model's K/V width is
+/// A bidirectional span with a cache whose row width differs from the model's K/V width is
 /// refused with the cache message.
 #[test]
 fn cache_width_mismatch_refuses_bidirectional_spans() {
@@ -673,7 +673,7 @@ fn nemotron_h() -> LlamaModel {
     s.model()
 }
 
-/// N3: bidirectional spans on a hybrid (Mamba) model are refused with the specific message;
+/// Bidirectional spans on a hybrid (Mamba) model are refused with the specific message;
 /// causal spans are accepted.
 #[test]
 fn hybrid_model_refuses_bidirectional_spans() {

@@ -597,7 +597,7 @@ kbd {
   .ctx-meter.is-busy .ctx-fill { animation: none; }
 }
 
-/* ---- 0.1.2: Options, the trigger and the summary size (O1-O4), from existing rules ---- */
+/* ---- 0.1.2: Options, the trigger and the summary size, from existing rules ---- */
 .field input.pct { width: 3.5rem; }
 .field.pctf .flabel { min-width: 6.2rem; flex: 0 0 auto; white-space: nowrap; }
 .field input:disabled { color: var(--text-dim); background: var(--bg-elevated); border-color: var(--border); cursor: not-allowed; }
@@ -609,7 +609,7 @@ kbd {
 .opt-conflict { margin: 0.5rem 0 0; padding-left: 0.6rem; border-left: 2px solid var(--warn); font-size: 0.8rem; line-height: 1.45; color: var(--text-muted); }
 .opt-conflict[hidden] { display: none; }
 
-/* Compress off below 4,096 tokens of context (O2): muted, with its reason under it. */
+/* Compress off below 4,096 tokens of context: muted, with its reason under it. */
 .radio[aria-disabled="true"] { background: transparent; border-color: var(--border); cursor: not-allowed; }
 .radio[aria-disabled="true"] .t, .radio[aria-disabled="true"] .h { color: var(--text-dim); }
 .radio[aria-disabled="true"] .dot { border-color: var(--border); }

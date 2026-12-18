@@ -39,7 +39,7 @@ fn thinking_absent_is_default() {
 fn think_false_is_off_and_true_is_on() {
     assert_eq!(resolve(json!({"think": false})), Ok(Thinking::Off));
     assert_eq!(resolve(json!({"think": true})), Ok(Thinking::On));
-    // Only Off writes a flag into the template context (D4: explicit on renders as unset).
+    // Only Off writes a flag into the template context (explicit on renders as unset).
     assert_eq!(Thinking::Off.enable_thinking(), Some(false));
     assert_eq!(Thinking::On.enable_thinking(), None);
 }
@@ -177,7 +177,7 @@ fn conflicting_thinking_fields_are_rejected() {
 
 #[test]
 fn unknown_top_level_fields_still_ignored() {
-    // D3: today's lenient reading of unknown top-level keys stays. A misspelled switch such
+    // Today's lenient reading of unknown top-level keys stays. A misspelled switch such
     // as `thinking` does nothing (documented in the README), and clients keep sending
     // fields like `user` or `stream_options`.
     for extra in [

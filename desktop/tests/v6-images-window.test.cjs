@@ -471,7 +471,7 @@ test("no image command ever carries a file path from the window", async () => {
   }
 });
 
-test("N1/V6-02: 0-based bridge error restores a single bad image with its badge (and marks image 1 of 2)", async () => {
+test("0-based bridge error restores a single bad image with its badge (and marks image 1 of 2)", async () => {
   const w = await loaded();
   w.hold(true);
   w.picks.push([{ name: "photo.jpg", bytes: 10, data_url: JPEG }]);
@@ -502,7 +502,7 @@ test("N1/V6-02: 0-based bridge error restores a single bad image with its badge 
   assert.equal(figs[1].getAttribute("data-state"), "ready");
 });
 
-test("N2/V6-04: refused vision_release_runtime keeps the Projector label unchanged and shows the error", async () => {
+test("refused vision_release_runtime keeps the Projector label unchanged and shows the error", async () => {
   const w = await loaded();
   w.failRelease("This runtime was started outside Artificer; restart it with --mmproj to change the image projector.");
   w.mmprojPicks.push("SmolVLM-256M-mmproj-Q8_0.gguf");
@@ -525,7 +525,7 @@ test("N2/V6-04: refused vision_release_runtime keeps the Projector label unchang
   assert.equal(w.q(".projector-clear").hidden, false);
 });
 
-test("N2/V6-04: Projector button is disabled while a reply is streaming", async () => {
+test("Projector button is disabled while a reply is streaming", async () => {
   const w = await loaded();
   w.hold(true);
   w.picks.push([{ name: "cat.png", bytes: 10, data_url: PNG }]);

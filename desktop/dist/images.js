@@ -4,14 +4,14 @@
    control to the weights row. Loaded by index.html after app-state.js and before app.js
    (window.ArtificerImages); app.js leaves images off when this file is absent.
 
-   Privacy (scope Q8, review note V2-06): image bytes live only in memory, in this file's state,
+   Privacy: image bytes live only in memory, in this file's state,
    until the message is sent (or fails and is put back). The chat history keeps text only, with
    one "[image not stored]" placeholder per image; the transcript shows the file name and
    "image not stored", never the picture. Nothing is written to disk or to storage, and no file
    path reaches the window: the picker returns file names and data URLs only, and paste and
    drop read the browser's File objects. */
 (function (root) {
-  var MAX_IMAGES = 4; // the server's default per-request limit (scope Q4)
+  var MAX_IMAGES = 4; // the server's default per-request limit
   var MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MiB per image, as the server
   var NOT_STORED = "image not stored";
   var PLACEHOLDER = "[" + NOT_STORED + "]";

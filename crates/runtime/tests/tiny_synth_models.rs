@@ -1,4 +1,4 @@
-//! Item T: end-to-end tiny synthetic models (`gguf::synth`, no model files, so these run in every
+//! End-to-end tiny synthetic models (`gguf::synth`, no model files, so these run in every
 //! CI job). Load + forward + greedy generate on the non-256-multiple tiny shapes with the mixed
 //! quant layouts small GGUFs carry, tied and untied embeddings; `max_tokens` and stop ids always
 //! end a temperature-0 run; a ChatML-style end-of-turn id distinct from EOS stops generation;

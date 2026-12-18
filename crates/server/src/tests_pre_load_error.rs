@@ -1,4 +1,4 @@
-//! E1: what a client sees when a BPE vocabulary names a `tokenizer.ggml.pre` the engine does not
+//! What a client sees when a BPE vocabulary names a `tokenizer.ggml.pre` the engine does not
 //! implement (`POST /v1/models/load` via `public_load_error`). No model needed.
 
 use artificer_core::CoreError;

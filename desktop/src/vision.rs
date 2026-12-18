@@ -15,12 +15,12 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
-/// Images per message: the server's default limit (scope Q4).
+/// Images per message: the server's default limit.
 pub(crate) fn max_images() -> usize {
     artificer_server::VisionLimits::default().max_images
 }
 
-/// Bytes per image (before base64): the server's default limit (scope Q4).
+/// Bytes per image (before base64): the server's default limit.
 pub(crate) fn max_image_bytes() -> usize {
     artificer_server::VisionLimits::default().max_image_bytes
 }

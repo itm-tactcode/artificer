@@ -15,12 +15,12 @@
 //! itself from [`Runtime::client`].
 //!
 //! 0.1.2:
-//! - Option B: an `ensure` while a start is running supersedes it. The running start stops its
+//! - An `ensure` while a start is running supersedes it. The running start stops its
 //!   thread and joins it (the load itself can't be cancelled, so this waits for it), then the
 //!   new file starts. Never two built-in servers; the old call ends with [`SUPERSEDED`].
 //! - Watchdog ([`watchdog`]): a dead or silent server becomes an `exited` / `unresponsive`
 //!   event (RETRY), never a hung send. Started by [`install`] only.
-//! - Key L2 ([`api_key`]): `ARTIFICER_API_KEY` is sent to the server on `127.0.0.1:8080` (the
+//! - Reuse API key ([`api_key`]): `ARTIFICER_API_KEY` is sent to the server on `127.0.0.1:8080` (the
 //!   reuse address) when that server asks for a key: it answered `/health` in the Artificer
 //!   shape and `401` to an unkeyed `/v1/models`. That is a shape check, not proof of who
 //!   answers, so a program that copies those two answers on that port would get the key. The
@@ -58,7 +58,7 @@ pub const LOAD_FAILED: &str = "load-failed: ";
 pub const RUNTIME_FAILED: &str = "runtime-failed: ";
 /// How long app exit waits for the server thread after the shutdown signal.
 pub const EXIT_JOIN: Duration = Duration::from_secs(3);
-/// Prefix of an `ensure` error for a start that a newer `ensure` replaced (Option B). The window
+/// Prefix of an `ensure` error for a start that a newer `ensure` replaced. The window
 /// ignores it: the newer call owns the state.
 pub const SUPERSEDED: &str = "superseded: ";
 /// Tauri event name for [`RuntimeEvent`]s (`window.ArtificerRuntime.onEvent`).
@@ -172,8 +172,8 @@ pub struct RuntimeEvent {
 }
 
 /// Why a server already running on the reuse address wasn't used.
-/// `kind` is `needs-key` (401 and the app has no key, C8), `key-rejected` (401 after the key
-/// was sent, C9), or `key-unusable` (a key is set but cannot be sent, so it is never offered
+/// `kind` is `needs-key` (401 and the app has no key), `key-rejected` (401 after the key
+/// was sent), or `key-unusable` (a key is set but cannot be sent, so it is never offered
 /// to the server), or `key-not-trusted` (a usable key is set but the opt-in
 /// [`api_key::TRUST_ENV`] is off, so it is never offered). Never carries the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -492,9 +492,9 @@ impl Runtime {
         if send_key {
             if let Some(key) = self.sendable_key() {
                 if key.apply(&mut client) {
-                    // F1 (0.1.2): a connect error or a reset from this server
+                    // 0.1.2: a connect error or a reset from this server
                     // takes the key away at once. It comes back only through `probe` /
-                    // `ensure`, which pass the L2 handshake (unkeyed 401 check) again.
+                    // `ensure`, which pass the reuse handshake (unkeyed 401 check) again.
                     let state = Arc::clone(&self.state);
                     client.set_connection_error_hook(move || {
                         let mut st = lock(&state);
@@ -602,7 +602,7 @@ impl Runtime {
         }
     }
 
-    /// Re-run the L2 handshake on a reused server whose key was dropped. `reuse_key`
+    /// Re-run the reuse handshake on a reused server whose key was dropped. `reuse_key`
     /// becomes true only if the handshake passes (Artificer-shaped `/health` and, when
     /// needed, an unkeyed 401 then a keyed model list). On failure the key stays off and
     /// any notice is recorded the same way as [`Runtime::probe`].
@@ -665,7 +665,7 @@ impl Runtime {
     /// there is none. Errors start with [`LOAD_FAILED`] or [`RUNTIME_FAILED`], or are the
     /// bridge's own path-check text.
     pub fn ensure(&self, path: &str) -> Result<Found, String> {
-        // Option B: a start that is still running gives way to this call. It sees the newer
+        // A start that is still running gives way to this call. It sees the newer
         // ticket, stops and joins its thread, and returns SUPERSEDED.
         let ticket = {
             let mut st = lock(&self.state);
@@ -711,7 +711,7 @@ impl Runtime {
                     st = lock(&self.state);
                 }
             }
-            // A reused server whose key was dropped (N-A) must pass the L2 handshake
+            // A reused server whose key was dropped must pass the reuse handshake
             // again before the key is sent. If it already has the key, return as today.
             if let Active::Reused(addr) = &st.active {
                 let addr = addr.clone();
@@ -878,7 +878,7 @@ impl Runtime {
                 guard.clone()
             };
             if self.superseded(ticket) {
-                // Option B: the load can't be cut short, so wait for it, then free the port.
+                // The load can't be cut short, so wait for it, then free the port.
                 return Err(self.give_way());
             }
             if let Some(outcome) = outcome {
@@ -898,7 +898,7 @@ impl Runtime {
                     error: None,
                     window_s: None,
                 });
-                // C8/C9 show only now that Artificer's own server is up.
+                // The key notices show only now that Artificer's own server is up.
                 let notice = lock(&self.state).keyed.take();
                 return Ok(Found {
                     endpoint,
@@ -981,7 +981,7 @@ impl Runtime {
         }
     }
 
-    /// Stop sending the API key to a reused server. `probe` / `ensure` must pass the L2
+    /// Stop sending the API key to a reused server. `probe` / `ensure` must pass the reuse
     /// handshake again before the key is sent. The reused server itself is left in place.
     fn drop_reuse_key(&self) {
         lock(&self.state).reuse_key = false;
@@ -993,7 +993,7 @@ impl Runtime {
     /// On a reused server, a refused or silent check, a /health that is no longer
     /// Artificer-shaped, or a `/v1/models` that no longer answers 401 without the key, drops
     /// the API key. The key is not restored on a later ok check:
-    /// `probe` / `ensure` must pass the L2 handshake again before it is sent.
+    /// `probe` / `ensure` must pass the reuse handshake again before it is sent.
     fn watch_step(
         &self,
         target: &WatchTarget,
@@ -1146,10 +1146,10 @@ impl Runtime {
 
 /// Keep sending the key only while the watchdog check is ok, `/health` still has the Artificer
 /// shape (status ok and a `backend` object) *and* the server still answers `401` to an unkeyed
-/// `/v1/models` (F1, 0.1.2: the same unkeyed check as the L2 handshake, repeated every tick).
+/// `/v1/models` (0.1.2: the same unkeyed check as the reuse handshake, repeated every tick).
 /// `watchdog::check` itself treats any status-ok body as `Check::Ok`; that is not enough to
 /// keep the key flowing. This is a shape check, not proof of who answers: a program that
-/// copies both answers still passes (see the L2 note in the module docs).
+/// copies both answers still passes (see the reuse API key note in the module docs).
 fn reuse_key_still_ok(endpoint: &str, check: &watchdog::Check) -> bool {
     matches!(check, watchdog::Check::Ok)
         && health_is_artificer(endpoint)
@@ -1180,7 +1180,7 @@ fn health_is_artificer(endpoint: &str) -> bool {
     matches!(client.health(), Ok(h) if h.status == "ok" && h.backend.is_some())
 }
 
-/// The reuse check with key L2: `/health` must have the Artificer shape (it is open, so it is
+/// The reuse check with the key: `/health` must have the Artificer shape (it is open, so it is
 /// asked without the key). `/v1/models` is asked without the key first; only a `401` makes the
 /// app send the key (so a server that does not ask for a key never sees it). A server that
 /// copies both answers still gets the key when the opt-in is on: this checks shape, not
@@ -1213,7 +1213,7 @@ fn reuse_check(addr: &str, key: Option<&api_key::ApiKey>, trust: bool) -> Reuse 
         return Reuse::KeyNotTrusted;
     }
     if !key.apply(&mut client) {
-        // The key was never sent, so this is not a rejection (C9).
+        // The key was never sent, so this is not a rejection.
         return Reuse::KeyUnusable;
     }
     match model(&client) {
@@ -1813,10 +1813,10 @@ mod tests {
         assert_eq!(kinds(&events), ["starting", "ready"]);
     }
 
-    // 0.1.2 tests (new; nothing above is changed): server/tests/.rs.
-    mod pr8;
-    mod pr8_f1;
-    mod pr8_f2;
-    mod pr8_n1;
+    // Server runtime and projector test modules in desktop/src/server/tests/.
+    mod watchdog_and_keyed_notice;
+    mod key_drop_and_rehandshake;
+    mod watchdog_slow_peer;
+    mod client_snapshot_lock;
     mod v6_projector;
 }

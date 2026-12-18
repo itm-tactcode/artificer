@@ -346,7 +346,7 @@
     return Math.max(lo, Math.min(hi, x));
   }
 
-  /* Reply-length presets (r6 §12): Short clamp(n/32, 128, 512), Medium clamp(n/8, 512, 1024),
+  /* Reply-length presets: Short clamp(n/32, 128, 512), Medium clamp(n/8, 512, 1024),
      Long clamp(n/4, 1024, 4096), each doubled for a model whose template opens <think>. */
   function presetTokens(length, nCtx, thinks) {
     var n = Number(nCtx) || 0;
@@ -454,7 +454,7 @@
   }
   var CUSTOM_HELP = "Typing a number clears the preset. Allowed: 16 to half the context.";
 
-  /* ---- 0.1.2: the trigger and the summary size (O3) ----
+  /* ---- 0.1.2: the trigger and the summary size ----
      Saved separately from readSettings (overflow-settings.json) as whole percentages; null
      follows the server (/v1/models compress_at / summary_target, 80% / 20% by default). */
   var COMPRESS_AT_PCT = [50, 90];
@@ -560,7 +560,7 @@
 
   /* The pair's conflict for this mode and n_ctx, or null. Compress at n_ctx >= 4,096 has the
      full rules; Drop (and a context where Compress never runs) only rule 4. Returns
-     { line, min } (A9) or { line, max } (A9b). */
+     { line, min } or { line, max }. */
   function pairConflict(trigger, summary, nCtx, mode) {
     if (!nCtx) return null;
     if (mode === "compress" && nCtx >= MIN_COMPRESS_CTX) {
@@ -577,9 +577,9 @@
 
   /* A pair that is saved (or in force) but doesn't fit the model that is loaded, or the mode now
      chosen: { field: "summary" | "trigger", line }, or null when it fits. The pair is then not
-     sent. The line is the A9 / A9b sentence with the "Not used with this model: " prefix; the
+     sent. The line is the not-used sentence with the "Not used with this model: " prefix; the
      Drop variant drops "on this model,": it would repeat the prefix. `culprit` names
-     the box that carries the amber border: the Summary size for A9, the trigger for A9b. */
+     the box that carries the amber border: the Summary size for one rule, the trigger for the other. */
   var NOT_USED = "Not used with this model: ";
   function notUsedConflict(trigger, summary, nCtx, mode) {
     var c = pairConflict(trigger, summary, nCtx, mode);
@@ -592,12 +592,12 @@
     return mode === "drop" ? "Drop at" : "Compress at";
   }
 
-  /* "% · 6,553 tokens" (A5); just "%" when n_ctx isn't known. */
+  /* "% · 6,553 tokens"; just "%" when n_ctx isn't known. */
   function pctUnit(tokens, nCtx) {
     return nCtx ? "% \u00b7 " + formatInt(tokens) + " tokens" : "%";
   }
 
-  /* The range line under the two boxes (A7 / A8). */
+  /* The range line under the two boxes. */
   function rangeLine(mode) {
     return mode === "drop" ? "Drop at: 50 to 90%." : "Compress at: 50 to 90%. Summary: 5 to 30%.";
   }
@@ -639,7 +639,7 @@
     return out;
   }
 
-  /* D1: the tick sits at the trigger in force: the sent "Compress at" (limits.compress_at),
+  /* The tick sits at the trigger in force: the sent "Compress at" (limits.compress_at),
      else the server's compress_at_tokens, else floor(0.8 · n_ctx) for an older server. */
   function meterTrigger(limits, info) {
     var i = info || {};
@@ -679,7 +679,7 @@
     var used = known ? m.used : null;
     var state = m.state || null;
     var est = known && m.estimate === true;
-    var near = known && !state && trig > 0 && used >= 0.9 * trig; // D4: 90% of the trigger
+    var near = known && !state && trig > 0 && used >= 0.9 * trig; // 90% of the trigger
     var word = null;
     var sentence = null;
     if (state === "compressing") word = "compressing\u2026";
@@ -698,7 +698,7 @@
     if (state === "compressed" && m.summaryCut === true) lines.push("Summary shortened to fit.");
     if (state === "compressed" && m.summaryOmitted === true) lines.push("No room for a summary this turn.");
     if (m.narrow && sentence) lines.push(sentence);
-    // F3: while a compress runs the tooltip and aria say so at every width, so the busy state
+    // While a compress runs the tooltip and aria say so at every width, so the busy state
     // doesn't depend on the pulse (off under reduced motion) or on the word (hidden at 683).
     if (state === "compressing") lines.push("Compressing.");
     return {
@@ -739,7 +739,7 @@
     return modes.indexOf("drop") !== -1 ? "drop" : null;
   }
 
-  /* The mode the Options radios show (F4): what resolveOverflow sends, so a drop-only server shows
+  /* The mode the Options radios show: what resolveOverflow sends, so a drop-only server shows
      Drop and checks the pair against Drop. With no `modes` (a server without overflow_modes, where
      nothing is sent) it is the choice itself. */
   function shownOverflow(setting, backend, nCtx, modes) {
@@ -786,8 +786,7 @@
     if (!reason) return "";
     return reason === "cancelled" || reason === "skipped" ? SKIPPED_NOTE : FALLBACK_NOTE;
   }
-  /* F5 notice (wording -passed, draft for counsel
-     review): a summary was lost this turn (summary_failed on the final chunk). The one
+  /* Summary-failed notice: a summary was lost this turn (summary_failed on the final chunk). The one
      user-facing string; none when a fallback note is already shown for the turn. */
   var SUMMARY_FAILED_NOTE = "Some earlier messages couldn't be summarized and were left out, so the model can't see them.";
   function summaryFailedNote(turn) {
@@ -795,7 +794,7 @@
     return t.summary_failed === true && !t.compress_fallback ? SUMMARY_FAILED_NOTE : "";
   }
 
-  /* The real reset (r5): the latest message alone is over the model's context or a request
+  /* The real reset: the latest message alone is over the model's context or a request
      cap (or the 413 body limit). "too-long" with a 0.1.2 server (overflow_modes), "overflow"
      (the pre-0.1.2 copy) for a context overflow on an older server, else null. */
   var TOO_LONG_NOTICE = "This message is too long for the model on its own. Shorten it and send it again.";

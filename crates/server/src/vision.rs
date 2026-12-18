@@ -70,12 +70,12 @@ pub const DEFAULT_ENCODE_TIMEOUT_SECS: u64 = 120;
 /// Default cap on the decoded RGB8 bytes of all images of one request: four 32 MP images
 /// (4 x 96 MiB). Images are decoded one at a time, so the peak at any moment is one image's
 /// RGB8 output plus its decoder working memory (up to about 3x the output for progressive
-/// JPEG and interlaced PNG, red-team note V2-02) plus the encoder's activation budget.
+/// JPEG and interlaced PNG) plus the encoder's activation budget.
 pub const DEFAULT_MAX_REQUEST_DECODED_BYTES: u64 = artificer_image::DEFAULT_MAX_PIXELS
     * 3
     * artificer_image::DEFAULT_MAX_IMAGES_PER_REQUEST as u64;
 
-/// Image limits for vision requests (scope Q4 defaults, every one adjustable by a `serve` flag).
+/// Image limits for vision requests (defaults, every one adjustable by a `serve` flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionLimits {
     /// Most encoded bytes per image (after base64 decoding). Default 8 MiB.
@@ -1066,7 +1066,7 @@ impl SpanEmbedder for ImageEmbedder<'_> {
     }
 }
 
-/// Decode error text for a kept image whose pixels do not decode (V5-01): a 400, not a
+/// Decode error text for a kept image whose pixels do not decode: a 400, not a
 /// 500. Fixed text from the image decoder plus the image index; never input bytes.
 pub(crate) const UNDECODABLE_PREFIX: &str = "image ";
 

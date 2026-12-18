@@ -1,4 +1,4 @@
-//! Item T shape sweep: quantized matmul paths against the in-engine f32 reference on the
+//! Shape sweep: quantized matmul paths against the in-engine f32 reference on the
 //! non-256-multiple widths of tiny models (n_embd 576 / 960 / 896, n_head 9 / 15 / 14,
 //! n_kv 3 / 5 / 2, head_dim 64), with weights from the synthetic GGUF builder
 //! (`gguf::synth`). Each width gets the type a real small GGUF would carry there: the

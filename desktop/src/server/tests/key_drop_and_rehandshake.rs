@@ -6,7 +6,7 @@ use super::*;
 use crate::server::api_key::ApiKey;
 use crate::server::watchdog::{Check, Watch};
 
-const KEY: &str = "f1-s3cret-key";
+const KEY: &str = "rehandshake-s3cret-key";
 
 fn leak_key(value: &str) -> &'static ApiKey {
     Box::leak(Box::new(ApiKey::from_value(Some(value.into())).unwrap()))
@@ -158,7 +158,7 @@ fn is_io(err: &artificer_client::ClientError) -> bool {
 }
 
 #[test]
-fn f1_a_client_connect_error_drops_the_key_before_any_watchdog_tick() {
+fn a_client_connect_error_drops_the_key_before_any_watchdog_tick() {
     let mock = Mock::start(Models::Keyed);
     let addr = mock.addr.clone();
     let (rt, _target) = armed(&mock);
@@ -190,7 +190,7 @@ fn f1_a_client_connect_error_drops_the_key_before_any_watchdog_tick() {
 }
 
 #[test]
-fn f1_a_stale_client_error_does_not_disarm_a_newer_server_key() {
+fn a_stale_client_error_does_not_disarm_a_newer_server_key() {
     // A client made for server #1 fails after server #2 was handshaken: serial differs.
     let first = Mock::start(Models::Keyed);
     let addr = first.addr.clone();
@@ -213,7 +213,7 @@ fn f1_a_stale_client_error_does_not_disarm_a_newer_server_key() {
 }
 
 #[test]
-fn f1_the_key_comes_back_only_after_a_fresh_unkeyed_401_check() {
+fn the_key_comes_back_only_after_a_fresh_unkeyed_401_check() {
     let mock = Mock::start(Models::Keyed);
     let addr = mock.addr.clone();
     let (rt, _t) = armed(&mock);
@@ -221,7 +221,7 @@ fn f1_the_key_comes_back_only_after_a_fresh_unkeyed_401_check() {
     assert!(is_io(&rt.client().loaded_model().unwrap_err()));
     assert!(!rt.client().has_bearer_token());
 
-    let (d, p) = gguf_file("f1-rearm", b"fake");
+    let (d, p) = gguf_file("key-rearm", b"fake");
 
     // 1. An impostor with the Artificer shape that does NOT ask for a key (no 401): ensure
     //    runs the handshake, sees no 401, and never sends or re-arms the key.
@@ -261,7 +261,7 @@ fn f1_the_key_comes_back_only_after_a_fresh_unkeyed_401_check() {
 }
 
 #[test]
-fn f1_every_watchdog_tick_repeats_the_unkeyed_401_check() {
+fn every_watchdog_tick_repeats_the_unkeyed_401_check() {
     let mock = Mock::start(Models::Keyed);
     let (rt, target) = armed(&mock);
     let t0 = Instant::now();
@@ -315,7 +315,7 @@ fn f1_every_watchdog_tick_repeats_the_unkeyed_401_check() {
 }
 
 #[test]
-fn f1_a_slow_reply_that_times_out_does_not_drop_the_key() {
+fn a_slow_reply_that_times_out_does_not_drop_the_key() {
     // Only a connect error or a broken connection disarms the key; a reply that is merely
     // slow (a long generation) must not, or every slow turn would end in a 401.
     // Arm against a prompt keyed server, then turn slow: the handshake in `armed` runs under

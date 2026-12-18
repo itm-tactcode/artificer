@@ -804,7 +804,7 @@ fn smolvlm_real_tokenizer_keeps_placeholders_inert_and_renders_user_text() {
     let tok = match Tokenizer::from_gguf(&model) {
         Ok(t) => t,
         // SmolVLM's text side declares the `smollm` pre-tokenizer, which the engine refuses
-        // until it is implemented (0.2 Item T); then this test starts checking by itself.
+        // until it is implemented; then this test starts checking by itself.
         Err(artificer_core::CoreError::UnsupportedPreTokenizer { pre }) if pre == "smollm" => {
             eprintln!("skip: the smollm pre-tokenizer is not implemented yet");
             return;

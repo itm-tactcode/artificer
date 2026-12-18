@@ -65,7 +65,7 @@ function open(opts) {
 
 const has = (o, k) => k in o;
 
-test("pr3 fit: the sentence builders, with the prefix swapped and 'on this model,' dropped from the Drop line", () => {
+test("Fit: the sentence builders, with the prefix swapped and 'on this model,' dropped from the Drop line", () => {
   assert.equal(S.NOT_USED_PREFIX, "Not used with this model: ");
   assert.deepEqual(S.notUsedConflict(69, 30, 4096, "compress"), { field: "summary", line: "Not used with this model: a 30% summary needs Compress at 72% or higher." });
   assert.deepEqual(S.notUsedConflict(60, 30, 8192, "compress"), { field: "summary", line: "Not used with this model: a 30% summary needs Compress at 69% or higher." });
@@ -77,7 +77,7 @@ test("pr3 fit: the sentence builders, with the prefix swapped and 'on this model
   assert.equal(S.pairConflict(90, 20, 2048, "drop").line, "Not saved: on this model, Drop at can be 87% at most.");
 });
 
-test("pr3 fit S1: 69 / 30 is fine at 8k, but on a 4k model it is flagged, kept, and not sent until edited to fit", { timeout: 60000 }, async () => {
+test("Fit: 69 / 30 is fine at 8k, but on a 4k model it is flagged, kept, and not sent until edited to fit", { timeout: 60000 }, async () => {
   const pair = { compress_at: 69, summary_size: 30 };
   const w = open({ info: GPU8, overflow: pair });
   await w.ready();
@@ -110,7 +110,7 @@ test("pr3 fit S1: 69 / 30 is fine at 8k, but on a 4k model it is flagged, kept, 
   assert.deepEqual(await w.turn("three"), { compress_at: 0.72, summary_target: 0.3 });
 });
 
-test("pr3 fit S2: 50% is valid under Drop; switching to Compress flags it and stops sending it, switching back restores it", { timeout: 60000 }, async () => {
+test("Fit: 50% is valid under Drop; switching to Compress flags it and stops sending it, switching back restores it", { timeout: 60000 }, async () => {
   const w = open({ info: CPU8, overflow: { compress_at: 50, summary_size: null } }); // CPU: Drop by default
   await w.ready();
   w.q(".opt-btn").click();
@@ -137,7 +137,7 @@ test("pr3 fit S2: 50% is valid under Drop; switching to Compress flags it and st
   assert.deepEqual(await w.turn("three"), { compress_at: 0.5 });
 });
 
-test("pr3 fit: the Drop variant, when a saved 90% meets a 2k model; the line goes when it is edited to 87%", { timeout: 60000 }, async () => {
+test("Fit: the Drop variant, when a saved 90% meets a 2k model; the line goes when it is edited to 87%", { timeout: 60000 }, async () => {
   const w = open({ info: CPU8, overflow: { compress_at: 90, summary_size: null } });
   await w.ready();
   assert.deepEqual(await w.turn("one"), { compress_at: 0.9 });
@@ -156,7 +156,7 @@ test("pr3 fit: the Drop variant, when a saved 90% meets a 2k model; the line goe
   assert.deepEqual(await w.turn("three"), { compress_at: 0.87 });
 });
 
-test("pr3 fit: a typed edit that is rejected keeps its own 'Not saved:' line, not the 'Not used' one", { timeout: 60000 }, async () => {
+test("Fit: a typed edit that is rejected keeps its own 'Not saved:' line, not the 'Not used' one", { timeout: 60000 }, async () => {
   const w = open({ info: GPU8, overflow: { compress_at: null, summary_size: null } });
   await w.ready();
   w.q(".opt-btn").click();

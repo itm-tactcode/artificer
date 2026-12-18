@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.1.1 Options helpers in app-state.js (r6.5 §12): reply-length presets, the manual box,
+// 0.1.1 Options helpers in app-state.js: reply-length presets, the manual box,
 // the model clamp, the overflow default, Enter to send, and the overflow mapping.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -131,7 +131,7 @@ test("copy: dividers, fallback notes, the too-long reset", () => {
   assert.equal(s.fallbackNote("failed"), "Couldn\u2019t compress, so the oldest messages were dropped instead.");
   assert.equal(s.fallbackNote("cancelled"), "Compressing was skipped. Earlier messages are no longer sent to the model.");
   assert.equal(s.fallbackNote(null), "");
-  // r5 tests 20, 22, 23: over the context alone, over a cap, a 413; only with a 0.1.1 server.
+  // Over the context alone, over a cap, a 413; only with a 0.1.1 server.
   for (const e of ["context length exceeded (9000 > 8192)", "prompt too large (200001 chars)", "too many messages", "prompt too large: the request is over the server's size limit (HTTP 413)"])
     assert.equal(s.resetKind(e, true), "too-long", e);
   assert.equal(s.resetKind("context length exceeded", false), "overflow");

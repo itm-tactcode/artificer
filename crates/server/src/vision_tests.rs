@@ -818,7 +818,7 @@ fn request_images_debug_never_shows_bytes() {
     );
 }
 
-// ── Delta: V5-01 / N1, V5-03 / N2 ─────────────────────────────────────────────
+// ── Delta ─────────────────────────────────────────────
 
 fn error_type(body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);

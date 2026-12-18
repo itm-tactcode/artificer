@@ -101,7 +101,7 @@ pub struct ChatTurn {
     pub trimmed_messages: Option<u64>,
     /// Why Compress fell back to Drop.
     pub compress_fallback: Option<String>,
-    /// A summary was lost while compressing: some earlier messages were left out (F5 notice).
+    /// A summary was lost while compressing: some earlier messages were left out (summary-failed notice).
     pub summary_failed: Option<bool>,
     /// `usage.prompt_tokens` of this turn (the context meter); `None` without server usage.
     pub prompt_tokens: Option<u64>,
@@ -290,7 +290,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 static ACTIVE: Mutex<Option<StreamCancel>> = Mutex::new(None);
 
 fn client() -> artificer_client::Client {
-    // 0.1.2: the runtime builds it (base URL, plus the key L2 for a keyed reused server).
+    // 0.1.2: the runtime builds it (base URL, plus the key for a keyed reused server).
     crate::server::app().client()
 }
 
@@ -2279,7 +2279,7 @@ mod tests {
         assert!(t.compressed.is_none());
     }
 
-    /// F5 notice: the final chunk's `summary_failed` reaches the window.
+    /// Summary-failed notice: the final chunk's `summary_failed` reaches the window.
     #[test]
     fn summary_failed_reaches_the_window() {
         let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2352,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn pr3_trigger_and_summary_size_are_sent_with_overflow_and_range_checked() {
+    fn trigger_and_summary_size_are_sent_with_overflow_and_range_checked() {
         let o = opts(Some("compress"), None, None);
         let j = serde_json::to_value(
             request_with_limits("hi", &o, &limits(Some(0.7), Some(0.1), None)).unwrap(),
@@ -2407,7 +2407,7 @@ mod tests {
     }
 
     #[test]
-    fn pr3_the_servers_reply_cap_replaces_the_4096_ceiling() {
+    fn the_servers_reply_cap_replaces_the_4096_ceiling() {
         let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("ARTIFICER_CHAT_MAX_TOKENS").is_some() {
             return; // the env knob wins by design; nothing to check here
@@ -2433,7 +2433,7 @@ mod tests {
     }
 
     #[test]
-    fn pr3_usage_and_the_compressed_flags_reach_the_window_with_the_settings_on_the_wire() {
+    fn usage_and_the_compressed_flags_reach_the_window_with_the_settings_on_the_wire() {
         let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, seen) = overflow_server(|_, sock| {
             sse(
@@ -2469,7 +2469,7 @@ mod tests {
     }
 
     #[test]
-    fn pr3_no_usage_means_no_meter_count_on_both_paths() {
+    fn no_usage_means_no_meter_count_on_both_paths() {
         let _g = BRIDGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, seen) = overflow_server(|req, sock| {
             if req.contains("\"stream\":true") {
@@ -2514,7 +2514,7 @@ mod tests {
     }
 
     #[test]
-    fn pr3_model_info_view_copies_the_reply_cap_and_trigger_fields() {
+    fn model_info_view_copies_the_reply_cap_and_trigger_fields() {
         let info: artificer_client::LoadedModelInfo = serde_json::from_str(
             r#"{"id":"q","n_ctx":8192,"overflow":"drop","max_reply_tokens":4096,"compress_at":0.8,"compress_at_tokens":6553,"summary_target":0.2,"summary_target_tokens":1638}"#,
         )

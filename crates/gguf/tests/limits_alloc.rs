@@ -133,7 +133,7 @@ fn array_count_larger_than_the_file_is_refused_before_allocating() {
 
 #[test]
 fn large_primitive_array_cannot_inflate_past_the_metadata_budget() {
-    // 's G2 shape, scaled down: a u8 array that exactly fits its file. Decoded one
+    // Scaled down: a u8 array that exactly fits its file. Decoded one
     // enum per element it needs 32x the file in RAM: 8 MiB of file -> 256 MiB.
     let n = 8 * 1024 * 1024usize;
     let bytes = gguf_array(T_U8, n as u64, &vec![1u8; n]);

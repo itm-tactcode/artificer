@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.1.2: Option B, the watchdog states and the keyed-server notice, as
+// 0.1.2: CHANGE while starting, the watchdog states and the keyed-server notice, as
 // pure view logic (dist/runtime-watch.js).
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -12,7 +12,7 @@ const DIST = path.join(__dirname, "..", "dist");
 const QWEN = "/models/Qwen3-4B-Q4_K_M.gguf";
 const LLAMA = "/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf";
 
-test("copy C1–C9 is exactly the Lawyer-passed text", () => {
+test("copy is exactly the approved text", () => {
   assert.equal(W.SWITCHING, "Switching to {file}…");
   assert.equal(W.STOPPED_LINE, "The runtime stopped responding.");
   assert.equal(W.STOPPED_DETAIL, "No answer from {endpoint} for {N} s.");
@@ -24,17 +24,17 @@ test("copy C1–C9 is exactly the Lawyer-passed text", () => {
   assert.equal(W.KEY_REJECTED, "The server already running on port {port} didn’t accept the API key, so Artificer started its own.");
 });
 
-test("no PR8 copy names a backend, a CLI command, a picker tool or an env variable", () => {
+test("no notice copy names a backend, a CLI command, a picker tool or an env variable", () => {
   const banned = [/\bcpu\b/i, /\bcuda\b/i, /\bgpu\b/i, /artificer serve/i, /\bserve\b/i, /zenity/i, /ARTIFICER_API_KEY/, /--api-key/, /:\d{2,5}\b/];
   for (const k of ["SWITCHING", "STOPPED_LINE", "STOPPED_DETAIL", "STOPPED_RUNTIME", "EXITED_LINE", "EXITED_DETAIL", "EXITED_RUNTIME", "KEY_NEEDED", "KEY_REJECTED"]) {
     for (const re of banned) assert.doesNotMatch(W[k], re, k);
   }
 });
 
-test("P1 Option B: CHANGE is enabled (outline) while the runtime starts; WEIGHTS Loading… is the one spinner", () => {
+test("CHANGE is enabled (outline) while the runtime starts; WEIGHTS Loading… is the one spinner", () => {
   const ctx = { path: QWEN, runtimeUp: false };
   const base = S.viewFor("starting", ctx);
-  assert.equal(base.changeDisabled, true, "0.1.1 behaviour before PR8");
+  assert.equal(base.changeDisabled, true, "0.1.1 behaviour before the runtime watch changes");
   const v = W.adjustView(base, "starting", ctx, { server: null });
   assert.equal(v.changeDisabled, false);
   assert.equal(v.changeEmphasis, null, "outline, not primary");
@@ -47,7 +47,7 @@ test("P1 Option B: CHANGE is enabled (outline) while the runtime starts; WEIGHTS
   assert.equal(S.controlsFor(v, true).changeDisabled, true, "still off while the picker is open");
 });
 
-test("P1: no CHANGE while a file loads into a server that is already up (cancellable load is deferred)", () => {
+test("No CHANGE while a file loads into a server that is already up (cancellable load is deferred)", () => {
   for (const [ctx, server] of [[{ path: QWEN, runtimeUp: true }, null], [{ path: QWEN, runtimeUp: false }, { endpoint: "127.0.0.1:8080", reused: true }]]) {
     const v = W.adjustView(S.viewFor("starting", Object.assign({ server }, ctx)), "starting", ctx, { server });
     assert.equal(v.changeDisabled, true);
@@ -55,7 +55,7 @@ test("P1: no CHANGE while a file loads into a server that is already up (cancell
   for (const st of S.STATES) if (st !== "starting") assert.equal(W.changeDuringStart(st, {}, null), false, st);
 });
 
-test("P2: after CHANGE during a start the line reads C1 with the new file name", () => {
+test("After CHANGE during a start the line reads the switching text with the new file name", () => {
   const ctx = { path: LLAMA, runtimeUp: false };
   const v = W.adjustView(S.viewFor("starting", ctx), "starting", ctx, { switchingTo: LLAMA });
   assert.equal(v.line, "Switching to Llama-3.2-3B-Instruct-Q4_K_M.gguf…");
@@ -72,7 +72,7 @@ test("superseded ensure results are recognised (never shown)", () => {
   assert.equal(W.isSuperseded(null), false);
 });
 
-test("P3 watchdog: stopped responding mid-chat is state 4 with C2/C3/C4 as a card", () => {
+test("Watchdog: stopped responding mid-chat is state 4 with the stopped copy as a card", () => {
   const watch = W.watchdogFromEvent({ kind: "unresponsive", endpoint: "127.0.0.1:41873", reused: false, window_s: 30 });
   assert.deepEqual(watch, {
     kind: "stopped",
@@ -94,7 +94,7 @@ test("P3 watchdog: stopped responding mid-chat is state 4 with C2/C3/C4 as a car
   assert.equal(v.weightsValue, QWEN);
 });
 
-test("P3: the endpoint in C3 is host:port only; anything else is cut down or dropped", () => {
+test("The endpoint in the stopped detail is host:port only; anything else is cut down or dropped", () => {
   assert.equal(W.hostPort("127.0.0.1:41873"), "127.0.0.1:41873");
   assert.equal(W.hostPort("http://user:s3cret@127.0.0.1:41873/v1"), "127.0.0.1:41873");
   assert.equal(W.hostPort("[::1]:8080"), "[::1]:8080");
@@ -106,7 +106,7 @@ test("P3: the endpoint in C3 is host:port only; anything else is cut down or dro
   assert.equal(W.watchdogFromEvent({ kind: "unresponsive", endpoint: "127.0.0.1:9" }).detail, null);
 });
 
-test("P4 watchdog: exited in an empty transcript is state 4 in place with C5/C6/C7", () => {
+test("Watchdog: exited in an empty transcript is state 4 in place with the exited copy", () => {
   const os = W.watchdogFromEvent({ kind: "exited", error: "Connection refused (os error 111)", reused: true });
   assert.equal(os.line, "The runtime exited.");
   assert.equal(os.detail, "Connection refused (os error 111)", "the OS's own error text");
@@ -134,7 +134,7 @@ test("other events are not watchdog events; state 4 without a watch keeps the 0.
   assert.equal(W.adjustView(S.viewFor("runtime-failed", ctx), "runtime-failed", ctx, { hasTurns: true }).retryCard, true);
 });
 
-test("P5 / P6 keyed server: C8 / C9 with the detected port, only in state 3", () => {
+test("Keyed server: the key notices with the detected port, only in state 3", () => {
   assert.equal(W.keyedNotice({ kind: "needs-key", port: 8080 }), "The server already running on port 8080 needs an API key, so Artificer started its own.");
   assert.equal(W.keyedNotice({ kind: "key-rejected", port: 8080 }), "The server already running on port 8080 didn’t accept the API key, so Artificer started its own.");
   for (const bad of [null, {}, { kind: "needs-key" }, { kind: "needs-key", port: 0 }, { kind: "needs-key", port: 70000 }, { kind: "needs-key", port: 80.5 }, { kind: "other", port: 8080 }]) {
@@ -165,7 +165,7 @@ test("runtime-watch.css: the dashed card is the only new style, existing tokens 
   assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|rgb\(/i, "no new colours");
 });
 
-test("gap 7: an unusable env key uses a distinct line in the same P5/P6 HEALTH hint; nothing new is drawn", () => {
+test("An unusable env key uses a distinct line in the same keyed-server HEALTH hint; nothing new is drawn", () => {
   const c9 = "The server already running on port 8080 didn’t accept the API key, so Artificer started its own.";
   const line = "The server on port 8080 needs an API key, and the one set for Artificer can’t be used, so Artificer started its own.";
   assert.equal(W.KEY_UNUSABLE, "The server on port {port} needs an API key, and the one set for Artificer can’t be used, so Artificer started its own.");
@@ -182,7 +182,7 @@ test("gap 7: an unusable env key uses a distinct line in the same P5/P6 HEALTH h
   assert.doesNotMatch(css, /key-unusable|unusable/, "no new CSS for this kind");
 });
 
-test("0.1.4 K1: a key that is set but not allowed gets its own HEALTH hint line, never C8 or C9", () => {
+test("0.1.4: a key that is set but not allowed gets its own HEALTH hint line", () => {
   const line = "The server on port 8080 needs an API key. Artificer doesn’t send its key to another server unless you allow it (see the README), so Artificer started its own.";
   assert.equal(W.KEY_NOT_TRUSTED, "The server on port {port} needs an API key. Artificer doesn’t send its key to another server unless you allow it (see the README), so Artificer started its own.");
   const hint = W.keyedNotice({ kind: "key-not-trusted", port: 8080 });

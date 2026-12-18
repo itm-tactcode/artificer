@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.1.2 server (F5 notice): a turn whose summarizer failed carries summary_failed on
+// 0.1.2 server (summary-failed notice): a turn whose summarizer failed carries summary_failed on
 // the final chunk; the window shows one note for it, unless a fallback note is shown.
 const test = require("node:test");
 const assert = require("node:assert/strict");

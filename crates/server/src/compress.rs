@@ -38,7 +38,7 @@ pub const SUMMARY_MARGIN: usize = 256;
 pub const REPLY_RESERVE: usize = SUMMARY_MARGIN;
 /// Contexts under this are too small to compress usefully.
 pub const MIN_COMPRESS_CTX: usize = 4096;
-/// The small-model capability gate (0.2 Item T, Q5): a model with fewer parameters than this
+/// The small-model capability gate: a model with fewer parameters than this
 /// (exactly 1,000,000,000, counted as the sum of the GGUF's tensor element counts) summarizes
 /// its own history badly, so it defaults to drop, and compress, asked for by a request or by
 /// `--overflow compress`, is refused unless explicitly allowed with
@@ -80,7 +80,7 @@ pub fn small_model_compress_error(n_params: u64) -> String {
     )
 }
 
-/// Fix D: one summarizer call's generation cap, `min(cap, max(2 * call_target,
+/// One summarizer call's generation cap, `min(cap, max(2 * call_target,
 /// SUMMARY_FLOOR))`, at least 1. `cap` is the pass cap (`min(2 * plan target, room_left)`);
 /// `call_target` is that call's own target (a chunk's share, an append's budget, a
 /// re-condense's half). Summary calls only (first, retry, append, re-condense); the chat
@@ -363,7 +363,7 @@ narrative first."
 
 /// The summarizer's closing line, always the **last** line of its input, so a retry on the
 /// same conversation changes only that line and the prefix before it stays reusable.
-/// Final wording: a blank line ends the FACTS and OPEN sections (G5).
+/// Final wording: a blank line ends the FACTS and OPEN sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     /// Pass 1 on the conversation, asking for about 70% of the target.
@@ -609,7 +609,7 @@ pub fn latest_need(split: &Split, counter: &dyn Counter) -> Result<usize, String
         .saturating_sub(counter.count_text("x")))
 }
 
-/// Tokens of the latest turn with the system messages alone: no summary block (S3).
+/// Tokens of the latest turn with the system messages alone: no summary block.
 pub fn latest_alone_need(split: &Split, counter: &dyn Counter) -> Result<usize, String> {
     let Some(latest) = split.units.last() else {
         return Ok(0);
@@ -1007,7 +1007,7 @@ pub fn kept_from(units: &[Vec<ChatMessage>], counter: &dyn Counter) -> usize {
 
 /// The template's no-thinking switch, when its chat template mentions one (`/no_think`:
 /// Qwen3, Nemotron). Without one, an all-thinking summary call is retried once, then gives
-/// nothing for its chunk (never Drop, S1).
+/// nothing for its chunk (never Drop).
 pub fn no_think_switch(chat_template: Option<&str>) -> Option<&'static str> {
     chat_template
         .filter(|t| t.contains("/no_think"))
@@ -1076,7 +1076,7 @@ pub fn decide_with_settings(
         return Ok(Decision::Refuse(Refusal::SmallContext, drop_plan()?));
     }
     // Up front: when the latest turn with the systems can't fit next to the reply reserve,
-    // no summary could help. The summary block's header is not counted (S3).
+    // no summary could help. The summary block's header is not counted.
     if latest_too_long(split, counter)? {
         return Ok(Decision::Refuse(Refusal::LatestTooLong, drop_plan()?));
     }
@@ -1386,19 +1386,19 @@ pub fn cut_at_repeated_line(text: &str) -> Option<&str> {
     None
 }
 
-/// Fix 2: a sentence that occurs this many times
+/// Sentence repeat guard: a sentence that occurs this many times
 /// in a capped output is a loop.
 pub const REPEAT_SENTENCE_MIN_COUNT: usize = 3;
-/// Fix 2: a sentence of at least this many characters that occurs twice is a loop.
+/// Sentence repeat guard: a sentence of at least this many characters that occurs twice is a loop.
 pub const REPEAT_SENTENCE_LONG_CHARS: usize = 200;
-/// Fix 2: a sentence counts toward [`REPEAT_SENTENCE_MIN_COUNT`] anywhere
+/// Sentence repeat guard: a sentence counts toward [`REPEAT_SENTENCE_MIN_COUNT`] anywhere
 /// in the text only with at least this many words or [`REPEAT_SENTENCE_MIN_CHARS`]
 /// characters; a shorter one (`owner: Alice Smith`, `Decision: none yet.`) counts only when
 /// its repeats are back to back.
 pub const REPEAT_SENTENCE_MIN_WORDS: usize = 4;
 pub const REPEAT_SENTENCE_MIN_CHARS: usize = 24;
 
-/// Fix 2: the repeat guard for a runaway with no repeated *line* (a single line
+/// Sentence repeat guard: catches a runaway with no repeated *line* (a single line
 /// that loops until the cap, which [`cut_at_repeated_line`] never sees). The text is split
 /// into sentences ending at `.`, `!`, `?` or a newline (not `:` or `;`, which split a list's
 /// values). A sentence (trimmed, at least [`REPEAT_MIN_LINE_CHARS`]
@@ -1477,8 +1477,8 @@ fn earliest<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-/// Which call of its inner call a [`Pass`] is: the call itself, its retry, or Fix 1's
-/// append. Sent with each status event so a per-call key (M7) tells them apart.
+/// Which call of its inner call a [`Pass`] is: the call itself, its retry, or the
+/// append call. Sent with each status event so a per-call key tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Call {
     #[default]
@@ -1611,13 +1611,13 @@ pub struct Pass {
     pub instruction: Instruction,
     pub messages: Vec<ChatMessage>,
     /// The generation cap: `min(2 * plan target, room_left)` (design rev2 §2.3), then
-    /// bounded by this call's own target ([`call_cap`], fix D).
+    /// bounded by this call's own target ([`call_cap`]).
     pub max_tokens: usize,
     /// The acceptance target for this chunk: `min(target, room_left)`.
     pub target: usize,
     /// Rendered input tokens of `messages`.
     pub input_tokens: usize,
-    /// The call, its retry, or Fix 1's append (same `chunk`/`pass`/`part` numbers).
+    /// The call, its retry, or the append call (same `chunk`/`pass`/`part` numbers).
     pub call: Call,
 }
 
@@ -1636,12 +1636,12 @@ pub struct CapHit {
     pub chunk: usize,
     pub pass: usize,
     /// The repeat stop cut it (a loop), rather than a long summary: a repeated line, or on
-    /// this `Length` stop a repeated sentence (Fix 2, [`cut_at_repeated_sentence`]).
+    /// this `Length` stop a repeated sentence (the sentence repeat guard, [`cut_at_repeated_sentence`]).
     pub runaway: bool,
-    /// The cut text became this call's text (out of Fix 1's scope: the size check). Never
-    /// under Fix 1 (always append).
+    /// The cut text became this call's text (outside the always-append case: the size check). Never
+    /// when always appending.
     pub accepted: bool,
-    /// Fix 1: this runaway was replaced by an append of the chunk's turns that ended on its
+    /// Always append: this runaway was replaced by an append of the chunk's turns that ended on its
     /// own ([`write_summary`]).
     pub appended: bool,
     pub lines: usize,
@@ -1683,7 +1683,7 @@ pub struct CompressDebug {
     /// [`MAX_EXTRA_PASSES`]). A retry does not count.
     pub extra_passes: usize,
     /// Retries of a failed or capped inner call: at most one per chunk call and per
-    /// re-condense piece call, outside the extra-pass budget (F3).
+    /// re-condense piece call, outside the extra-pass budget.
     pub retries: usize,
     /// The most re-condense inner calls (re-chunk pieces) of any one extra pass; 0 when no
     /// extra pass ran.
@@ -1692,10 +1692,10 @@ pub struct CompressDebug {
     /// `chunks + MAX_EXTRA_PASSES * max(1, max_pieces) + retries + appends`. Counted calls
     /// are one per chunk plus at most `max(1, max_pieces)` per extra pass (the NotSmaller
     /// pass is one call); each counted chunk or piece call adds at most one retry, so
-    /// `retries` is itself at most `chunks + MAX_EXTRA_PASSES * max(1, max_pieces)`; Fix 1
-    /// adds at most one append per compression (chunk 1, pass 1).
+    /// `retries` is itself at most `chunks + MAX_EXTRA_PASSES * max(1, max_pieces)`; the append
+    /// adds at most one call per compression (chunk 1, pass 1).
     pub call_bound: usize,
-    /// Fix 1 append calls (at most 1): chunk 1's turns summarized again without the earlier
+    /// Append calls (at most 1): chunk 1's turns summarized again without the earlier
     /// summary after its first-pass call ran away. Not a pass and not a retry.
     pub appends: usize,
     /// Inner calls that gave no usable text (engine error, empty, all thinking).
@@ -1720,10 +1720,9 @@ pub struct Written {
     /// No summary at all: no room for one next to the latest turn ([`GapPlan::Omit`]), or
     /// nothing left after the cuts. The kept turns are served alone.
     pub summary_omitted: bool,
-    /// A summary was lost (F5 notice; narrowed and
-    /// ET 11-21): a chunk whose call failed even after its retry, so that chunk's summary is
+    /// A summary was lost: a chunk whose call failed even after its retry, so that chunk's summary is
     /// missing (only the client's earlier summary stands for chunk 1, or nothing at all).
-    /// Also Fix 1 with an earlier summary at or over the target: chunk 1's turns get no append.
+    /// Also the always-append case with an earlier summary at or over the target: chunk 1's turns get no append.
     /// A failed call whose retry succeeded does not set it, nor does a failed re-condense
     /// piece (its text is kept as it was). The client shows the user a notice.
     pub summary_failed: bool,
@@ -1763,7 +1762,7 @@ pub fn cut_to_tokens(text: &str, max: usize, counter: &dyn Counter) -> String {
     words[start..].join(" ")
 }
 
-/// The section labels the cut keeps first (G5; our summarizer
+/// The section labels the cut keeps first (our summarizer
 /// format only, nothing model-specific), lowercase. Our prompt asks for `FACTS:`
 /// ([`summarizer_instruction`], [`Instruction::Recondense`]); OPEN is kept too.
 const KEPT_SECTIONS: [&str; 2] = ["facts", "open"];
@@ -1799,9 +1798,9 @@ fn section_lines(lines: &[&str]) -> Vec<bool> {
     keep
 }
 
-/// The section-aware cut (G5) of a summary to `max` tokens, at whole lines. FACTS and OPEN
+/// The section-aware cut of a summary to `max` tokens, at whole lines. FACTS and OPEN
 /// lines (each section's header and the lines under it, [`section_lines`]) are kept first;
-/// the other lines (the narrative) go first, oldest first (F2). Only when the FACTS and OPEN lines
+/// the other lines (the narrative) go first, oldest first. Only when the FACTS and OPEN lines
 /// alone are over `max` are they cut too, oldest first ([`cut_to_tokens`]). With no such
 /// section it is [`cut_to_tokens`]. The result keeps the lines' order and its blank lines
 /// (so cutting it again keeps the same sections) and is within `max`.
@@ -1854,7 +1853,7 @@ enum Inner {
     Text(String, bool),
     /// The call and its retry both failed.
     Failed,
-    /// Fix 1: a first-pass call of chunk 1 that reads the earlier summary ran away (a
+    /// Always append: a first-pass call of chunk 1 that reads the earlier summary ran away (a
     /// `Length` stop cut by a repeated line or sentence). `prefix` is the cut text when
     /// usable; `hit` indexes its [`CapHit`].
     Append { prefix: Option<String>, hit: usize },
@@ -1865,7 +1864,7 @@ enum Inner {
 /// [`MAX_EXTRA_PASSES`] (never Drop;: the retry is not an extra pass).
 /// `Inner::Text(text, truncated)` is the usable text (`truncated` for a cap hit's text,
 /// which the caller reports as `summary_cut`); `Inner::Failed` when both calls failed. With
-/// `append_scope` (Fix 1) a runaway is returned as `Inner::Append`, not accepted or
+/// `append_scope` (always append) a runaway is returned as `Inner::Append`, not accepted or
 /// retried. Only a cancel ends the compression.
 fn inner_call(
     first: Pass,
@@ -1900,7 +1899,7 @@ fn inner_call(
                 return Ok(Err(Fallback::Cancelled));
             }
             let capped = g.end == SummaryEnd::Length;
-            // A repeated line, or on a `Length` stop also a repeated sentence (Fix 2); the
+            // A repeated line, or on a `Length` stop also a repeated sentence (the sentence repeat guard); the
             // earliest cut wins and counts once.
             let line = cut_at_repeated_line(&g.text);
             let repeat = if capped {
@@ -1923,7 +1922,7 @@ fn inner_call(
                         .as_ref()
                         .is_ok_and(|d| counter.count_text(d) <= p.target);
                 let (lines, distinct_lines, longest_repeat_run, closed) = CapHit::counts(&g.text);
-                // Fix 1 (always append): in scope a runaway is never accepted nor retried
+                // Always append: in scope a runaway is never accepted nor retried
                 // (greedy decoding repeats it); the caller appends.
                 let append = append_scope && runaway;
                 debug.cap_hits.push(CapHit {
@@ -2015,7 +2014,7 @@ fn recondense_parts(
         .collect())
 }
 
-/// Fix 1's append call: `Ok(Ok(text))` when it ends on its own with usable text (a repeat cut
+/// The append call: `Ok(Ok(text))` when it ends on its own with usable text (a repeat cut
 /// of a `Stop` output counts, as anywhere); else `Ok(Err(cut))` with its own cut text when it
 /// ran away (`Length` cut by a repeated line or sentence) and that is usable. No retry.
 fn append_call(
@@ -2028,7 +2027,7 @@ fn append_call(
         Ok(g) => g,
         Err(Fallback::Cancelled) => return Ok(Err(Fallback::Cancelled)),
         Err(f) => {
-            tracing::warn!(reason = f.as_str(), "fix 1 append call failed");
+            tracing::warn!(reason = f.as_str(), "append call failed");
             debug.failed_passes += 1;
             return Ok(Ok(Err(None)));
         }
@@ -2069,7 +2068,7 @@ fn append_call(
     match out {
         Ok(d) => Ok(Ok(Ok(d))),
         Err(f) => {
-            tracing::warn!(reason = f.as_str(), "fix 1 append call gave no usable text");
+            tracing::warn!(reason = f.as_str(), "append call gave no usable text");
             debug.failed_passes += 1;
             Ok(Ok(Err(None)))
         }
@@ -2091,7 +2090,7 @@ fn section_of(line: &str) -> Option<(usize, bool)> {
     Some((usize::from(label != "facts"), bare))
 }
 
-/// Fix 1's join: `carried` word for word, plus the lines of
+/// The append join: `carried` word for word, plus the lines of
 /// `sources` (in order) that it doesn't already hold. A line is new when, trimmed, it
 /// matches (exactly) no non-blank line of `carried` and no earlier new line; blank lines and
 /// bare `FACTS:`/`OPEN:` headers are never new. Section-aware: a new line under a FACTS
@@ -2200,19 +2199,19 @@ fn text_hash(text: &str) -> u64 {
 ///   call next to the target it is re-chunked at whole lines; those inner calls are one
 ///   pass. The pieces are joined again and checked against the target.
 /// - A failed inner call (engine error, empty, all thinking) or a cap hit is retried once,
-///   outside the extra-pass budget (F3), so all 3 re-condense passes stay available; the
+///   outside the extra-pass budget, so all 3 re-condense passes stay available; the
 ///   NotSmaller pass draws on that budget. On a
 ///   second failure the summaries that exist are kept (a failed re-condense piece stays as
 ///   it was); with none at all the kept turns are served alone (`summary_omitted`). Never
-///   Drop (S1); only a cancel ends the compression.
+///   Drop; only a cancel ends the compression.
 /// - A combined summary identical to an earlier one goes straight to the cut. After the
 ///   3rd extra pass the combined summary is cut at whole lines within the target
 ///   ([`cut_summary`]: FACTS and OPEN lines kept first, the oldest narrative dropped
 ///   first; `summary_cut`). A cap hit's truncated text is flagged `summary_cut` too.
 ///
-/// - Fix 1 (always append): when chunk 1's first-pass call
-///   reads the earlier summary and runs away (a `Length` stop cut by a repeated line or, Fix
-///   2, sentence), its cut text is not accepted and not retried. Chunk 1's turns are
+/// - Always append: when chunk 1's first-pass call
+///   reads the earlier summary and runs away (a `Length` stop cut by a repeated line or,
+///   by the sentence repeat guard, a repeated sentence), its cut text is not accepted and not retried. Chunk 1's turns are
 ///   summarized once more without the earlier summary (the First instruction, budget
 ///   `max(SUMMARY_FLOOR, target - earlier)`), and chunk 1's summary is the earlier summary
 ///   plus that summary's new lines ([`join_new_lines`]; `appended`). If that call doesn't end
@@ -2251,7 +2250,7 @@ pub fn write_summary(
     }
     let mut cut_any = matches!(plan.gap, GapPlan::Squeeze { .. });
     // Extra passes used so far (at most [`MAX_EXTRA_PASSES`]): re-condense passes of the
-    // combined summary and the NotSmaller pass (retries are outside it, F3).
+    // combined summary and the NotSmaller pass (retries are outside it).
     let mut extras = 0;
     // A chunk whose call and retry both failed: its summary is lost (`summary_failed`).
     let mut lost = false;
@@ -2308,7 +2307,7 @@ pub fn write_summary(
     // Outer pass 1: every chunk summarized on its own, asked for its
     // share of the target (at least SUMMARY_FLOOR, within its room); the summaries are
     // joined in order. A chunk whose calls all fail adds only the client's earlier summary
-    // it read, word for word (F5), or nothing; `summary_cut` and `summary_failed`.
+    // it read, word for word, or nothing; `summary_cut` and `summary_failed`.
     let mut outs: Vec<String> = Vec::new();
     for (ci, &weight) in weights.iter().enumerate() {
         let room = n_ctx.saturating_sub(weight + SUMMARY_MARGIN);
@@ -2337,7 +2336,7 @@ pub fn write_summary(
             };
             (i, conversation(ci, &i))
         };
-        // Fix 1: chunk 1's first-pass call
+        // Always append: chunk 1's first-pass call
         // when it reads the earlier summary and has turns of its own (not the split case,
         // where chunk 1 is the earlier summary's first part alone).
         let carried = plan
@@ -2369,7 +2368,7 @@ pub fn write_summary(
                     tracing::warn!(
                         have,
                         target,
-                        "fix 1: earlier summary fills the target, no append"
+                        "earlier summary fills the target, no append"
                     );
                     cut_any = true;
                     lost = true;
@@ -2412,7 +2411,7 @@ pub fn write_summary(
             Ok(Inner::Failed) => {
                 cut_any = true;
                 lost = true;
-                // F5: the client's earlier summary this chunk read
+                // The client's earlier summary this chunk read
                 // stays word for word (it is re-condensed and cut like any other text).
                 let earlier = [
                     if ci == 0 {
@@ -2483,7 +2482,7 @@ pub fn write_summary(
     }
     if counter.count_text(&combined) > target {
         // After the 3rd extra pass (or a repeat): whole lines within the target, FACTS and
-        // OPEN lines first, the oldest narrative going first (G5, F2).
+        // OPEN lines first, the oldest narrative going first.
         cut_any = true;
         combined = cut_summary(&combined, target, counter);
     }
@@ -2496,7 +2495,7 @@ pub fn write_summary(
         // replaces the old `have == 0` exit after the NotSmaller check, which no input can
         // reach: the kept turns alone are a strict sub-list of the prompt that
         // triggered (`kept_from > 0`, or an earlier summary block is replaced), so they are
-        // smaller than it, and they fit n_ctx (the up-front latest-turn check and the B1
+        // smaller than it, and they fit n_ctx (the up-front latest-turn check and the
         // window). Served the same either way; here before the check, so it is tested.
         if summary.trim().is_empty() {
             break assemble(&split.systems, None, &split.units[plan.kept_from..]);
@@ -2783,10 +2782,10 @@ mod tests {
     }
 
     /// the instruction asks for a blank line after the FACTS and OPEN sections, since
-    /// the section cut (G5) ends a section at the first blank line, and names no prompt tag.
+    /// the section cut ends a section at the first blank line, and names no prompt tag.
     /// The re-condense instruction keeps both sections first, each followed by a blank line.
     #[test]
-    fn pr4_instruction_asks_for_blank_lines_after_facts_and_open() {
+    fn instruction_asks_for_blank_lines_after_facts_and_open() {
         let t = summarizer_instruction(100);
         let f = t.find("a line `FACTS:`").expect("FACTS");
         let o = t.find("a line `OPEN:`").expect("OPEN");
@@ -3272,7 +3271,7 @@ mod tests {
         let base = latest_need(&with_latest(0), &c).unwrap();
         assert_eq!(latest_need(&with_latest(10), &c).unwrap(), base + 10);
         let k = 4096 - REPLY_RESERVE - latest_alone_need(&with_latest(0), &c).unwrap();
-        // latest alone == n_ctx - reserve: fits; the summary header is not counted (S3).
+        // latest alone == n_ctx - reserve: fits; the summary header is not counted.
         assert!(!latest_too_long(&with_latest(k), &c).unwrap());
         assert!(!matches!(
             decide(Overflow::Compress, &with_latest(k), None, None, &c).unwrap(),
@@ -3800,7 +3799,7 @@ mod tests {
         assert_eq!(w.debug.passes, 1 + MAX_EXTRA_PASSES);
         assert!(w.summary_cut);
         assert!(w.debug.summary_tokens <= b);
-        // Cut at a whole line, keeping the newest lines (F2) of the newest draft.
+        // Cut at a whole line, keeping the newest lines of the newest draft.
         assert!(w.summary.ends_with(&format!("p3w{}", b + 24)));
         assert!(!w.summary.contains("p3w0 "));
         let first: usize = w.summary[3..].split(' ').next().unwrap().parse().unwrap();
@@ -3822,7 +3821,7 @@ mod tests {
 
     /// The pass limit: every chunk gets its one required
     /// first pass, which does not count; the compression as a whole makes at most
-    /// [`MAX_EXTRA_PASSES`] extra passes (re-condense or NotSmaller; a retry is not one, F3),
+    /// [`MAX_EXTRA_PASSES`] extra passes (re-condense or NotSmaller; a retry is not one),
     /// then `summary_cut`.
     /// Two chunks that always miss: 2 first passes + 3 extra, then the cut.
     #[test]
@@ -3978,7 +3977,7 @@ mod tests {
         );
         assert!(
             full.ends_with(&w.summary),
-            "a whole-line cut of the draft, the newest lines kept (F2)"
+            "a whole-line cut of the draft, the newest lines kept"
         );
         let n = c.count_prompt(&w.messages).unwrap();
         assert!(n < plan.before_tokens && n + REPLY_RESERVE <= 4096);
@@ -4015,7 +4014,7 @@ mod tests {
         );
         assert_eq!(latest_gap(SUMMARY_FLOOR), GapPlan::Normal);
         // (latest words, the expected gap; None = refused up front)
-        // S3: the up-front check leaves out the summary header (`header` tokens), so a
+        // The up-front check leaves out the summary header (`header` tokens), so a
         // latest turn up to `edge + header` is served with no summary (Omit).
         let header = base - latest_alone_need(&with_latest(0), &c).unwrap();
         assert!(header > 0);
@@ -4145,7 +4144,7 @@ mod tests {
     }
 
     /// t14c: exactly 3 extra passes on the combined summary (re-condense, re-condense with
-    /// a cap hit and its uncounted retry (F3), re-condense), then the cut with no 4th extra;
+    /// a cap hit and its uncounted retry, re-condense), then the cut with no 4th extra;
     /// and with the retry succeeding: no cut, 2 extras.
     #[test]
     fn t14c_exactly_3_extra_passes_then_the_cut_or_a_success_on_the_third() {
@@ -4273,7 +4272,7 @@ mod tests {
     }
 
     /// A cap hit that doesn't repeat is retried on the original input, outside the extra
-    /// passes (F3); a second cap hit keeps the newest truncated draft, flagged `summary_cut`.
+    /// passes; a second cap hit keeps the newest truncated draft, flagged `summary_cut`.
     #[test]
     fn t14g_cap_hit_retries_are_outside_the_extra_passes() {
         let c = Words { n_ctx: 4096 };
@@ -4344,7 +4343,7 @@ mod tests {
         );
     }
 
-    /// B1: the verbatim window counts the system prompt. A big system prompt
+    /// The verbatim window counts the system prompt. A big system prompt
     /// at 4k with a multi-unit window: the window shrinks, the gap stays Normal, and the
     /// reply keeps its reserve; never Omit or Squeeze away from the latest turn.
     #[test]
@@ -4504,7 +4503,7 @@ mod tests {
         assert!(c.count_prompt(&w.messages).unwrap() + REPLY_RESERVE <= 4096);
     }
 
-    /// S3: under 4096 the context is refused as SmallContext first, even with a
+    /// Under 4096 the context is refused as SmallContext first, even with a
     /// latest turn too long for it.
     #[test]
     fn t23_small_context_is_checked_before_the_latest_turn() {
@@ -4599,7 +4598,7 @@ mod tests {
         assert_eq!(w.debug.inner_calls, calls);
         assert_eq!(w.debug.inner_calls, passes.len());
         assert!(w.debug.inner_calls > w.debug.passes);
-        // F1/F4: the logged bound, met exactly (13 = 4 chunks + 3 x 3 pieces, no retry).
+        // The logged bound, met exactly (13 = 4 chunks + 3 x 3 pieces, no retry).
         assert_eq!(p.chunks.len(), 4);
         assert_eq!(w.debug.max_pieces, 3);
         assert_eq!(w.debug.retries, 0);
@@ -4656,7 +4655,7 @@ mod tests {
         assert_eq!(a.summary, b.summary);
         assert_eq!(format!("{:?}", a.messages), format!("{:?}", b.messages));
         assert!(a.debug.summary_tokens <= plan.target);
-        // The cut keeps the tail of the 3rd extra pass's combined summary (F2): its last
+        // The cut keeps the tail of the 3rd extra pass's combined summary: its last
         // inner call's text, at whole lines.
         let last = missing(40, plan.target)[calls.len() - 1].0.clone();
         assert!(last.ends_with(a.summary.split_whitespace().last().unwrap()));
@@ -4692,7 +4691,7 @@ mod tests {
         // Chunks 2-4 each fail twice (the call and its retry).
         assert_eq!(w.debug.failed_passes, 6);
         assert!(w.debug.cap_hits.iter().any(|h| h.chunk == 2 && !h.accepted));
-        // Each retry is outside the extra passes (F3): none ran (within the target).
+        // Each retry is outside the extra passes: none ran (within the target).
         assert_eq!(w.debug.extra_passes, 0);
         assert_eq!(w.debug.retries, 3);
         assert_eq!(w.debug.passes, 4);
@@ -4718,7 +4717,7 @@ mod tests {
 
     /// Checklist (4), inside a re-chunked re-condense: piece 2 of the first extra pass
     /// comes back empty (and so does its retry), and piece 1 of the next pass hits the cap
-    /// all in thinking (and so does its uncounted retry, F3). Those pieces stay as they
+    /// all in thinking (and so does its uncounted retry). Those pieces stay as they
     /// were; the combined summary is cut, never Drop.
     #[test]
     fn t28_a_failed_inner_call_of_a_rechunked_recondense_keeps_the_draft() {
@@ -4771,7 +4770,7 @@ mod tests {
         assert!(w.summary_cut);
         assert!(!w.summary_omitted);
         assert!(w.debug.summary_tokens <= p.target);
-        // The cut keeps the newest text: the last good inner call's last line (F2).
+        // The cut keeps the newest text: the last good inner call's last line.
         assert!(w.summary.ends_with(&newest), "{newest}");
         assert_eq!(w.debug.inner_calls, calls);
         assert!(w.debug.inner_calls <= w.debug.call_bound);
@@ -4784,7 +4783,7 @@ mod tests {
         body.rsplit_once("\n\n").unwrap().0.to_owned()
     }
 
-    /// F2: the final cut keeps the newest chunk summaries. Four
+    /// The final cut keeps the newest chunk summaries. Four
     /// chunks, 300 words each; every re-condense call gives its piece back unchanged, so the
     /// combined summary repeats and goes straight to the cut. Chunk 4's lines survive,
     /// chunk 1's are dropped.
@@ -4815,7 +4814,7 @@ mod tests {
         assert!(at == 0 || combined.as_bytes()[at - 1] == b'\n');
     }
 
-    /// F2, the halving cut (the reply prompt still not smaller): it keeps the newest lines
+    /// The halving cut (the reply prompt still not smaller): it keeps the newest lines
     /// of the summary and drops the oldest.
     #[test]
     fn t30_the_halving_cut_keeps_the_newest_lines() {
@@ -4834,7 +4833,7 @@ mod tests {
         assert!(n < plan.before_tokens);
     }
 
-    /// F2, 's 12-chunk always-cap case: every call hits the cap (a re-condense gives its
+    /// The 12-chunk always-cap case: every call hits the cap (a re-condense gives its
     /// piece back, capped). The cut keeps the last chunk's summary, not chunk 1's.
     #[test]
     fn t31_twelve_chunks_always_capped_keep_the_last_chunks_summary() {
@@ -4865,7 +4864,7 @@ mod tests {
         assert!(!w.summary.contains("k1w"), "chunk 1's summary goes first");
     }
 
-    /// F3: an always-capped model over 4 chunks. Every chunk call and
+    /// An always-capped model over 4 chunks. Every chunk call and
     /// every re-condense piece call gets its one retry, and none of them uses up the extra
     /// passes: all 3 re-condense passes still run.
     #[test]
@@ -4897,7 +4896,7 @@ mod tests {
         assert!(!w.summary_omitted);
     }
 
-    /// F5: chunk 1 fails twice. The client's earlier summary it read
+    /// Chunk 1 fails twice. The client's earlier summary it read
     /// stays word for word at the top of the joined summary, flagged `summary_failed`.
     #[test]
     fn t33_chunk_1_failing_twice_keeps_the_earlier_summary_word_for_word() {
@@ -4937,7 +4936,7 @@ mod tests {
         assert!(!w.unwrap().summary_failed);
     }
 
-    /// F1/F4: every call returns 120% of its input. More pieces each
+    /// Every call returns 120% of its input. More pieces each
     /// extra pass; the inner calls stay within the logged bound.
     #[test]
     fn t35_a_growing_stub_stays_within_the_call_bound() {
@@ -5021,7 +5020,7 @@ mod tests {
         assert!(!w.summary_failed);
     }
 
-    /// G1 / (no): a re-condense piece that fails twice keeps its text, so
+    /// A re-condense piece that fails twice keeps its text, so
     /// `summary_failed` stays false; `summary_cut` reports any cut of it.
     #[test]
     fn t37_a_failed_recondense_piece_does_not_set_summary_failed() {
@@ -5065,7 +5064,7 @@ mod tests {
         out.join("\n")
     }
 
-    /// G5, one chunk: the final cut keeps the FACTS and OPEN
+    /// One chunk: the final cut keeps the FACTS and OPEN
     /// lines of the newest draft while its narrative goes, oldest first.
     #[test]
     fn t39_a_single_chunk_cut_keeps_facts_and_open_and_drops_narrative() {
@@ -5102,7 +5101,7 @@ mod tests {
         assert!(narr.iter().all(|l| l.split_whitespace().count() == 10));
     }
 
-    /// G5, 4 chunks: every chunk's FACTS are kept (the newest included) while the oldest
+    /// 4 chunks: every chunk's FACTS are kept (the newest included) while the oldest
     /// chunks' narrative goes first.
     #[test]
     fn t40_a_multi_chunk_cut_keeps_the_facts_and_the_newest_narrative() {
@@ -5137,7 +5136,7 @@ mod tests {
         assert!(w.summary.ends_with("k4n399"), "the newest narrative stays");
     }
 
-    /// G5: FACTS alone over the target. The narrative goes, then the oldest FACTS lines;
+    /// FACTS alone over the target. The narrative goes, then the oldest FACTS lines;
     /// the newest chunk's FACTS stay, and the summary lands within the target.
     #[test]
     fn t41_facts_over_the_target_are_cut_oldest_first_within_the_target() {
@@ -5170,7 +5169,7 @@ mod tests {
         assert!(!w.summary_failed);
     }
 
-    /// G5 at the halving cut (NotSmaller with no pass left): FACTS stay, narrative halves.
+    /// At the halving cut (NotSmaller with no pass left): FACTS stay, narrative halves.
     #[test]
     fn t42_the_halving_cut_keeps_facts() {
         let (c, s, plan) = not_smaller_case();
@@ -5186,7 +5185,7 @@ mod tests {
         assert!(c.count_prompt(&w.messages).unwrap() < plan.before_tokens);
     }
 
-    /// G2: the NotSmaller condensing pass fails (an engine error). No Drop: the halving cut
+    /// The NotSmaller condensing pass fails (an engine error). No Drop: the halving cut
     /// makes the reply smaller; one failed pass, nothing lost.
     #[test]
     fn t43_a_failed_not_smaller_pass_falls_to_the_halving_cut() {
@@ -5214,7 +5213,7 @@ mod tests {
         assert!(c.count_prompt(&w.messages).unwrap() < plan.before_tokens);
     }
 
-    /// G2: an empty summary is served as the kept turns alone (the exit before the
+    /// An empty summary is served as the kept turns alone (the exit before the
     /// NotSmaller check); they are always smaller than the prompt that triggered.
     #[test]
     fn t44_no_summary_serves_the_kept_turns_alone() {
@@ -5247,7 +5246,7 @@ mod tests {
         out
     }
 
-    /// G5 labels: exactly FACTS or OPEN, any case, markdown
+    /// Labels: exactly FACTS or OPEN, any case, markdown
     /// marks and an optional colon. Look-alike narrative lines and other labels don't match.
     #[test]
     fn t45_only_the_exact_facts_and_open_labels_open_a_section() {
@@ -5378,7 +5377,7 @@ mod tests {
         }
     }
 
-    /// No FACTS or OPEN label: the plain oldest-first cut, as before G5.
+    /// No FACTS or OPEN label: the plain oldest-first cut, as before.
     #[test]
     fn t49_without_a_label_the_cut_is_the_plain_oldest_first_cut() {
         let c = Words { n_ctx: 4096 };
@@ -5397,15 +5396,15 @@ mod tests {
         assert!(cut_summary(&text, 64, &c).ends_with("bn99"));
     }
 
-    // ── Fix 1 (always append) and Fix 2 (sentence repeat guard)
+    // ── Always append and the sentence repeat guard
     // 11-25. New tests only; no existing test changed. ──
 
-    const M5_OLD: &str =
+    const APPEND_OLD: &str =
         "FACTS:\n- name=Ada\n- ticket=7281\n\nOPEN:\nnone\n\nThe user set up a ledger.";
 
     /// A chat whose compression reads `old` as the earlier summary in a single chunk 1 that
-    /// has turns of its own (Fix 1's scope).
-    fn m5_plan(old: &str) -> (Split, CompressPlan, Words) {
+    /// has turns of its own (the always-append scope).
+    fn append_plan(old: &str) -> (Split, CompressPlan, Words) {
         let c = Words { n_ctx: 4096 };
         let s = split(&chat(20, 100, "q"));
         let plan = plan_of(decide(Overflow::Compress, &s, Some(old), None, &c).unwrap());
@@ -5416,10 +5415,10 @@ mod tests {
 
     /// A relist of the earlier summary that loops at the cap (mode B): the repeat cut keeps
     /// only carried lines plus one new line.
-    const M5_RUNAWAY: &str = "FACTS:\n- name=Ada\n- ticket=7281\n- db=duckdb\nThe user set up a ledger.\nThe user set up a ledger.\nThe user set up a ledger.";
+    const APPEND_RUNAWAY: &str = "FACTS:\n- name=Ada\n- ticket=7281\n- db=duckdb\nThe user set up a ledger.\nThe user set up a ledger.\nThe user set up a ledger.";
 
     /// The other chunks' summary (the plan has more than one chunk).
-    const M5_LATER: &str = "FACTS:\n- later=1";
+    const APPEND_LATER: &str = "FACTS:\n- later=1";
 
     /// Chunk 1's first-pass calls (the call, its retry, the append).
     fn chunk1(passes: &[Pass]) -> Vec<Pass> {
@@ -5439,7 +5438,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix2_sentence_guard_cuts_one_line_loops_only() {
+    fn sentence_guard_cuts_one_line_loops_only() {
         // A one-line runaway (no newline): the line cut never fires, the sentence guard does,
         // before the 2nd occurrence, keeping the facts written first.
         let looped = format!(
@@ -5474,7 +5473,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix2_repeated_short_list_values_are_not_a_loop() {
+    fn sentence_guard_repeated_short_list_values_are_not_a_loop() {
         // value fragments that
         // repeat in a varied list are not a loop, so nothing is cut.
         for text in [
@@ -5492,7 +5491,7 @@ mod tests {
             Some("FACTS: x=1. Decision: none yet.")
         );
         // On a Length stop the varied list is a long summary, not a runaway: retried, not
-        // accepted cut (no carried summary, so out of Fix 1's scope).
+        // accepted cut (no carried summary, so outside the always-append scope).
         let c = Words { n_ctx: 4096 };
         let s = split(&chat(20, 100, "q"));
         let plan = plan_of(decide(Overflow::Compress, &s, None, None, &c).unwrap());
@@ -5508,7 +5507,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix2_runs_on_length_stops_only_and_marks_a_runaway() {
+    fn sentence_guard_runs_on_length_stops_only_and_marks_a_runaway() {
         let c = Words { n_ctx: 4096 };
         let s = split(&chat(20, 100, "q"));
         let plan = plan_of(decide(Overflow::Compress, &s, None, None, &c).unwrap());
@@ -5519,8 +5518,8 @@ mod tests {
             .unwrap();
         assert!(w.summary.contains(stop), "{}", w.summary);
         assert_eq!(w.debug.repeat_stop_fires, 0);
-        // The same loop at the cap: cut by Fix 2, a runaway (cap_runaway, not cap_long), and
-        // out of Fix 1's scope (no earlier summary) accepted by the size check as before.
+        // The same loop at the cap: cut by the sentence repeat guard, a runaway (cap_runaway, not cap_long), and
+        // outside the always-append scope (no earlier summary) accepted by the size check as before.
         let w = Scripted::new(vec![capped(stop), fin("FACTS: two.")])
             .run(&s, &plan, &c)
             .unwrap();
@@ -5534,14 +5533,14 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix1_runaway_with_an_earlier_summary_appends_the_new_turns() {
-        let (s, plan, c) = m5_plan(M5_OLD);
+    fn runaway_with_an_earlier_summary_appends_the_new_turns() {
+        let (s, plan, c) = append_plan(APPEND_OLD);
         let append = "FACTS:\n- name=Ada\n- t4a=vera_calc.rs\n- bud=3300\n\nOPEN:\n- check nightly\n\nThe user picked a file.";
         let (w, passes) = run_with(&s, &plan, &c, &mut |p| match p.call {
-            _ if p.chunk != 1 => gen(M5_LATER, SummaryEnd::Stop),
-            Call::First => gen(M5_RUNAWAY, SummaryEnd::Length),
+            _ if p.chunk != 1 => gen(APPEND_LATER, SummaryEnd::Stop),
+            Call::First => gen(APPEND_RUNAWAY, SummaryEnd::Length),
             Call::Append => gen(append, SummaryEnd::Stop),
-            Call::Retry => panic!("no retry for a runaway in Fix 1's scope"),
+            Call::Retry => panic!("no retry for a runaway in the always-append scope"),
         });
         let w = w.unwrap();
         let passes = chunk1(&passes);
@@ -5560,7 +5559,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("[0 SUMMARY]"));
-        let budget = (plan.target - c.count_text(M5_OLD)).max(SUMMARY_FLOOR);
+        let budget = (plan.target - c.count_text(APPEND_OLD)).max(SUMMARY_FLOOR);
         assert_eq!(passes[1].target, budget);
         assert_eq!(
             passes[1].instruction,
@@ -5588,13 +5587,13 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix1_a_failed_append_keeps_the_earlier_summary_and_both_cut_texts_new_lines() {
-        let (s, plan, c) = m5_plan(M5_OLD);
+    fn a_failed_append_keeps_the_earlier_summary_and_both_cut_texts_new_lines() {
+        let (s, plan, c) = append_plan(APPEND_OLD);
         // The append runs away too: its own cut text adds its new lines after the first's.
         let own = "FACTS:\n- t4a=vera_calc.rs\nThe user picked a file.\nThe user picked a file.";
         let (w, passes) = run_with(&s, &plan, &c, &mut |p| match p.call {
-            _ if p.chunk != 1 => gen(M5_LATER, SummaryEnd::Stop),
-            Call::First => gen(M5_RUNAWAY, SummaryEnd::Length),
+            _ if p.chunk != 1 => gen(APPEND_LATER, SummaryEnd::Stop),
+            Call::First => gen(APPEND_RUNAWAY, SummaryEnd::Length),
             _ => gen(own, SummaryEnd::Length),
         });
         let w = w.unwrap();
@@ -5620,8 +5619,8 @@ mod tests {
             gen("   ", SummaryEnd::Stop),
         ] {
             let (w, passes) = run_with(&s, &plan, &c, &mut |p| match p.call {
-                _ if p.chunk != 1 => gen(M5_LATER, SummaryEnd::Stop),
-                Call::First => gen(M5_RUNAWAY, SummaryEnd::Length),
+                _ if p.chunk != 1 => gen(APPEND_LATER, SummaryEnd::Stop),
+                Call::First => gen(APPEND_RUNAWAY, SummaryEnd::Length),
                 _ => append.clone(),
             });
             let w = w.unwrap();
@@ -5636,23 +5635,23 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix1_all_lines_already_carried_is_the_earlier_summary_flagged_cut() {
-        let (s, plan, c) = m5_plan(M5_OLD);
+    fn all_lines_already_carried_is_the_earlier_summary_flagged_cut() {
+        let (s, plan, c) = append_plan(APPEND_OLD);
         let relist = "FACTS:\n- name=Ada\nThe user set up a ledger.\nThe user set up a ledger.";
         let (w, _) = run_with(&s, &plan, &c, &mut |p| {
             if p.chunk != 1 {
-                gen(M5_LATER, SummaryEnd::Stop)
+                gen(APPEND_LATER, SummaryEnd::Stop)
             } else {
                 gen(relist, SummaryEnd::Length)
             }
         });
         let w = w.unwrap();
-        assert_eq!(w.summary.split(M5_LATER).next().unwrap().trim(), M5_OLD);
+        assert_eq!(w.summary.split(APPEND_LATER).next().unwrap().trim(), APPEND_OLD);
         assert!(w.summary_cut && !w.summary_failed);
     }
 
     #[test]
-    fn m5_fix1_no_append_when_the_earlier_summary_fills_the_target() {
+    fn no_append_when_the_earlier_summary_fills_the_target() {
         // earlier summary >= target: skip, summary_failed.
         let c = Words { n_ctx: 4096 };
         let s = split(&chat(20, 100, "q"));
@@ -5684,7 +5683,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix1_not_when_the_earlier_summary_is_split() {
+    fn no_append_when_the_earlier_summary_is_split() {
         // c:1112-1127: chunk 1 is the earlier summary's first part alone, with no turns.
         let c = Words { n_ctx: 4096 };
         let s = split(&chat(3, 380, "latest"));
@@ -5710,15 +5709,15 @@ mod tests {
     }
 
     #[test]
-    fn m5_fix1_a_retry_then_an_append_stays_within_call_bound() {
-        let (s, plan, c) = m5_plan(M5_OLD);
+    fn a_retry_then_an_append_stays_within_call_bound() {
+        let (s, plan, c) = append_plan(APPEND_OLD);
         let (w, passes) = run_with(&s, &plan, &c, &mut |p| match p.call {
-            _ if p.chunk != 1 => gen(M5_LATER, SummaryEnd::Stop),
+            _ if p.chunk != 1 => gen(APPEND_LATER, SummaryEnd::Stop),
             // A long summary (no loop): retried, as before.
             Call::First => gen(&lines_of("x", 2000), SummaryEnd::Length),
             // The retry runs away: append. The First call's long (non-loop) text is not a cut
             // prefix, so a failed append would join only the retry's (spec).
-            Call::Retry => gen(M5_RUNAWAY, SummaryEnd::Length),
+            Call::Retry => gen(APPEND_RUNAWAY, SummaryEnd::Length),
             Call::Append => gen("FACTS:\n- t4a=vera_calc.rs", SummaryEnd::Stop),
         });
         let w = w.unwrap();
@@ -5738,7 +5737,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_join_new_lines_exact_trimmed_and_section_aware() {
+    fn join_new_lines_exact_trimmed_and_section_aware() {
         // Trimmed exact match; bare headers dropped; FACTS lines go under FACTS.
         let carried = "FACTS:\n- name is Ada\n\nOPEN:\n- pick a db\n\nWe talked.";
         let got = join_new_lines(
@@ -5767,9 +5766,9 @@ mod tests {
     }
 
     #[test]
-    fn m5_join_keeps_a_stale_carried_value_before_its_appended_override() {
+    fn join_new_lines_keeps_a_stale_carried_value_before_its_appended_override() {
         // Current behavior pinned, not a fix: the join has no
-        // supersession, so both values stay and the stale one comes first (r5 §7, HELD).
+        // supersession, so both values stay and the stale one comes first.
         assert_eq!(
             join_new_lines(
                 "FACTS:\n- db=duckdb\n- name=Ada",
@@ -5777,11 +5776,11 @@ mod tests {
             ),
             "FACTS:\n- db=duckdb\n- name=Ada\n- db=postgres"
         );
-        // End to end through Fix 1's append.
+        // End to end through the append.
         let old = "FACTS:\n- db=duckdb\n- name=Ada\n\nOPEN:\nnone";
-        let (s, plan, c) = m5_plan(old);
+        let (s, plan, c) = append_plan(old);
         let (w, _) = run_with(&s, &plan, &c, &mut |p| match p.call {
-            _ if p.chunk != 1 => gen(M5_LATER, SummaryEnd::Stop),
+            _ if p.chunk != 1 => gen(APPEND_LATER, SummaryEnd::Stop),
             Call::First => gen(
                 "FACTS:\n- db=duckdb\nThe user set up a ledger.\nThe user set up a ledger.",
                 SummaryEnd::Length,
@@ -5799,7 +5798,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_join_new_lines_misses_a_paraphrased_carried_line() {
+    fn join_new_lines_misses_a_paraphrased_carried_line() {
         // the join compares exactly, so a reworded copy of a
         // carried fact is "new" and both stay. Documented, not fixed.
         let got = join_new_lines(

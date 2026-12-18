@@ -1,4 +1,4 @@
-//! F2: Qwen1.5-MoE (`qwen2moe`) on the real GGUF: config, loader shape checks and tokenizer.
+//! Qwen1.5-MoE (`qwen2moe`) on the real GGUF: config, loader shape checks and tokenizer.
 //! No forward pass: only GGUF metadata and tensor descriptors are read (weights stay mmapped
 //! and untouched). Loads `$ARTIFICER_TEST_MODELS/Qwen1.5-MoE-A2.7B-Chat.Q4_K_M.gguf`; prints a
 //! `skip:` line and passes when the variable is unset or the file is absent.

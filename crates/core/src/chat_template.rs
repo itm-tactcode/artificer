@@ -691,7 +691,7 @@ fn wants_typed_content(
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    // Keyed by the full template text (V5-02): a hash key could collide and hand one
+    // Keyed by the full template text: a hash key could collide and hand one
     // template another's answer. Capped by entry count and total key bytes.
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     const MAX_ENTRIES: usize = 64;
@@ -1176,7 +1176,7 @@ mod tests {
         assert_eq!(p.text(), "5 1");
     }
 
-    /// V5-02: the typed-content cache is keyed by the full template text, so two templates
+    /// The typed-content cache is keyed by the full template text, so two templates
     /// never share an answer, in either order, and lookups stay right after the cache is
     /// filled past its cap.
     #[test]

@@ -3,7 +3,7 @@
 //! These run before any decoder sees the data. They read the dimensions and check them against the limits the
 //! moment the header (`IHDR` / `SOFn`) is read, refuse animation chunks, and refuse truncated files (no `IEND` /
 //! `EOI`, or a chunk/segment running past the end). A PNG must end exactly at `IEND` (anything after it is refused).
-//! A JPEG ends at the `EOI` of its first image; every byte after that is ignored (owner decision, 9:51 PM ET Dec 16:
+//! A JPEG ends at the `EOI` of its first image; every byte after that is ignored (
 //! motion photos and MPO append a video or more JPEGs there). Pixel data (`IDAT` payloads, JPEG entropy-coded segments) is
 //! stepped over, not decoded; CRCs are checked later by the PNG decoder.
 
@@ -172,7 +172,7 @@ pub(crate) fn walk_jpeg(b: &[u8], limits: &ImageLimits) -> Result<JpegHeader, Im
     let mut pos = 2usize;
     let mut header: Option<JpegHeader> = None;
     let mut scans = 0usize;
-    // APPn/COM metadata budget of the first image (red-team finding V2-01).
+    // APPn/COM metadata budget of the first image.
     let mut meta_segments = 0usize;
     let mut meta_bytes = 0usize;
     loop {
@@ -198,7 +198,7 @@ pub(crate) fn walk_jpeg(b: &[u8], limits: &ImageLimits) -> Result<JpegHeader, Im
                 if scans == 0 {
                     return Err(malformed(JPEG, "no scan data"));
                 }
-                // Owner decision (9:51 PM ET Dec 16): trailing bytes after the first image are discarded.
+                // Trailing bytes after the first image are discarded.
                 return Ok(JpegHeader { end: pos, ..hdr });
             }
             0xD8 => return Err(malformed(JPEG, "unexpected SOI")),
@@ -300,7 +300,7 @@ pub(crate) fn walk_jpeg(b: &[u8], limits: &ImageLimits) -> Result<JpegHeader, Im
             _ => {
                 if matches!(m, 0xE0..=0xEF | 0xFE) {
                     // Refuse Extended XMP (APP1): zune-jpeg re-sorts every stored Extended XMP segment after each
-                    // marker, which is quadratic in their number (red-team finding V2-01, CPU DoS). Metadata is ignored
+                    // marker, which is quadratic in their number (CPU DoS). Metadata is ignored
                     // anyway.
                     if m == 0xE1 && b[seg..end].starts_with(EXT_XMP_ID) {
                         return Err(ImageError::UnsupportedFeature {

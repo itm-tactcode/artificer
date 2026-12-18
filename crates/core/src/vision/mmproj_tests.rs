@@ -839,7 +839,7 @@ fn gguf_format_errors_do_not_echo_file_strings() {
         assert_no_leak(e, &[&path, "secret", "leak.gguf", "/", "qa/"]);
     };
     let m = SynthMmproj::smolvlm_tiny();
-    // Review note 1 repro: a path-like tensor name with n_dims = 0.
+    // Repro: a path-like tensor name with n_dims = 0.
     let zero_dims = m
         .build_with(|_, t| {
             t.push(gguf::synth::SynthTensor {
@@ -940,7 +940,7 @@ fn raised_limits_do_not_overflow_patch_count() {
 
 #[test]
 fn raised_limits_do_not_overflow_idefics3_projector_width() {
-    // Review note: the Idefics3 projector input width n_embd * s * s uses checked_mul. With
+    // The Idefics3 projector input width n_embd * s * s uses checked_mul. With
     // caller-raised limits, n_embd 2^33 and s 2^16 give 2^65, which would wrap a u64.
     let unlimited = MmprojLimits {
         max_image_size: u64::MAX,

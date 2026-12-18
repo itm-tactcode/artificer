@@ -6,7 +6,7 @@
 use super::*;
 use crate::server::api_key::ApiKey;
 
-const KEY: &str = "n1-s3cret-key";
+const KEY: &str = "snapshot-s3cret-key";
 
 fn leak_key(value: &str) -> &'static ApiKey {
     Box::leak(Box::new(ApiKey::from_value(Some(value.into())).unwrap()))
@@ -31,7 +31,7 @@ impl Drop for ClearGap {
 }
 
 #[test]
-fn n1_client_does_not_attach_the_key_to_a_builtin_server_if_active_swaps_mid_call() {
+fn client_does_not_attach_the_key_to_a_builtin_server_if_active_swaps_mid_call() {
     let _clear = ClearGap;
     // A reused keyed server has the key armed. Mid-call, the test hook swaps
     // `active` to a built-in server at a different address (same interleaving

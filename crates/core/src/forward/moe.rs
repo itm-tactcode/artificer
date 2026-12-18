@@ -275,7 +275,7 @@ mod tests {
         assert!(sel.is_empty());
     }
 
-    // --- F2: Qwen2-MoE shared expert ---
+    // --- Qwen2-MoE shared expert ---
 
     #[test]
     fn sigmoid_values_and_saturation() {

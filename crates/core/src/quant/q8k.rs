@@ -1359,7 +1359,7 @@ mod tests {
             );
             checked += 1;
         }
-        // Extreme f16 d / dmin from #47's q4k_rows set: zero, subnormal, negative, largest
+        // Extreme f16 d / dmin from the q4k_rows set: zero, subnormal, negative, largest
         // finite; plus all-zero weight blocks, and all-zero activations.
         const F16S: [u16; 8] = [
             0x3C00, 0x2E66, 0x7BFF, 0x0001, 0x0000, 0xB800, 0x1400, 0xFBFF,

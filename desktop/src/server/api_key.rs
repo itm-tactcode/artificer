@@ -1,4 +1,4 @@
-//! Desktop key option L2 (0.1.2): the app reads `ARTIFICER_API_KEY` from its own
+//! Desktop key option (0.1.2): the app reads `ARTIFICER_API_KEY` from its own
 //! environment once and, when the server on the reuse address (`127.0.0.1:8080`) asks for a
 //! key (`401` without it, after an Artificer-shaped `/health`), sends it as
 //! `Authorization: Bearer` on the reuse check and on every client call to that server. The
@@ -40,8 +40,8 @@ pub fn trust_from_env() -> bool {
 
 /// The key from the environment. `usable` is false for a value the client would refuse to put
 /// in a header (not UTF-8, or anything outside visible ASCII); such a key is never sent. A
-/// keyed server is then reported as `key-unusable` (a distinct line from C9, in the same
-/// P5/P6 HEALTH hint slot and style; nothing new is drawn).
+/// keyed server is then reported as `key-unusable` (a distinct line, in the same
+/// keyed-server HEALTH hint slot and style; nothing new is drawn).
 pub struct ApiKey {
     value: String,
     usable: bool,

@@ -58,7 +58,7 @@ function open(opts) {
   });
 }
 
-test("pr3 F4: shownOverflow follows what resolveOverflow sends, and is unchanged without overflow_modes", () => {
+test("shownOverflow follows what resolveOverflow sends, and is unchanged without overflow_modes", () => {
   // Drop-only server: the panel shows Drop whatever the choice.
   assert.equal(S.shownOverflow("compress", "cuda", 8192, ["drop"]), "drop");
   assert.equal(S.shownOverflow("auto", "cuda", 8192, ["drop"]), "drop");
@@ -75,7 +75,7 @@ test("pr3 F4: shownOverflow follows what resolveOverflow sends, and is unchanged
   assert.equal(S.shownOverflow("compress", "cuda", 8192), "compress");
 });
 
-test("pr3 F4: whenever a mode is sent, the panel shows that mode; a flagged pair sends neither compress_at nor summary_target", () => {
+test("Whenever a mode is sent, the panel shows that mode; a flagged pair sends neither compress_at nor summary_target", () => {
   const settings = ["auto", "compress", "drop"];
   const backends = ["cuda", "cpu", null];
   const modeSets = [null, [], ["drop"], ["compress"], ["compress", "drop"], ["compress", "drop", "error"], ["error"]];
@@ -102,7 +102,7 @@ test("pr3 F4: whenever a mode is sent, the panel shows that mode; a flagged pair
   assert.ok(cases > 3000);
 });
 
-test("pr3 F4: a drop-only server on a GPU model shows Drop, checks the saved pair against Drop, and sends Drop's limits", { timeout: 60000 }, async () => {
+test("A drop-only server on a GPU model shows Drop, checks the saved pair against Drop, and sends Drop's limits", { timeout: 60000 }, async () => {
   const w = open({ info: info(), overflow: { compress_at: 60, summary_size: 30 } });
   await w.ready();
   w.q(".opt-btn").click();
@@ -115,7 +115,7 @@ test("pr3 F4: a drop-only server on a GPU model shows Drop, checks the saved pai
   assert.deepEqual(w.st.overflow, { compress_at: 60, summary_size: 30 }, "the saved pair is untouched");
 });
 
-test("pr3 F4: a drop-only server with a saved Drop trigger the model can't take shows 'Not used' and sends no compress_at", { timeout: 60000 }, async () => {
+test("A drop-only server with a saved Drop trigger the model can't take shows 'Not used' and sends no compress_at", { timeout: 60000 }, async () => {
   const w = open({ info: info({ n_ctx: 2048 }), overflow: { compress_at: 90, summary_size: 30 } });
   await w.ready();
   w.q(".opt-btn").click();
@@ -128,7 +128,7 @@ test("pr3 F4: a drop-only server with a saved Drop trigger the model can't take 
   assert.deepEqual(w.st.overflow, { compress_at: 90, summary_size: 30 });
 });
 
-test("pr3 F4: a server that advertises Compress too is unchanged: the same pair is flagged under Compress and not sent", { timeout: 60000 }, async () => {
+test("A server that advertises Compress too is unchanged: the same pair is flagged under Compress and not sent", { timeout: 60000 }, async () => {
   const w = open({ info: info({ overflow_modes: ["compress", "drop"] }), overflow: { compress_at: 60, summary_size: 30 } });
   await w.ready();
   w.q(".opt-btn").click();

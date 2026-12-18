@@ -1,25 +1,25 @@
-/* Artificer 0.1.2 window pieces: Option B (CHANGE
-   while the runtime starts), the dead-listener watchdog and the keyed-server notice (key L2).
+/* Artificer 0.1.2 window pieces: CHANGE
+   while the runtime starts, the dead-listener watchdog and the keyed-server notice.
    Pure, like app-state.js: app.js applies the result to the DOM. Loaded by index.html after
    app-state.js and before app.js (window.ArtificerRuntimeWatch), and by
-   desktop/tests/pr8-runtime-watch.test.cjs under `node --test` (module.exports).
+   desktop/tests/runtime-watch.test.cjs under `node --test` (module.exports).
 
    The notice strings are used exactly, plus the
-   gap-7 line for an unusable env key (key-unusable). Copy never names a compute backend, a
-   CLI command or a picker tool, and never a fixed port; it may name a detected one (C8, C9,
-   and the gap-7 line). No string ever holds an API key. */
+   line for an unusable env key (key-unusable). Copy never names a compute backend, a
+   CLI command or a picker tool, and never a fixed port; it may name a detected one (the key notices,
+   and the unusable-key line). No string ever holds an API key. */
 (function (root) {
-  var SWITCHING = "Switching to {file}\u2026"; // C1
-  var STOPPED_LINE = "The runtime stopped responding."; // C2
-  var STOPPED_DETAIL = "No answer from {endpoint} for {N} s."; // C3
-  var STOPPED_RUNTIME = "runtime: stopped responding"; // C4
-  var EXITED_LINE = "The runtime exited."; // C5
-  var EXITED_DETAIL = "Exit code {code}."; // C6 (or the OS's own error text)
-  var EXITED_RUNTIME = "runtime: exited"; // C7
+  var SWITCHING = "Switching to {file}\u2026";
+  var STOPPED_LINE = "The runtime stopped responding.";
+  var STOPPED_DETAIL = "No answer from {endpoint} for {N} s.";
+  var STOPPED_RUNTIME = "runtime: stopped responding";
+  var EXITED_LINE = "The runtime exited.";
+  var EXITED_DETAIL = "Exit code {code}."; // (or the OS's own error text)
+  var EXITED_RUNTIME = "runtime: exited";
   var KEY_NEEDED =
-    "The server already running on port {port} needs an API key, so Artificer started its own."; // C8
+    "The server already running on port {port} needs an API key, so Artificer started its own.";
   var KEY_REJECTED =
-    "The server already running on port {port} didn\u2019t accept the API key, so Artificer started its own."; // C9
+    "The server already running on port {port} didn\u2019t accept the API key, so Artificer started its own.";
   var KEY_UNUSABLE =
     "The server on port {port} needs an API key, and the one set for Artificer can\u2019t be used, so Artificer started its own.";
   /* 0.1.4: a key is set, but the opt-in to send it to another server is off (README). */
@@ -48,14 +48,14 @@
     return errText(err).indexOf(SUPERSEDED) === 0;
   }
 
-  /* Option B: CHANGE stays usable while the runtime itself starts (the built-in server is
+  /* CHANGE stays usable while the runtime itself starts (the built-in server is
      starting with a file), not while a file loads into a server that is already up
      (cancellable load is deferred). */
   function changeDuringStart(state, ctx, server) {
     return state === "starting" && !(ctx && ctx.runtimeUp) && !server;
   }
 
-  /* Host:port only (C3): anything else (a URL, credentials) is cut down or dropped. */
+  /* Host:port only: anything else (a URL, credentials) is cut down or dropped. */
   function hostPort(endpoint) {
     var s = String(endpoint || "").replace(/^\s+|\s+$/g, "");
     s = s.replace(/^[a-z]+:\/\//i, "");
@@ -65,8 +65,8 @@
   }
 
   /* A runtime event from the watchdog or the server thread → what the window shows, or null.
-       { kind: "unresponsive", endpoint, window_s } → C2 / C3 / C4
-       { kind: "exited", error, exit_code? }        → C5 / C6 / C7 */
+       { kind: "unresponsive", endpoint, window_s } → the stopped line, detail and runtime text
+       { kind: "exited", error, exit_code? }        → the exited line, detail and runtime text */
   function watchdogFromEvent(ev) {
     if (!ev) return null;
     if (ev.kind === "unresponsive") {
@@ -102,11 +102,11 @@
 
   /* app-state.js viewFor's result, adjusted for (a new object; v is not changed).
      extra: { server, switchingTo, watch, hasTurns, hint }
-       - Option B (P1, P2): CHANGE enabled in its outline look while the runtime starts; after a
-         CHANGE there, the line reads C1. WEIGHTS "Loading…" stays the only spinner.
-       - Watchdog (P3, P4): state 4 with the C2–C7 copy. With turns in the transcript the
+       - CHANGE enabled in its outline look while the runtime starts; after a
+         CHANGE there, the line reads the switching text. WEIGHTS "Loading…" stays the only spinner.
+       - Watchdog: state 4 with the stopped/exited copy. With turns in the transcript the
          line/detail/RETRY block becomes a dashed card at its end (retryCard).
-       - Keyed server (P5, P6): the hint shows under HEALTH in state 3. */
+       - Keyed server: the hint shows under HEALTH in state 3. */
   function adjustView(v, state, ctx, extra) {
     var out = {};
     for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) out[k] = v[k];

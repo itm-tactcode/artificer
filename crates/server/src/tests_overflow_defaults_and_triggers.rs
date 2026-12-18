@@ -176,7 +176,7 @@ fn state_with(serve: ServeSettings) -> Option<Arc<AppState>> {
         control,
         backend: tokio::sync::RwLock::new(engine.backend_status().clone()),
         engine: tokio::sync::Mutex::new(engine),
-        model_id: tokio::sync::RwLock::new("pr2-test".into()),
+        model_id: tokio::sync::RwLock::new("overflow-test".into()),
         load_opts: EngineLoadOptions::default(),
         limits: crate::RequestLimits::default(),
         metrics: ServerMetrics::default(),
@@ -488,7 +488,7 @@ async fn the_reply_cap_holds_max_tokens_and_the_plain_route_fits_the_room_left()
 }
 
 async fn rpc(state: &Arc<AppState>, method: &str, params: Value) -> Value {
-    let request = json!({"jsonrpc": "2.0", "id": "pr2", "method": method, "params": params});
+    let request = json!({"jsonrpc": "2.0", "id": "overflow-rpc", "method": method, "params": params});
     let resp = crate::mcp::mcp_http(State(Arc::clone(state)), request.to_string()).await;
     serde_json::from_str(&body(resp).await.1).unwrap()
 }
@@ -647,7 +647,7 @@ fn the_trigger_is_held_to_leave_the_reply_reserve() {
 
 #[test]
 fn a_compress_flag_resolves_to_drop_on_a_model_under_4096() {
-    // N6: refused at startup; after a swap to a smaller model it resolves like the default.
+    // Refused at startup; after a swap to a smaller model it resolves like the default.
     let gpu = cuda(BackendKind::Cuda, None);
     assert_eq!(
         resolve_overflow(None, Some(Overflow::Compress), &gpu, 2048),
@@ -720,7 +720,7 @@ async fn an_explicit_compress_under_4096_is_refused_once_the_chat_reaches_the_tr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn too_long_errors_keep_the_desktops_words_on_both_paths() {
     // The desktop's "too long for the model" notice matches "context length exceeded".
-    // N5: the stream chunk's `type` matches the non-stream 400.
+    // The stream chunk's `type` matches the non-stream 400.
     let Some(state) = state_with(error_flag()) else {
         return;
     };
@@ -750,7 +750,7 @@ async fn too_long_errors_keep_the_desktops_words_on_both_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_with_no_user_message_over_the_context_is_400_context_length_exceeded() {
-    // N4: no user turn to drop or summarize; was a 500 with code null from the runtime.
+    // No user turn to drop or summarize; was a 500 with code null from the runtime.
     let Some(state) = state_with(ServeSettings::default()) else {
         return;
     };
@@ -798,7 +798,7 @@ async fn a_chat_with_no_user_message_over_the_context_is_400_context_length_exce
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_plain_stream_reports_a_generation_error_in_its_final_chunk() {
-    // N8: the plain route's streaming generation-error branch, entered directly (the
+    // The plain route's streaming generation-error branch, entered directly (the
     // server default now answers an over-context chat before it gets there).
     let Some(state) = state_with(ServeSettings::default()) else {
         return;
@@ -824,7 +824,7 @@ async fn the_plain_stream_reports_a_generation_error_in_its_final_chunk() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_swap_the_trigger_leaves_the_reply_reserve_and_compress_resolves_to_drop() {
-    // N6: flags checked against an 8k startup model (`--overflow compress --compress-at 0.9`),
+    // Flags checked against an 8k startup model (`--overflow compress --compress-at 0.9`),
     // then `POST /v1/models/load` of the 2k model.
     let Some(state) = state_with(flags(Some(Overflow::Compress), Some(0.9), None)) else {
         return;
@@ -858,7 +858,7 @@ async fn after_a_swap_the_trigger_leaves_the_reply_reserve_and_compress_resolves
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn error_mode_ignores_request_trigger_fields() {
-    // N11: "ignored under error" (request field docs): not checked either.
+    // "Ignored under error" (request field docs): not checked either.
     let Some(state) = state_with(ServeSettings::default()) else {
         return;
     };
@@ -880,7 +880,7 @@ fn passed_trigger_flags_are_checked_as_compress_whatever_the_mode() {
     let cpu = BackendStatus::cpu();
     for overflow in [None, Some(Overflow::Drop), Some(Overflow::Error)] {
         let e = check_serve_settings(&flags(overflow, Some(0.55), None), &cpu, 8192).unwrap_err();
-        // L2: the no-loop rule reads from summary_target, which was not passed.
+        // The no-loop rule reads from summary_target, which was not passed.
         assert!(
             e.starts_with("the default summary_target plus the kept turns"),
             "{e}"
@@ -945,7 +945,7 @@ fn request_compress_at_errors_never_name_the_serve_flag() {
 
 #[test]
 fn compress_runs_on_valid_settings_however_it_was_picked() {
-    // / N6: server settings that fail the compress rules at this context (a flag
+    // Server settings that fail the compress rules at this context (a flag
     // checked on another model, or a request picking compress) fall back to the defaults.
     let bad = CompressSettings {
         compress_at: 0.55,

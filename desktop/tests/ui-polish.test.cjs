@@ -1,7 +1,7 @@
 // node --test desktop/tests/  (no dependencies)
 // 0.1.3 desktop UI polish, the pure helpers: the live context meter (app-state.js liveMeterUsed and
 // meterView's estimate), the dropped-question note (thinking.js noticeText dropped) and the live
-// thinking timer (thinking.js liveThinkingMs). The window side is p013-ui-polish-window.test.cjs.
+// thinking timer (thinking.js liveThinkingMs). The window side is ui-polish-window.test.cjs.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const S = require("../dist/app-state.js");

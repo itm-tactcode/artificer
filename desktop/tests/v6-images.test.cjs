@@ -129,7 +129,7 @@ test("magic bytes decide PNG or JPEG, not the declared type", () => {
   assert.equal(I.dataUrlProblem("data:image/png;base64,"), I.READ_ERROR);
 });
 
-test("N1/V6-02: 0-based bridge image errors map to the exact image (including single-image sends)", () => {
+test("0-based bridge image errors map to the exact image (including single-image sends)", () => {
   assert.deepEqual(
     I.serverError("image 0: Only PNG or JPEG images can be attached.", ["photo.jpg"]),
     { index: 0, text: "Image 1 (photo.jpg): Only PNG or JPEG images can be attached." }

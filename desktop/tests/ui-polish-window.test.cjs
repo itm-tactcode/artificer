@@ -106,7 +106,7 @@ test("live meter: no estimate while compressing or after a compress (the history
   assert.equal(meterNow(w), "1300");
 });
 
-test("live meter: a model load mid-reply wins over the old stream's deltas (F6)", { timeout: 40000 }, async () => {
+test("live meter: a model load mid-reply wins over the old stream's deltas", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   await w.ask("one");
@@ -256,7 +256,7 @@ test("scroll lock: no button when the transcript doesn't overflow; a downward wh
 });
 
 // 0.1.3 scroll-lock and context-meter fixes.
-test("scroll lock (F1): a wheel-up before the transcript overflows doesn't stop the follow once the reply grows", { timeout: 40000 }, async () => {
+test("scroll lock: a wheel-up before the transcript overflows doesn't stop the follow once the reply grows", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   const tr = w.q(".transcript");
@@ -280,7 +280,7 @@ test("scroll lock (F1): a wheel-up before the transcript overflows doesn't stop 
   await w.end({ content: "abc" });
 });
 
-test("scroll lock (F1): a wheel-up inside a scrollable Thinking body, or a key on it, leaves the transcript pinned", { timeout: 40000 }, async () => {
+test("scroll lock: a wheel-up inside a scrollable Thinking body, or a key on it, leaves the transcript pinned", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   const tr = w.q(".transcript");
@@ -317,7 +317,7 @@ test("scroll lock (F1): a wheel-up inside a scrollable Thinking body, or a key o
   await w.end({ content: "thinking more more more" });
 });
 
-test("live meter (F2): a late chunk after chat_stream resolves keeps the server's total", { timeout: 40000 }, async () => {
+test("live meter: a late chunk after chat_stream resolves keeps the server's total", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   await w.ask("one");

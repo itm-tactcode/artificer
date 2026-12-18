@@ -39,10 +39,10 @@ pub const DEFAULT_MAX_TILES: u32 = 16;
 /// output). SmolVLM-256M needs about 60 MiB per tile.
 pub const DEFAULT_ACTIVATION_BUDGET_BYTES: u64 = 512 << 20;
 
-/// Default largest accepted input side, in pixels (scope Q4 decode limit).
+/// Default largest accepted input side, in pixels.
 pub const DEFAULT_MAX_INPUT_SIDE: u32 = 8192;
 
-/// Default largest accepted input, in pixels (32 MP, scope Q4 decode limit).
+/// Default largest accepted input, in pixels (32 MP).
 pub const DEFAULT_MAX_INPUT_PIXELS: u64 = 32 << 20;
 
 /// Stop check, polled before each tile, each transformer block and the projector; return

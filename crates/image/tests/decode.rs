@@ -823,7 +823,7 @@ fn png_trailing_data_is_refused() {
     assert_eq!(decode(&png2, &lim()), Err(ImageError::TrailingData("PNG")));
 }
 
-// ---------- JPEG trailing data: only the first image (owner decision, 9:51 PM ET Dec 16) ----------
+// ---------- JPEG trailing data: only the first image ----------
 
 /// `FF E1`/`FF E2` segment carrying `payload`.
 fn app_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
@@ -1292,9 +1292,9 @@ fn mutated_inputs_never_panic() {
     assert!(ok > 0);
 }
 
-// ---------- JPEG metadata budget (red-team finding V2-01) ----------
+// ---------- JPEG metadata budget ----------
 
-/// One Extended XMP APP1 segment as in the red-team repro: identifier, 32-byte GUID, declared total size, offset.
+/// One Extended XMP APP1 segment as in the repro: identifier, 32-byte GUID, declared total size, offset.
 fn ext_xmp_segment() -> Vec<u8> {
     let mut p = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
     p.extend_from_slice(&[0u8; 32]);
@@ -1305,7 +1305,7 @@ fn ext_xmp_segment() -> Vec<u8> {
 
 #[test]
 fn jpeg_extended_xmp_dos_repro_is_refused() {
-    // red-team finding V2-01 repro, regenerated: a baseline JPEG with Extended XMP APP1 segments up to just under 8 MiB
+    // Repro, regenerated: a baseline JPEG with Extended XMP APP1 segments up to just under 8 MiB
     // (about 106k segments). zune-jpeg took about 36 s on it; the walk must refuse it at the first such segment.
     let seg = ext_xmp_segment();
     assert_eq!(seg.len(), 79);

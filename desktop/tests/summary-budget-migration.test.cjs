@@ -69,7 +69,7 @@ function open(opts) {
   });
 }
 
-test("pr3 migration: the clamp, at both ends and in between", () => {
+test("Migration: the clamp, at both ends and in between", () => {
   assert.equal(S.migrateSummarySize(128, 8192), 5); // 1.6% -> 5
   assert.equal(S.migrateSummarySize(6000, 8192), 30); // 73% -> 30
   assert.equal(S.migrateSummarySize(1000, 8192), 12); // 12.2% -> 12
@@ -81,7 +81,7 @@ test("pr3 migration: the clamp, at both ends and in between", () => {
   assert.equal(S.migrateSummarySize(0, 8192), null);
 });
 
-test("pr3 migration: a saved budget lands in overflow-settings.json, is recorded, and settings.json keeps the old key", { timeout: 40000 }, async () => {
+test("Migration: a saved budget lands in overflow-settings.json, is recorded, and settings.json keeps the old key", { timeout: 40000 }, async () => {
   for (const [budget, want] of [[128, 5], [1000, 12], [6000, 30]]) {
     const w = open({ budget });
     await w.ready();
@@ -97,7 +97,7 @@ test("pr3 migration: a saved budget lands in overflow-settings.json, is recorded
   }
 });
 
-test("pr3 migration: with no n_ctx yet nothing moves; the budget waits for a model load and is not lost", { timeout: 40000 }, async () => {
+test("Migration: with no n_ctx yet nothing moves; the budget waits for a model load and is not lost", { timeout: 40000 }, async () => {
   const w = open({ budget: 1000, info: { id: MODEL } }); // an older server: no n_ctx
   await w.ready();
   assert.equal(w.st.overflowSaves.length, 0);
@@ -117,7 +117,7 @@ test("pr3 migration: with no n_ctx yet nothing moves; the budget waits for a mod
   assert.equal(w.st.settings.reply_length, "long");
 });
 
-test("pr3 migration: a Summary size the user already set wins; the move is still recorded", { timeout: 40000 }, async () => {
+test("Migration: a Summary size the user already set wins; the move is still recorded", { timeout: 40000 }, async () => {
   const w = open({ budget: 6000, overflow: { compress_at: 70, summary_size: 10 } });
   await w.ready();
   assert.equal(w.st.overflowSaves.at(-1).summary_size, 10);
@@ -125,7 +125,7 @@ test("pr3 migration: a Summary size the user already set wins; the move is still
   assert.equal(w.st.overflowSaves.at(-1).budget_migrated, true);
 });
 
-test("pr3 migration: if the new value can't be saved, the old budget stays", { timeout: 40000 }, async () => {
+test("Migration: if the new value can't be saved, the old budget stays", { timeout: 40000 }, async () => {
   const w = open({ budget: 1000, failOverflowSave: true });
   await w.ready();
   assert.equal(w.st.settings.summary_budget, 1000);
@@ -137,7 +137,7 @@ test("pr3 migration: if the new value can't be saved, the old budget stays", { t
   assert.deepEqual(w.st.overflowSaves.at(-1), { compress_at: null, summary_size: 12, budget_migrated: true });
 });
 
-test("pr3 migration: once only: a recorded move isn't repeated, and Reset to defaults keeps the record", { timeout: 40000 }, async () => {
+test("Migration: once only: a recorded move isn't repeated, and Reset to defaults keeps the record", { timeout: 40000 }, async () => {
   // The old key is still in settings.json, the record says it moved, the user has since set 20.
   const w = open({ budget: 6000, overflow: { compress_at: null, summary_size: 20, budget_migrated: true } });
   await w.ready();
@@ -154,7 +154,7 @@ test("pr3 migration: once only: a recorded move isn't repeated, and Reset to def
   assert.equal(w.st.overflowSaves.at(-1).summary_size, null);
 });
 
-test("pr3 migration: no budget, nothing to do", { timeout: 40000 }, async () => {
+test("Migration: no budget, nothing to do", { timeout: 40000 }, async () => {
   const w = open();
   await w.ready();
   assert.equal(w.st.overflowSaves.length, 0);

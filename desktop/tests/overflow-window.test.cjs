@@ -1,7 +1,7 @@
 // node --test desktop/tests/  (no dependencies)
 // 0.1.1 in the whole window (launch-caps.test.cjs's fake DOM and bridge, plus a titlebar and
 // the 0.1.1 commands): Options and what each send carries, Enter to send, the compressing row
-// and SKIP, the summary cache (r6 §6, §11.1), dividers, fallback notes, and the real reset.
+// and SKIP, the summary cache, dividers, fallback notes, and the real reset.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -321,7 +321,7 @@ test("Compress: a failed summary shows the couldn't-compress note", { timeout: 4
   assert.equal(w.doc.querySelector(".sys-note").nextSibling, w.lastAssistant());
 });
 
-test("Drop: never shows Compressing; the divider shows once and moves on a second trim (r5 11, 12)", { timeout: 40000 }, async () => {
+test("Drop: never shows Compressing; the divider shows once and moves on a second trim", { timeout: 40000 }, async () => {
   const w = open({ info: INFO_CPU, script: [plain("a1"), plain("a2"), plain("a3", { trimmed_messages: 2 }), plain("a4", { trimmed_messages: 2 })] });
   await w.ready();
   await chat(w, ["u1", "u2", "u3"]);
@@ -338,7 +338,7 @@ test("Drop: never shows Compressing; the divider shows once and moves on a secon
   assert.equal(w.doc.querySelector(".compress-note"), null);
 });
 
-test("Stop during the reply after the early summary keeps it (r6 §11.1, QA 19)", { timeout: 40000 }, async () => {
+test("Stop during the reply after the early summary keeps it", { timeout: 40000 }, async () => {
   const w = open();
   w.script.push(plain("a1"), plain("a2"));
   w.script.push(async (args, ch) => {
@@ -378,7 +378,7 @@ test("the cache is cleared on model load", { timeout: 40000 }, async () => {
   assert.equal(w.doc.querySelectorAll(".is-trimmed").length, 0);
 });
 
-test("real reset (r5 13, 20): too long on its own clears the bubbles and the cache and refills the composer", { timeout: 40000 }, async () => {
+test("real reset: too long on its own clears the bubbles and the cache and refills the composer", { timeout: 40000 }, async () => {
   const tooLong = (args, ch) => ({ content: "", model: MODEL, finish_reason: "error", error: { message: "context length exceeded (9000 > 8192)" } });
   const w = open({ script: [plain("a1"), plain("a2"), compressing("S", 2, "a3"), tooLong] });
   await w.ready();
@@ -394,7 +394,7 @@ test("real reset (r5 13, 20): too long on its own clears the bubbles and the cac
   assert.equal("history_summary" in last.options, false);
 });
 
-test("over a cap or a 413 (r5 22): the real reset on the stream path and the non-stream path", { timeout: 40000 }, async () => {
+test("over a cap or a 413: the real reset on the stream path and the non-stream path", { timeout: 40000 }, async () => {
   const fail = (msg) => () => Promise.reject(msg);
   for (const msg of ["prompt too large (200001 chars > 200000)", "prompt too large: the request is over the server's size limit (HTTP 413)"]) {
     const w = open({ script: [plain("a1"), fail(msg)] });
@@ -413,7 +413,7 @@ test("over a cap or a 413 (r5 22): the real reset on the stream path and the non
   }
 });
 
-test("non-stream path: options are sent and trimmed_messages / compressed apply to what was sent (r5 18)", { timeout: 40000 }, async () => {
+test("non-stream path: options are sent and trimmed_messages / compressed apply to what was sent", { timeout: 40000 }, async () => {
   const w = open({ stream: false, script: [plain("a1"), plain("a2"), plain("a3", { trimmed_messages: 2 }), plain("a4", { compressed: { replaced_messages: 3, summary: "NS", kept_messages: 2 } }), plain("a5")] });
   await w.ready();
   await chat(w, ["u1", "u2", "u3"]);
@@ -429,7 +429,7 @@ test("non-stream path: options are sent and trimmed_messages / compressed apply 
   assert.equal(w.textarea().placeholder, "Message Artificer");
 });
 
-test("STOP while a reply streams is Art's amber button, and goes back to Send after", { timeout: 40000 }, async () => {
+test("STOP while a reply streams is an amber button, and goes back to Send after", { timeout: 40000 }, async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const w = open({
@@ -643,7 +643,7 @@ test("Options: under 4,096 tokens of context Compress is off, so a saved Compres
   assert.equal("summary_budget" in w2.sends[0].args.options, false); // the budget moved to Summary size
 });
 
-test("non-stream path (QA note 1): no compressing status arrives, so SKIP never shows and skip_compress is never sent", { timeout: 40000 }, async () => {
+test("non-stream path: no compressing status arrives, so SKIP never shows and skip_compress is never sent", { timeout: 40000 }, async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const saved = Object.assign(S.defaultSettings(), { overflow: "compress" });

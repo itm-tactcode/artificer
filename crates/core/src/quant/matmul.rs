@@ -1031,7 +1031,7 @@ pub(super) mod dev_q6k_q8k_tests {
     const SHAPES: [(usize, usize); 5] =
         [(2048, 72), (5632, 40), (8192, 24), (12544, 20), (256, 8200)];
 
-    /// Updated for the intentional behaviour change (owner-approved 2026-12-16): the default
+    /// Updated for the intentional behaviour change: the default
     /// is now the old flag-on selection, i.e. every whole-block Q6_K width takes the Q8_K path,
     /// whatever `n` and whether or not the retired flag is set.
     #[test]
@@ -1045,7 +1045,7 @@ pub(super) mod dev_q6k_q8k_tests {
         }
     }
 
-    /// Updated for the intentional behaviour change (owner-approved 2026-12-16): the default
+    /// Updated for the intentional behaviour change: the default
     /// path is now byte-identical to the Q8_K-activation reference at every shape, including
     /// the widths below 8192 and the n > 8192 LM-head-like shape that used to take fused f32.
     #[test]

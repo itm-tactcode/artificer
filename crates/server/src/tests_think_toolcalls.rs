@@ -1,6 +1,6 @@
 //! Tests for the rule that tool calls are parsed only from the text after a reply's first
 //! `</think>`: a call inside the thinking is never returned, and a reply that is still inside
-//! an unclosed think block has no calls (0.1.4 T2).
+//! an unclosed think block has no calls.
 //!
 //! The pure rules need no model. All four reply sites (plain and overflow, stream and non-stream)
 //! decide through `routes::reply_tool_calls`, which reads the template's think state from

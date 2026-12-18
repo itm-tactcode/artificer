@@ -21,7 +21,7 @@ fn state() -> Option<Arc<AppState>> {
         control: ChatControl::for_engine(&engine),
         backend: tokio::sync::RwLock::new(engine.backend_status().clone()),
         engine: tokio::sync::Mutex::new(engine),
-        model_id: tokio::sync::RwLock::new("tests-pr7a.gguf".into()),
+        model_id: tokio::sync::RwLock::new("llama-tool-call-end-test.gguf".into()),
         load_opts: EngineLoadOptions::default(),
         limits: crate::RequestLimits::default(),
         metrics: ServerMetrics::default(),

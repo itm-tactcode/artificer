@@ -53,7 +53,7 @@ struct Report {
     fallback: Option<&'static str>,
     /// A summary was lost while compressing: a chunk's calls failed even after the retry,
     /// so its summary is missing (`summary_failed` on the final chunk, so the client can
-    /// tell the user; F5 notice). Not set when a retry succeeded or a piece was kept.
+    /// tell the user). Not set when a retry succeeded or a piece was kept.
     summary_failed: bool,
 }
 
@@ -934,7 +934,7 @@ async fn stream_overflow(
             Arc::clone(&flags.cancel),
             Arc::clone(&flags.skip),
         );
-        // V5-01: with images, the SSE response waits until the kept images are checked, so
+        // With images, the SSE response waits until the kept images are checked, so
         // hold Role and the summary notes until then.
         let hold = has_images;
         let held: std::sync::Mutex<Vec<StreamMsg>> = std::sync::Mutex::new(Vec::new());
@@ -1447,7 +1447,7 @@ fn fall_back<E: TurnEngine + ?Sized>(
     f: Fallback,
     report: &mut Report,
 ) -> Result<Vec<ChatMessage>, (StatusCode, String)> {
-    // Only a cancel (Stop or Skip) gets here: a failed summarizer call never Drops (S1).
+    // Only a cancel (Stop or Skip) gets here: a failed summarizer call never Drops.
     tracing::info!(reason = f.as_str(), "compress fell back to drop");
     let counter = Counted {
         engine,
@@ -1464,7 +1464,7 @@ fn fall_back<E: TurnEngine + ?Sized>(
 /// Run one summarizer pass, emitting `artificer_status` at most every `heartbeat` from the
 /// cancel check (reading) and the token callback (writing). `budget` in the status is the
 /// pass's acceptance target; `max_tokens` is the generation cap (`min(2 * target,
-/// room_left)`, bounded per call by [`compress::call_cap`], fix D).
+/// room_left)`, bounded per call by [`compress::call_cap`]).
 ///
 /// `read` counts the cancel checks before the first token: on CPU the check runs once per
 /// prompt token, so it tracks the input tokens processed (capped at `input_tokens`); on
@@ -2001,7 +2001,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let r = run(&mut e, &job(Overflow::Compress, &m, None), &stop, HEARTBEAT);
         assert_eq!(e.calls, 2);
-        // max_tokens = min(2 x the 819 target, room left), then fix D's per-call cap
+        // max_tokens = min(2 x the 819 target, room left), then the per-call cap
         // (compress::call_cap): each chunk gets twice its own share, at least SUMMARY_FLOOR.
         assert!(
             e.budgets
@@ -2064,7 +2064,7 @@ mod tests {
             assert_eq!(r.report.fallback, None, "{reason}");
             assert!(r.report.compressed.is_some());
             assert!(r.notes.iter().any(|n| n.0 == "compressed"));
-            // Never Drop (S1): retried once within the extra passes, then no summary at
+            // Never Drop: retried once within the extra passes, then no summary at
             // all, so the kept turns are served alone.
             let c = r.report.compressed.as_ref().unwrap();
             assert_eq!(c["summary_omitted"], true, "{reason}");
@@ -2131,8 +2131,8 @@ mod tests {
     }
 
     #[test]
-    fn m5_status_names_each_call_and_the_fix_1_append() {
-        // M7 keys each call by (chunk, pass, part, call): the append reuses chunk 1's
+    fn compress_status_names_each_call_and_the_append() {
+        // Each call is keyed by (chunk, pass, part, call): the append reuses chunk 1's
         // numbers, so only `call` tells it from the call it replaces.
         let m = chat(20, 80, "what was my name?");
         let old = "FACTS:\n- name=Ada\n\nThe user set up a ledger.";
@@ -2984,7 +2984,7 @@ mod tests {
         assert_eq!(passes, chunks + compress::MAX_EXTRA_PASSES);
         assert!(inner > passes, "inner {inner} passes {passes}");
         assert_eq!(e.calls, inner);
-        // F1/F4: the bound is logged and met exactly: 4 chunks + 3 extra passes x 3 pieces.
+        // The bound is logged and met exactly: 4 chunks + 3 extra passes x 3 pieces.
         assert_eq!(chunks, 4);
         assert_eq!(d["max_pieces"], 3);
         assert_eq!(d["retries"], 0);
@@ -2999,7 +2999,7 @@ mod tests {
         assert_eq!(content(r.messages.last().unwrap()), "what was my name?");
     }
 
-    /// F5 notice: the summarizer fails on chunk 1 twice. The
+    /// Summary-failed notice: the summarizer fails on chunk 1 twice. The
     /// earlier summary is kept word for word, and the response says `summary_failed`
     /// (in `compressed` and on the final chunk) so the app can tell the user.
     #[test]
@@ -3048,7 +3048,7 @@ mod tests {
 /// latest-too-long refusal in every mode, and the request's `compress_at` /
 /// `summary_target`. No model: a word-counting engine.
 #[cfg(test)]
-mod pr2_tests {
+mod overflow_error_mode_tests {
     use super::*;
 
     /// One token per word, plus 3 per message and 3 for the generation prompt.
@@ -3349,7 +3349,7 @@ mod pr2_tests {
 
     #[test]
     fn too_long_texts_start_with_the_desktops_words() {
-        // desktop/tests/pr2-too-long-notice.test.cjs feeds these exact texts to
+        // desktop/tests/too-long-notice.test.cjs feeds these exact texts to
         // `resetKind`; keep the two in step.
         assert_eq!(
             latest_too_long_error(3039, 2048).message,
@@ -3400,7 +3400,6 @@ mod pr2_tests {
 
     #[test]
     fn error_mode_ignores_the_request_trigger_fields() {
-        // N11.
         let server = CompressSettings::default();
         let m = serde_json::json!([{"role": "user", "content": "hi"}]);
         let bad =

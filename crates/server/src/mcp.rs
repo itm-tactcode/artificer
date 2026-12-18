@@ -1065,7 +1065,7 @@ mod tests_0_1_2 {
 
 /// 0.1.2: the `chat` tool's `overflow` argument and the reply cap in `tools/list`.
 #[cfg(test)]
-mod pr2_tests {
+mod mcp_chat_overflow_tests {
     use super::*;
 
     #[test]
@@ -1126,7 +1126,7 @@ mod pr2_tests {
 /// stdio `complete` gets the reply cap and the room left, as
 /// HTTP `/mcp` does.
 #[cfg(test)]
-mod pr2_followup_tests {
+mod stdio_complete_reply_cap_tests {
     use super::*;
 
     #[test]
