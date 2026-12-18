@@ -9,6 +9,8 @@ description = "Artificer OpenAI-compatible HTTP server with MCP/tool-calling sup
 [dependencies]
 artificer-runtime = { workspace = true }
 artificer-core = { workspace = true }
+# Vision intake (0.2.0 V5): PNG/JPEG probe and decode for image_url data URLs.
+artificer-image = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -20,7 +22,7 @@ uuid = { workspace = true }
 futures-util = "0.3"
 
 [dev-dependencies]
-gguf = { workspace = true }
+gguf = { workspace = true, features = ["synth"] }
 
 [features]
 default = []

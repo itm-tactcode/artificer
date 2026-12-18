@@ -92,6 +92,7 @@ pub fn to_core_messages(
                     m.content.as_deref().unwrap_or(""),
                 ));
             }
+            "user" => out.push(user_message(m.content.as_deref().unwrap_or(""))),
             _ => {
                 out.push(CoreMessage::new(
                     m.role.clone(),
@@ -102,6 +103,26 @@ pub fn to_core_messages(
     }
 
     out
+}
+
+/// A user turn. Image slots ([`crate::vision`], put there by the request intake with this
+/// process's nonce) become trusted markup so they survive the template as template text and
+/// are found again when the prompt is tokenized; everything else is plain text. A turn without
+/// a slot is exactly `CoreMessage::new("user", content)`.
+pub(crate) fn user_message(content: &str) -> CoreMessage {
+    if !crate::vision::may_have_slot(content) {
+        return CoreMessage::new("user", content);
+    }
+    let mut m = CoreMessage::new("user", "");
+    for piece in crate::vision::split_slots(content) {
+        match piece {
+            crate::vision::SlotPiece::Text(t) => m.push_text(t),
+            crate::vision::SlotPiece::Slot(s) => {
+                m.push_markup(&crate::vision::slot_text(s.index, s.positions))
+            }
+        }
+    }
+    m
 }
 
 /// Total UTF-8 byte length of message contents and tool-call strings (for request limits).

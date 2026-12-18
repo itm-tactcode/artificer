@@ -49,6 +49,9 @@ pub(crate) fn ensure_repack_release_hook() {
 }
 
 #[cfg(test)]
+mod tiny_shape_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::quant::dequant::dequant_q4_0_for_test;

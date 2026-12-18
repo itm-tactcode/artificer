@@ -5,6 +5,7 @@ pub mod moe;
 mod prefill;
 mod prefill_cpu;
 mod scratch;
+mod splice;
 pub(crate) mod weights;
 
 pub use prefill::{PrefillCancel, PrefillStatus};
@@ -14,6 +15,10 @@ pub use prefill_cpu::{
     CPU_PREFILL_CHUNK, CPU_PREFILL_MIN_BATCH,
 };
 pub use scratch::ForwardScratch;
+pub use splice::{
+    attention_allowed, placeholder_tokens, prompt_positions, tokens_only, EmbeddingSpan,
+    PromptItem, SpanAttention, SplicedPrompt, IMAGE_PLACEHOLDER_ID, MAX_BIDIRECTIONAL_SPAN,
+};
 
 use crate::config::LayerType;
 use crate::error::{CoreError, Result};
@@ -97,6 +102,59 @@ impl LlamaModel {
             }
         }
 
+        self.forward_layers(pos, cache, ssm, scratch, compute_logits, backend)
+    }
+
+    /// [`forward`](Self::forward) for one embedding row instead of a token id: `row` (`n_embd`
+    /// floats, already in the model's embedding space, no √d scale applied) goes to the first
+    /// layer at position `pos`. CPU backend only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embedding<'a>(
+        &self,
+        row: &[f32],
+        pos: usize,
+        cache: &mut KvCache,
+        ssm: Option<&mut SsmCache>,
+        scratch: &'a mut ForwardScratch,
+        compute_logits: bool,
+        backend: &dyn crate::backend::Backend,
+    ) -> Result<Option<&'a [f32]>> {
+        let n_embd = self.config.n_embd as usize;
+        let n_ctx = self.config.n_ctx as usize;
+        if pos >= n_ctx {
+            return Err(CoreError::ContextExceeded {
+                need: pos + 1,
+                max: n_ctx,
+            });
+        }
+        if row.len() != n_embd {
+            return Err(CoreError::Shape(format!(
+                "embedding row has {} floats, n_embd is {n_embd}",
+                row.len()
+            )));
+        }
+        if backend.kind() != crate::backend::BackendKind::Cpu {
+            return Err(CoreError::Backend(
+                "embedding input needs the CPU backend".into(),
+            ));
+        }
+        scratch.x[..n_embd].copy_from_slice(row);
+        self.forward_layers(pos, cache, ssm, scratch, compute_logits, backend)
+    }
+
+    /// Everything after the input embedding (in `scratch.x`): the layers, the final norm and,
+    /// when `compute_logits`, the LM head. Shared by [`forward`](Self::forward) and
+    /// [`forward_embedding`](Self::forward_embedding).
+    fn forward_layers<'a>(
+        &self,
+        pos: usize,
+        cache: &mut KvCache,
+        ssm: Option<&mut SsmCache>,
+        scratch: &'a mut ForwardScratch,
+        compute_logits: bool,
+        backend: &dyn crate::backend::Backend,
+    ) -> Result<Option<&'a [f32]>> {
+        let cfg = &self.config;
         if cfg.architecture.is_hybrid() {
             let ssm = ssm.ok_or_else(|| {
                 CoreError::Other("hybrid model requires SsmCache in forward".into())

@@ -10,5 +10,9 @@ description = "Artificer GGUF model loader for the inference engine"
 thiserror = { workspace = true }
 memmap2 = { workspace = true }
 
+[features]
+# Deterministic synthetic GGUF builder for tests (`gguf::synth`); not used by the engine.
+synth = []
+
 [dev-dependencies]
 tempfile = "3"

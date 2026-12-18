@@ -20,6 +20,10 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[dev-dependencies]
+# Synthetic GGUFs (a tiny model and projector) for the `run --image` tests.
+gguf = { workspace = true, features = ["synth"] }
+
 [features]
 default = []
 cuda = ["artificer-runtime/cuda", "artificer-core/cuda", "artificer-server/cuda"]

@@ -37,7 +37,13 @@ Repository: <https://github.com/itm-tactcode/artificer>
   size is under the cap.
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.1.4
+## New in 0.2.0
+
+0.2.0 adds **image input** for vision models on the CPU. Start `artificer serve` with `--mmproj PATH` (the model's vision projector GGUF) and `POST /v1/chat/completions` accepts a message `content` array of `text` and `image_url` parts, where each image is a base64 `data:` URL of a PNG or JPEG. `artificer run --image PATH` (repeatable, up to 4 by default) asks about images together with an explicit `--mmproj PATH`. The desktop app can attach, paste or drag and drop images, and lets you pick the projector; its chat history keeps text only, with an "image not stored" placeholder for each image. Image input needs the CPU backend, and Gemma 3 projectors are not supported yet. The `smollm` byte-level BPE pre-tokenizer is implemented, so models that name it, such as SmolVLM-256M-Instruct, now load; before, they failed with `unsupported tokenizer pre-tokenizer ...`. See [Image input (vision models)](#image-input-vision-models).
+
+On the CPU, 0.2.0 also makes prompt processing and token generation faster: every Q6_K matmul now quantizes its activations to Q8_K and uses the integer kernel on the shared thread pool, Q4_K prompt processing uses a multi-row kernel, Q4_K decode uses a wider kernel on CPUs with AVX-512 VNNI, and RoPE uses a per-token cos/sin table. Outputs stay the same as the kernels they replace, except that Q6_K matmuls that used f32 activations before now use Q8_K activations, so logits can differ slightly. **Behavior change:** models under 1B parameters (counted from the GGUF's tensors) default to drop for long chats on every backend, and compress is refused for them unless you pass `serve --allow-small-model-compress` or set `ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS=1`. The release keeps the same layout as before: six archives (the command-line binary and the desktop app for Linux x86_64, Windows x86_64 and macOS aarch64) plus `SHA256SUMS`. Long-chat memory is still experimental for all models. See [SECURITY.md](SECURITY.md).
+
+### 0.1.4
 
 0.1.4 has two changes that can break an existing setup. **Breaking:** a model whose byte-level BPE vocabulary names a `tokenizer.ggml.pre` that Artificer does not implement now fails to load with a clear error (`unsupported tokenizer pre-tokenizer ...`) instead of silently using the Llama-3 pre-tokenizer, which could give wrong token ids. A missing `tokenizer.ggml.pre` still means the GPT-2 pre-tokenizer, `llama-bpe` is accepted as Llama-3, and SentencePiece vocabularies are not affected. This refusal does not add support for such models (for example SmolLM2). **Behavior change:** the desktop app no longer sends `ARTIFICER_API_KEY` to a server already listening on `127.0.0.1:8080` unless `ARTIFICER_DESKTOP_TRUST_REUSE_KEY` is set to exactly `1` or `true`. On the CPU, the server now reuses the matching start of the previous turn's prompt from its KV cache, which is on unless `ARTIFICER_KV_PREFIX_REUSE` is `0`, `false`, `off` or `no`; `timings.reused_prompt_tokens` reports how many prompt tokens were reused. Tool calling accepts dotted ASCII tool names such as `fs.read`, refuses duplicate tool names (including names that differ only by case or by `.` against `_`), and takes up to 64 tools per request (was 32); an invalid tool name echoed in an error is sanitized. Tool calls are read only from the text after a thinking reply's first `</think>`, and a reply still inside an unclosed `<think>` returns no `tool_calls`. `artificer serve` stops gracefully on SIGTERM or SIGINT (Ctrl+C) on Unix, waiting up to 10 seconds for open connections. A successful `POST /v1/models/load` no longer returns `"path"`; it returns `id`, `object` and `backend`. The macOS desktop zip now includes `README.md`. Windows CUDA support is compile-checked in CI only and has not been runtime-tested on a Windows GPU; the Windows downloads stay CPU-only. The release keeps the same layout as before: six archives (the command-line binary and the desktop app for Linux x86_64, Windows x86_64 and macOS aarch64) plus `SHA256SUMS`. Long-chat memory is still experimental for all models. See [SECURITY.md](SECURITY.md).
 
@@ -69,6 +75,61 @@ errors. A non-loopback `--host` no longer starts without a key unless you pass `
 Please report bugs and problems in the repository's GitHub issues:
 <https://github.com/itm-tactcode/artificer/issues>. Include the OS, the CPU, the asset you downloaded, the model's
 architecture and the exact error text.
+
+## Image input (vision models)
+
+Image input is new in 0.2.0 and runs on the **CPU backend only**. A vision model is two GGUF files: the text model and its vision projector (`mmproj`). Artificer uses only the projector you name; a projector next to the model is never picked up on its own. Idefics3 / SmolVLM projectors are supported (tested with SmolVLM-256M-Instruct). Gemma 3 projectors are refused when the projector is loaded: the Gemma 3 encoder is not supported yet. With `--backend cuda`, `--mmproj` stops with `--mmproj needs the CPU backend in this release`.
+
+Images must be PNG or JPEG; the format is detected from the file's bytes, not from a declared type. Other formats (GIF, WebP, BMP, TIFF and others) are refused. Defaults, each adjustable with a `serve` or `run` flag:
+
+| Limit | Default | Flag |
+|---|---|---|
+| Images per request | 4 | `--image-max-count` |
+| Bytes per image | 8 MiB | `--image-max-bytes` |
+| Pixels per side | 8,192 | `--image-max-side` |
+| Pixels per image | 32 MP | `--image-max-pixels` |
+| Decoded RGB bytes over all images of one request | 384 MiB | `--image-max-request-decoded-bytes` |
+| Image slices per image (the overview tile is extra) | 16 | `--image-max-tiles` |
+| Encoder memory per image | 512 MiB | `--image-activation-budget-bytes` |
+| Time for reading all images of one request | 120 s | `--image-encode-timeout` |
+
+The `--image-*` flags need `--mmproj`.
+
+**HTTP API.** Start the server with the projector:
+
+```bash
+artificer serve path/to/model.gguf --mmproj path/to/mmproj.gguf
+```
+
+Then send `content` as an array of parts in a user message. Only base64 `data:` URLs are accepted; `http:`, `https:` and `file:` URLs and plain paths get a 400. `detail` may be `auto`, `low` or `high`; `low` uses one slice.
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}},
+        {"type": "text", "text": "What is in this image?"}
+      ]
+    }
+  ]
+}
+```
+
+Without a projector, a request with an image gets a 400. Errors name the part or image by its position and never repeat the image data or a file path. The 1 MiB body limit stays for requests without images; with a projector loaded, requests with images may be larger, up to the image limits above. `usage.prompt_tokens` includes the positions the images take. With `overflow` `drop`, the oldest whole turns are removed together with their images. With `overflow` `compress`, the summarizer cannot see images and reads each one as the text `[image]`, and the summary is text only.
+
+**CLI.** `artificer run` takes images with the prompt:
+
+```bash
+artificer run path/to/model.gguf --mmproj path/to/mmproj.gguf --image photo.png -p "Describe this image."
+```
+
+`--image` is repeatable, up to 4 by default. The images come first in the user turn, then the prompt text. `--image` without `--mmproj`, `--mmproj` without `--image`, or `--image` with `--raw` is an error. Errors name the image by its position and file name only, for example `--image 2 (cat.png): file not found`.
+
+**Desktop app.** Use **Attach** to pick PNG or JPEG files, or paste or drag and drop images into the message box. Pick the projector with the app's projector control. The projector can be chosen only for the server the app starts itself; a server the app reuses on `127.0.0.1:8080` keeps the projector it was started with. While the images are read, the app shows "Reading image..."; Stop cancels it. The transcript and the chat history keep text only: each sent image is shown as its file name and "image not stored", and image data is not saved.
+
+**Tokenizer.** SmolVLM and SmolLM models use the `smollm` pre-tokenizer (`tokenizer.ggml.pre`), which 0.2.0 implements. `smollm2` is not a name llama.cpp uses and is still refused.
 
 ## Model ids and local paths
 
@@ -197,8 +258,8 @@ Building from source needs Rust and the committed `Cargo.lock`. The toolchain is
 Current releases ship the `artificer` command-line binary and the desktop app for Linux, Windows and macOS. Linux CUDA is the only GPU build; the Windows and macOS downloads run on the CPU. Each release has one CLI binary and one desktop download per platform and a `SHA256SUMS` file with the SHA256 checksum of every asset. The
 release notes record each asset's source commit, Rust toolchain (`rustc -V`) and checksum.
 
-- **Where the assets come from:** the Linux CLI binary is built locally with the optional `cuda` feature. The Windows
-  and macOS CLI binaries and all three desktop downloads are built by CI ([`build.yml`](.github/workflows/build.yml));
+- **Where the assets come from:** the Linux CLI binary is built by CI on Ubuntu 22.04 with the optional `cuda` feature. The Windows
+  and macOS CLI binaries and all three desktop downloads are also built by CI ([`build.yml`](.github/workflows/build.yml));
   the Windows and macOS builds are CPU-only.
 - **Linux:** the asset is built with the `cuda` feature, and `--backend cuda` needs the NVIDIA libraries listed above.
   The release notes say whether that asset also runs on a machine with no CUDA libraries, or whether a separate
@@ -266,8 +327,8 @@ From a source checkout, `scripts/install.sh` builds the CLI and the desktop app 
 
 ## Numerics
 
-On the CPU, Q6_K matmuls with K < 8192 or N > 8192 (e.g. large LM heads) take f32 activations directly; larger-K Q6_K matmuls quantize activations to Q8_K.
-This is a speed/accuracy tradeoff; llama.cpp quantizes activations on these paths more often, so logits can differ slightly between the two engines.
+On the CPU, every Q6_K matmul whose width is a whole number of Q8_K blocks (all real Q6_K tensors) quantizes its activations to Q8_K and uses the integer Q6_K kernel (since 0.2.0; before, Q6_K matmuls with K < 8192 or N > 8192, such as large LM heads, used f32 activations).
+Q8_K activations change the arithmetic slightly, so logits can differ slightly from a pure f32 computation.
 On the CPU the KV cache is f32 by default (llama.cpp defaults to f16); `--kv-f16` stores it in f16.
 
 ## Build
@@ -285,7 +346,7 @@ The binary is `target/release/artificer`. Local install (Linux): `scripts/instal
 
 ```text
 artificer inspect    <MODEL> [--metadata] [--tensors]       GGUF header, metadata, tensor inventory
-artificer run        <MODEL> -p <PROMPT> [options]          one-shot generation (chat template applied; --raw skips it)
+artificer run        <MODEL> -p <PROMPT> [options] [--mmproj P --image PATH ...]   one-shot generation (chat template applied; --raw skips it; --image asks about PNG/JPEG images)
 artificer bench      <MODEL> [-p PROMPT] [--runs N] [--warmup N]   prefill / decode tok/s and peak RSS
 artificer serve      <MODEL> [--host H] [--port P] [--model-id ID] [--cpu-fallback] [--api-key KEY] [--overflow compress|drop|error]   OpenAI-compatible HTTP + MCP at POST /mcp
 artificer mcp        <MODEL> [--model-id ID] [--overflow compress|drop|error]   MCP over stdio (JSON-RPC, newline-delimited; logs on stderr)
@@ -336,6 +397,16 @@ context, compress is not available and the default is drop. There,
 `--overflow compress` stops the server at startup, and a request that
 sends "overflow": "compress" is refused (HTTP 400) once its chat reaches
 the trigger.
+
+Models under 1B parameters (counted from the GGUF's tensors) default to
+drop on every backend, because a small model summarizing its own history
+tends to invent facts. On such a model a request that sends "overflow":
+"compress" is refused (HTTP 400) and `--overflow compress` stops the server
+at startup, unless you pass `serve --allow-small-model-compress` or set
+`ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS=1` (the way `artificer mcp` takes it).
+`GET /health` reports the count and the gate under `model` (`n_params`,
+`compress_gate`), along with `template_source` (`gguf`, or
+`vicuna_fallback` when the file's chat template is missing or fails to render).
 
 The summary is written by the model and may leave things out. If it is
 still over its target after the allowed passes, it is cut and the

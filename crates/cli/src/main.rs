@@ -15,8 +15,8 @@ use artificer_runtime::{
     EngineLoadOptions, FinishReason, GenerateConfig,
 };
 use artificer_server::{
-    serve_blocking, serve_mcp_stdio_blocking_with, McpOptions, OverflowMode, ServerConfig,
-    ServerError,
+    generate_once_with_images, serve_blocking, serve_mcp_stdio_blocking_with, McpOptions,
+    OverflowMode, ServerConfig, ServerError, VisionLimits,
 };
 use clap::{Parser, Subcommand};
 use gguf::{GgufModel, LoadMode, LoadOptions};
@@ -88,6 +88,12 @@ enum Commands {
         /// Without it they are refused. CUDA refuses MoE either way.
         #[arg(long)]
         experimental_moe: bool,
+        /// Image file (PNG or JPEG) to show the model with the prompt (repeatable, up to 4 by
+        /// default). Needs --mmproj. The file is read here and checked like a server image.
+        #[arg(long = "image", value_name = "PATH")]
+        image: Vec<PathBuf>,
+        #[command(flatten)]
+        vision: ServeVisionArgs,
     },
 
     /// Benchmark prefill + decode tok/s and peak RSS.
@@ -130,6 +136,8 @@ enum Commands {
         security: ServeSecurityArgs,
         #[command(flatten)]
         overflow: ServeOverflowArgs,
+        #[command(flatten)]
+        vision: ServeVisionArgs,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         /// Model id returned by `/v1/models` and completions.
@@ -260,26 +268,33 @@ fn run() -> Result<()> {
             backend,
             no_mmap: _,
             experimental_moe,
-        } => cmd_run(
-            model,
-            prompt,
-            max_tokens,
-            temperature,
-            top_p,
-            top_k,
-            seed,
-            stop,
-            raw,
-            hide_thinking,
-            load_opts(
-                ctx,
-                no_auto_ctx,
-                kv_f16,
-                backend.as_deref(),
-                false,
-                experimental_moe,
-            )?,
-        ),
+            image,
+            vision,
+        } => {
+            // Image flags are checked and the files read before the model is touched.
+            let images = RunImages::prepare(image, vision, raw)?;
+            cmd_run(
+                model,
+                prompt,
+                max_tokens,
+                temperature,
+                top_p,
+                top_k,
+                seed,
+                stop,
+                raw,
+                hide_thinking,
+                load_opts(
+                    ctx,
+                    no_auto_ctx,
+                    kv_f16,
+                    backend.as_deref(),
+                    false,
+                    experimental_moe,
+                )?,
+                images,
+            )
+        }
         Commands::Bench {
             model,
             prompt,
@@ -311,6 +326,7 @@ fn run() -> Result<()> {
             host,
             security,
             overflow,
+            vision,
             port,
             model_id,
             ctx,
@@ -334,6 +350,7 @@ fn run() -> Result<()> {
             )?,
             security,
             overflow,
+            vision,
         ),
         Commands::Mcp {
             model,
@@ -539,6 +556,7 @@ fn run_max_tokens(max_tokens: usize, n_ctx: usize) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     path: PathBuf,
     prompt: String,
@@ -551,12 +569,27 @@ fn cmd_run(
     raw: bool,
     hide_thinking: bool,
     opts: EngineLoadOptions,
+    images: Option<RunImages>,
 ) -> Result<()> {
     eprintln!("loading {} ...", path.display());
     let t0 = Instant::now();
     let mut engine = Engine::load_with(&path, opts).with_context(|| load_failed(&path))?;
     log_load_banner(&engine, t0.elapsed().as_secs_f32());
     let max_tokens = run_max_tokens(max_tokens, engine.model().config.n_ctx as usize);
+    if let Some(images) = images {
+        return run_with_images(
+            &mut engine,
+            &prompt,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            seed,
+            stop,
+            hide_thinking,
+            images,
+        );
+    }
 
     // `--raw`: the caller supplies the whole template, so its control tokens are parsed.
     // Otherwise the prompt is user text and can never become a special token.
@@ -889,6 +922,7 @@ fn cmd_serve_with_security(
         opts,
         security,
         ServeOverflowArgs::default(),
+        ServeVisionArgs::default(),
     )
 }
 
@@ -901,6 +935,7 @@ fn cmd_serve_with_opts(
     opts: EngineLoadOptions,
     security: ServeSecurityArgs,
     overflow: ServeOverflowArgs,
+    vision: ServeVisionArgs,
 ) -> Result<()> {
     let model_id = model_id.unwrap_or_else(|| default_model_id(&path));
     let mut cfg = ServerConfig {
@@ -912,6 +947,7 @@ fn cmd_serve_with_opts(
     };
     security.apply(&mut cfg)?;
     overflow.apply(&mut cfg);
+    vision.apply(&mut cfg)?;
     // Stash load opts via environment-less path: ServerConfig extension.
     cfg.load_opts = Some(opts);
     match serve_blocking(cfg) {
@@ -979,6 +1015,12 @@ struct ServeOverflowArgs {
     /// A request's "summary_target" field overrides it.
     #[arg(long, value_name = "SHARE")]
     summary_target: Option<f64>,
+    /// Let a model under 1B parameters compress. Small models summarize their own history
+    /// unreliably, so by default they drop and compress is refused (a 400 for a request,
+    /// an error for --overflow compress). ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS=1 does the
+    /// same (and is how `mcp` takes it).
+    #[arg(long)]
+    allow_small_model_compress: bool,
 }
 
 impl ServeOverflowArgs {
@@ -987,7 +1029,268 @@ impl ServeOverflowArgs {
         cfg.max_reply_tokens = self.max_reply_tokens;
         cfg.compress_at = self.compress_at;
         cfg.summary_target = self.summary_target;
+        cfg.allow_small_model_compress = self.allow_small_model_compress;
     }
+}
+
+/// `serve` vision flags (0.2.0). Every limit defaults to the 0.2.0 decision (scope Q4); a value
+/// out of range stops the server with one line naming the flag.
+#[derive(clap::Args, Debug, Default)]
+struct ServeVisionArgs {
+    /// Vision projector GGUF (mmproj) for the model: turns on image input (serve:
+    /// image_url parts with base64 data: URLs in /v1/chat/completions; run: --image files),
+    /// PNG or JPEG. Only this file is used; a projector next to the model is never picked up
+    /// on its own. CPU only.
+    #[arg(long, value_name = "PATH")]
+    mmproj: Option<PathBuf>,
+    /// Most bytes per image after base64 decoding (default 8388608, 8 MiB).
+    #[arg(long, value_name = "BYTES")]
+    image_max_bytes: Option<usize>,
+    /// Most pixels per image side (default 8192).
+    #[arg(long, value_name = "PX")]
+    image_max_side: Option<u32>,
+    /// Most pixels per image (default 33554432, 32 MP).
+    #[arg(long, value_name = "PX")]
+    image_max_pixels: Option<u64>,
+    /// Most images per request (default 4).
+    #[arg(long, value_name = "N")]
+    image_max_count: Option<usize>,
+    /// Most decoded RGB bytes over all images of one request (default 402653184, 384 MiB).
+    #[arg(long, value_name = "BYTES")]
+    image_max_request_decoded_bytes: Option<u64>,
+    /// Most image slices per image; the overview tile is extra (default 16).
+    #[arg(long, value_name = "N")]
+    image_max_tiles: Option<u32>,
+    /// Encoder activation memory allowed per image (default 536870912, 512 MiB).
+    #[arg(long, value_name = "BYTES")]
+    image_activation_budget_bytes: Option<u64>,
+    /// Seconds allowed for reading all images of one request (default 120).
+    #[arg(long, value_name = "SECS")]
+    image_encode_timeout: Option<u64>,
+}
+
+impl ServeVisionArgs {
+    fn apply(self, cfg: &mut ServerConfig) -> Result<()> {
+        let limits = self.limits()?;
+        cfg.mmproj_path = self.mmproj;
+        cfg.vision_limits = limits;
+        Ok(())
+    }
+
+    /// The image limits these flags set (defaults for the rest), checked; the `--image-*`
+    /// flags need `--mmproj`.
+    fn limits(&self) -> Result<VisionLimits> {
+        let d = VisionLimits::default();
+        let any_limit = self.image_max_bytes.is_some()
+            || self.image_max_side.is_some()
+            || self.image_max_pixels.is_some()
+            || self.image_max_count.is_some()
+            || self.image_max_request_decoded_bytes.is_some()
+            || self.image_max_tiles.is_some()
+            || self.image_activation_budget_bytes.is_some()
+            || self.image_encode_timeout.is_some();
+        if any_limit && self.mmproj.is_none() {
+            anyhow::bail!("the --image-* flags need --mmproj");
+        }
+        let limits = VisionLimits {
+            max_image_bytes: self.image_max_bytes.unwrap_or(d.max_image_bytes),
+            max_side: self.image_max_side.unwrap_or(d.max_side),
+            max_pixels: self.image_max_pixels.unwrap_or(d.max_pixels),
+            max_images: self.image_max_count.unwrap_or(d.max_images),
+            max_request_decoded_bytes: self
+                .image_max_request_decoded_bytes
+                .unwrap_or(d.max_request_decoded_bytes),
+            max_tiles: self.image_max_tiles.unwrap_or(d.max_tiles),
+            activation_budget_bytes: self
+                .image_activation_budget_bytes
+                .unwrap_or(d.activation_budget_bytes),
+            encode_timeout: self
+                .image_encode_timeout
+                .map_or(d.encode_timeout, std::time::Duration::from_secs),
+        };
+        limits.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(limits)
+    }
+}
+
+/// `run --image` (0.2.0 V6): the projector, the limits and the image files, read before the
+/// model is loaded. Reading a file the user named on the command line is the user's own act;
+/// only its size is checked here (from metadata, then while reading, so a growing or huge file
+/// is never read whole). Everything else is the server's image intake.
+struct RunImages {
+    mmproj: PathBuf,
+    limits: VisionLimits,
+    files: Vec<Vec<u8>>,
+}
+
+impl RunImages {
+    /// `None` for a text-only run. Errors name images by position and file name, never by
+    /// directory, and never echo file contents.
+    fn prepare(paths: Vec<PathBuf>, vision: ServeVisionArgs, raw: bool) -> Result<Option<Self>> {
+        let limits = vision.limits()?;
+        let Some(mmproj) = vision.mmproj else {
+            if paths.is_empty() {
+                return Ok(None);
+            }
+            anyhow::bail!(
+                "--image needs --mmproj PATH, the vision projector GGUF for this model \
+                 (a projector is never picked up on its own); without one the model does not accept images"
+            );
+        };
+        if paths.is_empty() {
+            anyhow::bail!("--mmproj on run is only used with --image");
+        }
+        if raw {
+            anyhow::bail!("--raw cannot be combined with --image (images need the chat template)");
+        }
+        if paths.len() > limits.max_images {
+            anyhow::bail!(
+                "{} --image files given; the limit is {} (--image-max-count)",
+                paths.len(),
+                limits.max_images
+            );
+        }
+        let files = paths
+            .iter()
+            .enumerate()
+            .map(|(k, p)| read_image_file(k, p, limits.max_image_bytes))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Self {
+            mmproj,
+            limits,
+            files,
+        }))
+    }
+}
+
+/// `--image N (name.png)`: the 1-based position and the file name only.
+fn image_label(index: usize, path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.is_empty() {
+        format!("--image {}", index + 1)
+    } else {
+        format!("--image {} ({name})", index + 1)
+    }
+}
+
+/// One line for an I/O failure: its kind only (an OS message may quote the path).
+fn io_kind_text(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "file not found",
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        _ => "the file could not be read",
+    }
+}
+
+fn read_image_file(index: usize, path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let label = image_label(index, path);
+    let meta =
+        std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{label}: {}", io_kind_text(&e)))?;
+    if !meta.is_file() {
+        anyhow::bail!("{label}: not a file");
+    }
+    let over = |n: u64| {
+        anyhow::anyhow!(
+            "{label}: {n} bytes is over the limit of {max_bytes} bytes (--image-max-bytes)"
+        )
+    };
+    if meta.len() > max_bytes as u64 {
+        return Err(over(meta.len()));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{label}: {}", io_kind_text(&e)))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("{label}: {}", io_kind_text(&e)))?;
+    if bytes.len() > max_bytes {
+        return Err(over(bytes.len() as u64));
+    }
+    if bytes.is_empty() {
+        anyhow::bail!("{label}: the file is empty");
+    }
+    Ok(bytes)
+}
+
+/// `run` with images: the same reply settings and stdout as a text run; the prompt goes
+/// through the server's one-shot image path (the same checks as `serve`).
+#[allow(clippy::too_many_arguments)]
+fn run_with_images(
+    engine: &mut Engine,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    seed: Option<u64>,
+    stop: Vec<String>,
+    hide_thinking: bool,
+    images: RunImages,
+) -> Result<()> {
+    let mut stop_strings = stop;
+    if stop_strings.is_empty() {
+        stop_strings.extend(["\nUSER:".into(), "\nUser:".into(), "\nASSISTANT:".into()]);
+    }
+    for s in artificer_runtime::CHAT_CONTROL_STOP_STRINGS {
+        if !stop_strings.iter().any(|x| x == *s) {
+            stop_strings.push((*s).to_owned());
+        }
+    }
+    let cfg = GenerateConfig {
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        stop_on_eos: true,
+        seed,
+        stop_token_ids: Vec::new(),
+        stop_strings,
+    };
+    let count = images.files.len();
+    // Sizes only: never the bytes, the base64 or a path.
+    eprintln!(
+        "user: {prompt:?} with {count} image{} ({} bytes)",
+        if count == 1 { "" } else { "s" },
+        images.files.iter().map(Vec::len).sum::<usize>()
+    );
+    let t1 = Instant::now();
+    let out = generate_once_with_images(
+        engine,
+        &images.mmproj,
+        images.limits,
+        prompt,
+        images.files,
+        &cfg,
+        |_| {},
+        || false,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let elapsed = t1.elapsed().as_secs_f32();
+    let n_new = out.completion_tokens.len();
+    let tps = if elapsed > 0.0 {
+        n_new as f32 / elapsed
+    } else {
+        0.0
+    };
+    eprintln!(
+        "generated {n_new} tokens in {elapsed:.2}s ({tps:.2} tok/s, image reading included); prompt tokens={}; finish={:?}",
+        out.prompt_tokens.len(),
+        out.finish_reason
+    );
+    println!(
+        "{}",
+        run_stdout_body(
+            &out.text,
+            hide_thinking,
+            out.prompt_opens_think,
+            out.finish_reason
+        )
+    );
+    Ok(())
 }
 
 /// `mcp` overflow and reply-cap flags (0.1.2), as on `serve`.

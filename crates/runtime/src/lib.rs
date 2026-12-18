@@ -1,12 +1,17 @@
 //! Memory-efficient inference execution loop.
 
 use artificer_core::{
-    create_backend, sample_token, ContextBudgetReport, ForwardScratch, KvCache, KvElem, LlamaModel,
-    ModelHandle, PrefillStatus, RenderedPrompt, SampleParams, SsmCache, XorShiftRng,
+    create_backend, sample_token, tokens_only, ContextBudgetReport, ForwardScratch, KvCache,
+    KvElem, LlamaModel, ModelHandle, PrefillStatus, RenderedPrompt, SampleParams, SplicedPrompt,
+    SsmCache, XorShiftRng,
 };
 use thiserror::Error;
 
 pub use artificer_core::{cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind};
+pub use artificer_core::{
+    placeholder_tokens, prompt_positions, EmbeddingSpan, PromptItem, SpanAttention,
+    IMAGE_PLACEHOLDER_ID, MAX_BIDIRECTIONAL_SPAN,
+};
 
 mod prefix_reuse;
 mod think_split;
@@ -304,6 +309,29 @@ impl Default for EngineLoadOptions {
     }
 }
 
+/// How one [`SpanEmbedder::embed`] call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedStatus {
+    /// Every row was written.
+    Complete,
+    /// The Stop check fired; the rows are incomplete and generation ends.
+    Cancelled,
+}
+
+/// Fills the embedding rows of a spliced prompt's spans (an image encoder plus projector).
+pub trait SpanEmbedder {
+    /// Write the rows of span `span` (0-based, the `span`-th [`PromptItem::Embedding`] in item
+    /// order) into `out`: `rows.len() × n_embd` floats, row-major, in the text model's embedding
+    /// space. Poll `is_cancelled` between units of work and return [`EmbedStatus::Cancelled`]
+    /// once it returns `true`.
+    fn embed(
+        &mut self,
+        span: usize,
+        out: &mut [f32],
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<EmbedStatus>;
+}
+
 pub struct Engine {
     model: LlamaModel,
     scratch: ForwardScratch,
@@ -556,7 +584,7 @@ impl Engine {
         let t_start = std::time::Instant::now();
         // KV-prefix reuse (off unless turned on): keep the cached positions this prompt shares
         // with the token log and prefill only the rest, or clear both caches.
-        let (reused, mut log) = self.prepare_caches(prompt_tokens);
+        let (reused, log) = self.prepare_caches(prompt_tokens);
         // Mute profile timers during prefill so decode dumps stay clean.
         if artificer_core::profile_env_enabled() {
             artificer_core::profile_set_active(false);
@@ -585,6 +613,41 @@ impl Engine {
         if artificer_core::profile_env_enabled() {
             artificer_core::profile_set_active(true);
         }
+        self.finish_after_prefill(
+            prompt_tokens,
+            reused,
+            log,
+            t_start,
+            status,
+            cfg,
+            &mut on_token,
+            &mut is_cancelled,
+            true,
+        )
+    }
+
+    /// Everything after the prompt prefill: the Stop-during-prefill result, or sampling and
+    /// decoding until a stop. `prompt_tokens` has one id per prompt position (placeholders for
+    /// embedding rows). `keep_log` = false never hands the token log back to the engine (a
+    /// spliced prompt's positions must not be reused).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_after_prefill<F, C>(
+        &mut self,
+        prompt_tokens: &[u32],
+        reused: usize,
+        mut log: Vec<u32>,
+        t_start: std::time::Instant,
+        status: PrefillStatus,
+        cfg: &GenerateConfig,
+        on_token: &mut F,
+        is_cancelled: &mut C,
+        keep_log: bool,
+    ) -> Result<GenerateOutput>
+    where
+        F: FnMut(StreamEvent),
+        C: FnMut() -> bool,
+    {
+        let n_ctx = self.model.config.n_ctx as usize;
         if let PrefillStatus::Cancelled { processed } = status {
             let t_end = std::time::Instant::now();
             let think = ThinkTracker::new(&self.model.tokenizer, prompt_tokens);
@@ -889,7 +952,8 @@ impl Engine {
         };
 
         // Keep the token log only for a clean end that left it in step with the KV cache.
-        if self.prefix_reuse_active()
+        if keep_log
+            && self.prefix_reuse_active()
             && finish != FinishReason::Cancelled
             && log.len() == self.cache.len
         {
@@ -906,6 +970,159 @@ impl Engine {
             prompt_opens_think,
             reused_prompt_tokens: reused,
         })
+    }
+
+    /// Generate from a spliced prompt: token ids plus embedding spans (image positions) whose
+    /// rows `embedder` fills. Span `k` (the k-th [`PromptItem::Embedding`] in item order) must
+    /// cover rows starting where span `k - 1` ended (the first at row 0); the engine owns the
+    /// buffer.
+    ///
+    /// Order of work:
+    /// 1. **Geometry only:** the position count ([`prompt_positions`]) is checked against the
+    ///    context (`ContextExceeded` as for token prompts), then token ids, span bounds, the
+    ///    backend and bidirectional-span support. Nothing is encoded before these pass.
+    /// 2. **Encode:** `is_cancelled` is polled before each span and handed to the embedder, which
+    ///    polls it inside its own work. A Stop here returns [`FinishReason::Cancelled`] with
+    ///    `timings.prefill_tokens == 0`.
+    /// 3. **Prefill** ([`LlamaModel::prefill_spliced_cancellable`]): Stop polled as for token
+    ///    prompts.
+    /// 4. **Decode:** exactly as [`generate_tokens_cancellable`](Self::generate_tokens_cancellable).
+    ///
+    /// `GenerateOutput.prompt_tokens` has one id per position, [`IMAGE_PLACEHOLDER_ID`] for every
+    /// embedding row, so `usage` counts image positions. A prompt with embedding spans always
+    /// starts from cold caches and leaves no reusable token log (a placeholder could stand for any
+    /// image). A prompt of tokens only is exactly `generate_tokens_cancellable`. Prefill timing
+    /// includes the encode.
+    pub fn generate_spliced_cancellable<F, C>(
+        &mut self,
+        items: &[PromptItem],
+        embedder: &mut dyn SpanEmbedder,
+        cfg: &GenerateConfig,
+        mut on_token: F,
+        mut is_cancelled: C,
+    ) -> Result<GenerateOutput>
+    where
+        F: FnMut(StreamEvent),
+        C: FnMut() -> bool,
+    {
+        let n_positions = prompt_positions(items);
+        if n_positions == 0 {
+            return Err(RuntimeError::Other("empty prompt tokens".into()));
+        }
+        let n_ctx = self.model.config.n_ctx as usize;
+        // Same bound as token prompts (room for at least one sampled token), from geometry.
+        if n_positions >= n_ctx {
+            return Err(artificer_core::CoreError::ContextExceeded {
+                need: n_positions,
+                max: n_ctx,
+            }
+            .into());
+        }
+        let prompt_tokens = placeholder_tokens(items);
+        if tokens_only(items).is_some() {
+            return self.generate_tokens_cancellable(&prompt_tokens, cfg, on_token, is_cancelled);
+        }
+        let mut total_rows = 0usize;
+        for it in items {
+            if let PromptItem::Embedding(s) = it {
+                if s.rows.start != total_rows || s.rows.end < s.rows.start {
+                    return Err(RuntimeError::Other(
+                        "embedding spans must cover consecutive rows from 0 in item order".into(),
+                    ));
+                }
+                total_rows = s.rows.end;
+            }
+        }
+        self.model
+            .check_spliced_prompt(items, total_rows, 0, self.backend.as_ref())?;
+        let d = self.model.config.n_embd as usize;
+        let n_floats = total_rows
+            .checked_mul(d)
+            .ok_or_else(|| RuntimeError::Other("embedding input too large".into()))?;
+        let mut embeddings: Vec<f32> = Vec::new();
+        embeddings
+            .try_reserve_exact(n_floats)
+            .map_err(|_| RuntimeError::Other("embedding input: allocation failed".into()))?;
+        embeddings.resize(n_floats, 0.0);
+
+        let t_start = std::time::Instant::now();
+        self.start_cold();
+        let mut span = 0usize;
+        for it in items {
+            if let PromptItem::Embedding(s) = it {
+                let out = &mut embeddings[s.rows.start * d..s.rows.end * d];
+                let stopped = is_cancelled()
+                    || embedder.embed(span, out, &mut is_cancelled)? == EmbedStatus::Cancelled;
+                if stopped {
+                    return self.finish_after_prefill(
+                        &prompt_tokens,
+                        0,
+                        Vec::new(),
+                        t_start,
+                        PrefillStatus::Cancelled { processed: 0 },
+                        cfg,
+                        &mut on_token,
+                        &mut is_cancelled,
+                        false,
+                    );
+                }
+                span += 1;
+            }
+        }
+        if artificer_core::profile_env_enabled() {
+            artificer_core::profile_set_active(false);
+        }
+        let status = self.model.prefill_spliced_cancellable(
+            SplicedPrompt {
+                items,
+                embeddings: &embeddings,
+            },
+            0,
+            &mut self.cache,
+            self.ssm.as_mut(),
+            &mut self.scratch,
+            self.backend.as_ref(),
+            Some(&mut is_cancelled),
+        )?;
+        if artificer_core::profile_env_enabled() {
+            artificer_core::profile_set_active(true);
+        }
+        self.finish_after_prefill(
+            &prompt_tokens,
+            0,
+            Vec::new(),
+            t_start,
+            status,
+            cfg,
+            &mut on_token,
+            &mut is_cancelled,
+            false,
+        )
+    }
+
+    /// [`generate_spliced_cancellable`](Self::generate_spliced_cancellable) without a Stop check
+    /// or streaming.
+    pub fn generate_spliced(
+        &mut self,
+        items: &[PromptItem],
+        embedder: &mut dyn SpanEmbedder,
+        cfg: &GenerateConfig,
+    ) -> Result<GenerateOutput> {
+        self.generate_spliced_cancellable(items, embedder, cfg, |_| {}, || false)
+    }
+
+    /// Clear KV and SSM state and drop the token log (a cold start, counted as a reuse miss
+    /// when reuse is on).
+    fn start_cold(&mut self) {
+        self.cached_tokens.clear();
+        self.cache.clear();
+        if let Some(ref mut s) = self.ssm {
+            s.clear();
+        }
+        if self.prefix_reuse_active() {
+            self.reuse_stats.misses += 1;
+        }
+        self.reuse_stats.last_reused = 0;
     }
 
     pub fn generate_tokens(

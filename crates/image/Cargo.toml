@@ -1,0 +1,20 @@
+[package]
+name = "artificer-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Artificer image intake for vision models: PNG/JPEG magic sniffing, header-first limits, decode to RGB8"
+
+# Untrusted-input parser for the 0.2.0 vision work (V2). Not linked into a shipped binary yet: the HTTP/API wiring
+# (V5) adds this crate to the server, and THIRD-PARTY-NOTICES picks up its dependencies then.
+[dependencies]
+thiserror = { workspace = true }
+# PNG: image-rs `png` (MIT OR Apache-2.0), pure Rust. Same version the desktop app already locks (via tauri), so it
+# adds no new crates to Cargo.lock. It has no default features to turn off.
+png = { version = "0.18.1", default-features = false }
+# JPEG: `zune-jpeg` (MIT OR Apache-2.0 OR Zlib; we use MIT OR Apache-2.0), pure Rust, no threads, no logging.
+# default-features = false drops the x86/neon SIMD paths (unsafe intrinsics): scalar decode only, which is plenty for
+# images capped at 32 MP. Exact pins: reviewed versions; bump on purpose and re-run the corpus/fuzz tests.
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+zune-core = { version = "=0.5.3", default-features = false, features = ["std"] }

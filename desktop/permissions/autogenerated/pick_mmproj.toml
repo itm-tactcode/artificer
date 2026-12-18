@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-mmproj"
+description = "Enables the pick_mmproj command without any pre-configured scope."
+commands.allow = ["pick_mmproj"]
+
+[[permission]]
+identifier = "deny-pick-mmproj"
+description = "Denies the pick_mmproj command without any pre-configured scope."
+commands.deny = ["pick_mmproj"]

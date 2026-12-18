@@ -637,19 +637,27 @@ fn render_jinja(
 ) -> Result<String> {
     let env = jinja_env(template)?;
 
-    let msgs: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| {
-            serde_json::json!({
-                "role": m.role,
-                "content": m.content,
-            })
-        })
-        .collect();
-
     let tmpl = env
         .get_template("chat")
         .map_err(|e| CoreError::Tokenizer(format!("chat_template: {e}")))?;
+    let typed = wants_typed_content(template, &tmpl, tokenizer);
+
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            if typed {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": [{ "type": "text", "text": m.content }],
+                })
+            } else {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": m.content,
+                })
+            }
+        })
+        .collect();
 
     let base = context! {
         messages => msgs,
@@ -667,6 +675,59 @@ fn render_jinja(
         .map_err(|e| CoreError::Tokenizer(format!("chat_template render: {e}")))?;
 
     Ok(rendered)
+}
+
+/// True for a template written only for OpenAI-style typed content: `message['content']` is a
+/// list of `{"type": "text", "text": ...}` parts (SmolVLM's template loops over the parts and
+/// prints nothing for a plain string, so the user's text vanished). Found by rendering a probe
+/// message both ways, as llama.cpp's chat-template capability probe does, and cached per
+/// template. Such templates get each message's (marked) content as one text part; every other
+/// template keeps getting a string, byte for byte as before.
+fn wants_typed_content(
+    template: &str,
+    tmpl: &minijinja::Template<'_, '_>,
+    tok: &Tokenizer,
+) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    // Keyed by the full template text (V5-02): a hash key could collide and hand one
+    // template another's answer. Capped by entry count and total key bytes.
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 64;
+    const MAX_KEY_BYTES: usize = 4 << 20;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&v) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(template)
+    {
+        return v;
+    }
+
+    const PROBE: &str = "artificer typed content probe";
+    let render = |content: serde_json::Value| -> Option<String> {
+        tmpl.render(context! {
+            messages => vec![serde_json::json!({ "role": "user", "content": content })],
+            bos_token => tok.bos_token_str(),
+            eos_token => tok.eos_token_str(),
+            add_generation_prompt => false,
+        })
+        .ok()
+    };
+    let plain = render(serde_json::Value::from(PROBE));
+    let wants = !plain.as_deref().is_some_and(|s| s.contains(PROBE))
+        && render(serde_json::json!([{ "type": "text", "text": PROBE }]))
+            .is_some_and(|s| s.contains(PROBE));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let key_bytes: usize = map.keys().map(String::len).sum();
+    if map.len() >= MAX_ENTRIES || key_bytes.saturating_add(template.len()) > MAX_KEY_BYTES {
+        map.clear();
+    }
+    if template.len() <= MAX_KEY_BYTES {
+        map.insert(template.to_owned(), wants);
+    }
+    wants
 }
 
 /// Vicuna-style dialogue format (works well without Jinja).
@@ -1113,5 +1174,54 @@ mod tests {
             Some("{{ messages[0].content | length }} {{ messages | length }}".into());
         let p = render_chat_prompt(&tok, &[msg("user", "héllo")], false).unwrap();
         assert_eq!(p.text(), "5 1");
+    }
+
+    /// V5-02: the typed-content cache is keyed by the full template text, so two templates
+    /// never share an answer, in either order, and lookups stay right after the cache is
+    /// filled past its cap.
+    #[test]
+    fn typed_content_cache_is_keyed_by_the_full_template() {
+        const SMOL: &str = "{% for m in messages %}{{ m.role }}: {% for c in m.content %}{% if c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %};{% endfor %}";
+        let string_one = format!("{{#{}#}}{}", "a".repeat(40), CHATML);
+        let typed_one = format!("{{#{}#}}{}", "b".repeat(40), SMOL);
+        let render = |template: &str| {
+            let mut tok = bpe_tok();
+            tok.chat_template = Some(template.to_owned());
+            render_chat_prompt(&tok, &[msg("user", "hello there")], false)
+                .unwrap()
+                .text()
+        };
+        let expect_string = "<|im_start|>user\nhello there<|im_end|>\n";
+        let expect_typed = "user: hello there;";
+        for order in [
+            [
+                (string_one.as_str(), expect_string),
+                (typed_one.as_str(), expect_typed),
+            ],
+            [
+                (typed_one.as_str(), expect_typed),
+                (string_one.as_str(), expect_string),
+            ],
+        ] {
+            for _ in 0..2 {
+                for (t, want) in order {
+                    assert_eq!(render(t), want);
+                }
+            }
+        }
+        for i in 0..80 {
+            let (base, want) = if i % 2 == 0 {
+                (CHATML, expect_string)
+            } else {
+                (SMOL, expect_typed)
+            };
+            assert_eq!(render(&format!("{{#pad {i}#}}{base}")), want);
+        }
+        assert_eq!(render(&string_one), expect_string);
+        assert_eq!(render(&typed_one), expect_typed);
+        // The cache holds template strings, not hashes.
+        let src = include_str!("chat_template.rs");
+        assert!(src.contains("HashMap<String, bool>"));
+        assert!(!src.contains(concat!("HashMap<", "u64, bool>")));
     }
 }

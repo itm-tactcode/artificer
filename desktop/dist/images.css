@@ -1,0 +1,66 @@
+/* 0.2.0 V6 image attachments (images.js): the attach button, the thumbnail strip above the
+   composer, the Projector control in the weights row and the "image not stored" chips. */
+.composer-attach,
+.projector-change,
+.projector-clear,
+.attachment-remove {
+  font: inherit;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.composer-attach { padding: 0 0.8rem; align-self: stretch; }
+.composer-attach:hover:not(:disabled),
+.projector-change:hover:not(:disabled) { color: var(--text); border-color: var(--border-cyan); }
+.composer-attach:disabled { opacity: 0.5; cursor: default; }
+.composer-attach:focus-visible,
+.projector-change:focus-visible,
+.projector-clear:focus-visible,
+.attachment-remove:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.composer.drop-target { outline: 2px dashed var(--border-cyan); outline-offset: 2px; }
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem 0;
+}
+.attachments[hidden] { display: none; }
+.attachment {
+  position: relative;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  width: 8.5rem;
+  padding: 0.4rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 0.75rem;
+}
+.attachment[data-state="error"] { border-color: var(--warn); }
+.attachment-thumb {
+  width: 100%;
+  height: 4.5rem;
+  object-fit: cover;
+  border-radius: calc(var(--radius) - 4px);
+  background: var(--bg-elevated);
+}
+.attachment-name { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 1.2rem; }
+.attachment-reading { color: var(--cyan-soft); }
+.attachment-error { margin: 0; color: var(--warn); line-height: 1.3; }
+.attachment-remove { position: absolute; top: 0.25rem; right: 0.25rem; width: 1.3rem; height: 1.3rem; padding: 0; line-height: 1; }
+.attach-status { margin: 0.25rem 0.75rem 0; font-size: 0.75rem; color: var(--cyan-soft); }
+.attach-status[hidden] { display: none; }
+
+.projector-name { font-size: 0.75rem; color: var(--text-muted); margin-left: 0.75rem; }
+.projector-name[data-empty] { color: var(--text-dim); }
+.projector-change { padding: 0.2rem 0.7rem; margin-left: 0.5rem; }
+.projector-clear { padding: 0 0.4rem; margin-left: 0.25rem; }
+.projector-clear[hidden] { display: none; }
+
+.turn-images { list-style: none; margin: 0.35rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.turn-image { font-size: 0.75rem; color: var(--text-dim); border: 1px dashed var(--border); border-radius: var(--radius); padding: 0.15rem 0.5rem; }

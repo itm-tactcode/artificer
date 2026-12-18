@@ -148,6 +148,86 @@ pub fn apply_rope(
     apply_rope_ff(q_or_k, n_heads, head_dim, pos, freq_base, n_rot, None);
 }
 
+/// Per-token RoPE cos/sin table (0.2 decode cleanup).
+///
+/// The angle of rotary pair j depends only on the position, freq_base, n_rot and the optional
+/// frequency factors, not on the head or the layer. The table holds (cos, sin) for every pair of
+/// one (kind, pos, freq_base, n_rot, factors) key and is rebuilt only when the key changes, so
+/// within one token every head of Q and K in every layer reuses it. Each entry is computed with
+/// exactly the expressions and order of the former per-head loop, so the rotations are
+/// bit-identical to it. One table per thread (thread_local), so concurrent forwards on different
+/// threads never share state.
+#[derive(Clone, Copy, PartialEq)]
+enum RopeKind {
+    Norm,
+    Neox,
+}
+
+struct RopeTable {
+    key: Option<(RopeKind, usize, u32, usize)>,
+    /// Frequency factors the table was built with (empty = none), compared by value.
+    ff: Vec<f32>,
+    cs: Vec<(f32, f32)>,
+}
+
+impl RopeTable {
+    fn ensure(
+        &mut self,
+        kind: RopeKind,
+        pos: usize,
+        freq_base: f32,
+        n_rot: usize,
+        freq_factors: Option<&[f32]>,
+    ) {
+        let key = (kind, pos, freq_base.to_bits(), n_rot);
+        let ff_same = match freq_factors {
+            Some(ff) => {
+                ff.len() == self.ff.len()
+                    && ff.iter().zip(&self.ff).all(|(a, b)| a.to_bits() == b.to_bits())
+            }
+            None => self.ff.is_empty(),
+        };
+        if self.key == Some(key) && ff_same {
+            return;
+        }
+        self.ff.clear();
+        if let Some(ff) = freq_factors {
+            self.ff.extend_from_slice(ff);
+        }
+        self.cs.clear();
+        match kind {
+            RopeKind::Norm => {
+                for i in (0..n_rot).step_by(2) {
+                    let freq = 1.0 / freq_base.powf((i as f32) / (n_rot as f32));
+                    let mut val = pos as f32 * freq;
+                    if let Some(ff) = freq_factors {
+                        val /= ff[i / 2];
+                    }
+                    self.cs.push((val.cos(), val.sin()));
+                }
+            }
+            RopeKind::Neox => {
+                for i in 0..n_rot / 2 {
+                    let freq = 1.0 / freq_base.powf(((2 * i) as f32) / (n_rot as f32));
+                    let val = pos as f32 * freq;
+                    self.cs.push((val.cos(), val.sin()));
+                }
+            }
+        }
+        self.key = Some(key);
+    }
+}
+
+thread_local! {
+    static ROPE_TABLE: std::cell::RefCell<RopeTable> = const {
+        std::cell::RefCell::new(RopeTable {
+            key: None,
+            ff: Vec::new(),
+            cs: Vec::new(),
+        })
+    };
+}
+
 /// Classic (NORM) RoPE on interleaved pairs within each head, with optional per-pair
 /// frequency factors (llama.cpp `rope_freqs.weight`, Llama 3.x "llama3" scaling).
 ///
@@ -171,23 +251,21 @@ pub fn apply_rope_ff(
     if let Some(ff) = freq_factors {
         debug_assert!(ff.len() >= n_rot / 2, "freq_factors {} < n_rot/2", ff.len());
     }
-    for h in 0..n_heads {
-        let base = h * head_dim;
-        let head = &mut q_or_k[base..base + head_dim];
-        for i in (0..n_rot).step_by(2) {
-            let freq = 1.0 / freq_base.powf((i as f32) / (n_rot as f32));
-            let mut val = pos as f32 * freq;
-            if let Some(ff) = freq_factors {
-                val /= ff[i / 2];
+    ROPE_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.ensure(RopeKind::Norm, pos, freq_base, n_rot, freq_factors);
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let head = &mut q_or_k[base..base + head_dim];
+            for (j, i) in (0..n_rot).step_by(2).enumerate() {
+                let (c, s) = t.cs[j];
+                let x0 = head[i];
+                let x1 = head[i + 1];
+                head[i] = x0 * c - x1 * s;
+                head[i + 1] = x0 * s + x1 * c;
             }
-            let c = val.cos();
-            let s = val.sin();
-            let x0 = head[i];
-            let x1 = head[i + 1];
-            head[i] = x0 * c - x1 * s;
-            head[i + 1] = x0 * s + x1 * c;
         }
-    }
+    });
 }
 
 /// NEOX RoPE (GPT-NeoX / llama.cpp `LLAMA_ROPE_TYPE_NEOX`): within each head, rotates the
@@ -206,20 +284,21 @@ pub fn apply_rope_neox(
     debug_assert_eq!(q_or_k.len(), n_heads * head_dim);
     let n_rot = n_rot.min(head_dim);
     let half = n_rot / 2;
-    for h in 0..n_heads {
-        let base = h * head_dim;
-        let head = &mut q_or_k[base..base + head_dim];
-        for i in 0..half {
-            let freq = 1.0 / freq_base.powf(((2 * i) as f32) / (n_rot as f32));
-            let val = pos as f32 * freq;
-            let c = val.cos();
-            let s = val.sin();
-            let x0 = head[i];
-            let x1 = head[i + half];
-            head[i] = x0 * c - x1 * s;
-            head[i + half] = x0 * s + x1 * c;
+    ROPE_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.ensure(RopeKind::Neox, pos, freq_base, n_rot, None);
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let head = &mut q_or_k[base..base + head_dim];
+            for i in 0..half {
+                let (c, s) = t.cs[i];
+                let x0 = head[i];
+                let x1 = head[i + half];
+                head[i] = x0 * c - x1 * s;
+                head[i + half] = x0 * s + x1 * c;
+            }
         }
-    }
+    });
 }
 
 /// In-place RMSNorm of `x` with `weight` (same math as [`rmsnorm`]).
@@ -743,6 +822,207 @@ mod rope_ff_tests {
                 }
                 if d >= n_rot {
                     assert_eq!(a[k].to_bits(), x[k].to_bits(), "h{h} d{d} must not rotate");
+                }
+            }
+        }
+    }
+}
+
+
+/// Per-token RoPE cos/sin table vs the former per-head computation: bit-identical outputs.
+#[cfg(test)]
+mod rope_table_tests {
+    use super::{apply_rope_ff, apply_rope_neox};
+
+    /// The pre-table apply_rope_ff body, kept verbatim as the reference.
+    fn ref_rope_ff(
+        q_or_k: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        n_rot: usize,
+        freq_factors: Option<&[f32]>,
+    ) {
+        let n_rot = n_rot.min(head_dim);
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let head = &mut q_or_k[base..base + head_dim];
+            for i in (0..n_rot).step_by(2) {
+                let freq = 1.0 / freq_base.powf((i as f32) / (n_rot as f32));
+                let mut val = pos as f32 * freq;
+                if let Some(ff) = freq_factors {
+                    val /= ff[i / 2];
+                }
+                let c = val.cos();
+                let s = val.sin();
+                let x0 = head[i];
+                let x1 = head[i + 1];
+                head[i] = x0 * c - x1 * s;
+                head[i + 1] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    /// The pre-table apply_rope_neox body, kept verbatim as the reference.
+    fn ref_rope_neox(
+        q_or_k: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        n_rot: usize,
+    ) {
+        let n_rot = n_rot.min(head_dim);
+        let half = n_rot / 2;
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let head = &mut q_or_k[base..base + head_dim];
+            for i in 0..half {
+                let freq = 1.0 / freq_base.powf(((2 * i) as f32) / (n_rot as f32));
+                let val = pos as f32 * freq;
+                let c = val.cos();
+                let s = val.sin();
+                let x0 = head[i];
+                let x1 = head[i + half];
+                head[i] = x0 * c - x1 * s;
+                head[i + half] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    fn lcg_vec(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+            })
+            .collect()
+    }
+
+    fn assert_bits(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{what}: index {i}: got {g:?} ({:#010x}) want {w:?} ({:#010x})",
+                g.to_bits(),
+                w.to_bits()
+            );
+        }
+    }
+
+    const POSITIONS: [usize; 12] = [0, 1, 2, 3, 17, 64, 193, 512, 4095, 8191, 131071, 1 << 24];
+    const BASES: [f32; 4] = [10000.0, 500000.0, 1000000.0, 150000.0];
+    /// (n_heads, head_dim, n_rot)
+    const SHAPES: [(usize, usize, usize); 6] = [
+        (1, 8, 8),
+        (4, 64, 64),
+        (24, 128, 128),
+        (8, 128, 64),
+        (32, 128, 128),
+        (2, 256, 256),
+    ];
+
+    #[test]
+    fn rope_table_norm_bit_identical_to_per_head() {
+        let mut seed = 1u64;
+        for &(n_heads, head_dim, n_rot) in &SHAPES {
+            for &base in &BASES {
+                // Llama 3.x-style factors, and none.
+                let ff: Vec<f32> = (0..n_rot / 2).map(|j| 1.0 + 0.37 * j as f32).collect();
+                for factors in [None, Some(ff.as_slice())] {
+                    for &pos in &POSITIONS {
+                        seed += 1;
+                        let x = lcg_vec(n_heads * head_dim, seed);
+                        let mut got = x.clone();
+                        let mut want = x.clone();
+                        apply_rope_ff(&mut got, n_heads, head_dim, pos, base, n_rot, factors);
+                        ref_rope_ff(&mut want, n_heads, head_dim, pos, base, n_rot, factors);
+                        assert_bits(
+                            &got,
+                            &want,
+                            &format!(
+                                "norm heads={n_heads} hd={head_dim} rot={n_rot} base={base} pos={pos} ff={}",
+                                factors.is_some()
+                            ),
+                        );
+                        // Second call with the same key (cache hit) must give the same bits.
+                        let mut again = x.clone();
+                        apply_rope_ff(&mut again, n_heads, head_dim, pos, base, n_rot, factors);
+                        assert_bits(&again, &want, "norm cache hit");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rope_table_neox_bit_identical_to_per_head() {
+        let mut seed = 1000u64;
+        for &(n_heads, head_dim, n_rot) in &SHAPES {
+            for &base in &BASES {
+                for &pos in &POSITIONS {
+                    seed += 1;
+                    let x = lcg_vec(n_heads * head_dim, seed);
+                    let mut got = x.clone();
+                    let mut want = x.clone();
+                    apply_rope_neox(&mut got, n_heads, head_dim, pos, base, n_rot);
+                    ref_rope_neox(&mut want, n_heads, head_dim, pos, base, n_rot);
+                    assert_bits(
+                        &got,
+                        &want,
+                        &format!("neox heads={n_heads} hd={head_dim} rot={n_rot} base={base} pos={pos}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Decode-like sequence on one thread: Q then K per layer, 28 layers, consecutive
+    /// positions, with key changes (position, base, kind, factors, partial rotary) between
+    /// calls. Every call, cache hit or rebuild, must match the per-head reference bit for bit.
+    #[test]
+    fn rope_table_decode_sequence_bit_identical() {
+        let ff_a: Vec<f32> = (0..64).map(|j| 1.0 + 0.11 * j as f32).collect();
+        let ff_b: Vec<f32> = (0..64).map(|j| 1.0 + 0.29 * j as f32).collect();
+        let mut seed = 5000u64;
+        for pos in 0..40usize {
+            for layer in 0..28 {
+                for n_heads in [24usize, 8] {
+                    seed += 1;
+                    let x = lcg_vec(n_heads * 128, seed);
+                    let mut got = x.clone();
+                    let mut want = x.clone();
+                    match (pos / 10) % 4 {
+                        0 => {
+                            apply_rope_ff(&mut got, n_heads, 128, pos, 500000.0, 128, Some(&ff_a));
+                            ref_rope_ff(&mut want, n_heads, 128, pos, 500000.0, 128, Some(&ff_a));
+                        }
+                        1 => {
+                            apply_rope_ff(&mut got, n_heads, 128, pos, 500000.0, 128, Some(&ff_b));
+                            ref_rope_ff(&mut want, n_heads, 128, pos, 500000.0, 128, Some(&ff_b));
+                        }
+                        2 => {
+                            apply_rope_neox(&mut got, n_heads, 128, pos, 10000.0, 128);
+                            ref_rope_neox(&mut want, n_heads, 128, pos, 10000.0, 128);
+                        }
+                        _ => {
+                            apply_rope_ff(&mut got, n_heads, 128, pos, 10000.0, 64, None);
+                            ref_rope_ff(&mut want, n_heads, 128, pos, 10000.0, 64, None);
+                        }
+                    }
+                    assert_bits(
+                        &got,
+                        &want,
+                        &format!("seq pos={pos} layer={layer} heads={n_heads}"),
+                    );
                 }
             }
         }

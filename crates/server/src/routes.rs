@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +82,43 @@ pub struct ChatControl {
     n_ctx: AtomicUsize,
     /// The serve flags for overflow and the reply cap (0.1.2), set once at startup.
     serve: std::sync::RwLock<ServeSettings>,
+    /// Parameter count of the loaded model (sum of GGUF tensor elements; 0 = unknown).
+    n_params: AtomicU64,
+    /// `--allow-small-model-compress` / its env: compress allowed under the small-model gate.
+    allow_small_compress: AtomicBool,
+    /// How the loaded model's chat prompts are built ([`template_source_str`]; 0 = unknown).
+    template_source: AtomicU8,
+    /// The vision projector (`serve --mmproj`, 0.2.0) when one is loaded and fits the current
+    /// model. Read by the chat handler for the body cap and the image intake.
+    vision: std::sync::RwLock<Option<Arc<crate::vision::VisionState>>>,
+}
+
+/// The wire name of a chat template source (`/health` `model.template_source`).
+pub fn template_source_str(s: Option<artificer_core::TemplateSource>) -> &'static str {
+    match s {
+        Some(artificer_core::TemplateSource::GgufJinja) => "gguf",
+        Some(artificer_core::TemplateSource::VicunaFallback) => "vicuna_fallback",
+        Some(artificer_core::TemplateSource::Raw) => "raw",
+        None => "unknown",
+    }
+}
+
+fn template_source_code(s: Option<artificer_core::TemplateSource>) -> u8 {
+    match s {
+        None => 0,
+        Some(artificer_core::TemplateSource::GgufJinja) => 1,
+        Some(artificer_core::TemplateSource::VicunaFallback) => 2,
+        Some(artificer_core::TemplateSource::Raw) => 3,
+    }
+}
+
+/// The template source a model's chat prompts get, probed with one user turn.
+pub fn probe_template_source(
+    tokenizer: &artificer_core::Tokenizer,
+) -> Option<artificer_core::TemplateSource> {
+    artificer_core::render_user_chat_prompt(tokenizer, "Hi")
+        .ok()
+        .map(|p| p.source())
 }
 
 /// `serve` / `mcp` flags that shape every chat (0.1.2): `None` means the default.
@@ -225,6 +262,64 @@ impl ChatControl {
         self.template_opens_think.store(opens, Ordering::SeqCst);
         self.n_ctx
             .store(engine.model().config.n_ctx as usize, Ordering::SeqCst);
+        self.set_param_count(engine.model().n_params());
+        let source = probe_template_source(&engine.model().tokenizer);
+        self.template_source
+            .store(template_source_code(source), Ordering::SeqCst);
+    }
+
+    /// The loaded vision projector, if any.
+    pub fn vision(&self) -> Option<Arc<crate::vision::VisionState>> {
+        self.vision
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Install or remove the vision projector.
+    pub fn set_vision(&self, v: Option<Arc<crate::vision::VisionState>>) {
+        *self.vision.write().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    /// Parameter count of the loaded model (0 = unknown, never gated).
+    pub fn n_params(&self) -> u64 {
+        self.n_params.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_param_count(&self, n: u64) {
+        self.n_params.store(n, Ordering::SeqCst);
+    }
+
+    /// Allow compress under the small-model gate (`--allow-small-model-compress`).
+    pub fn set_allow_small_compress(&self, on: bool) {
+        self.allow_small_compress.store(on, Ordering::SeqCst);
+    }
+
+    pub fn allow_small_compress(&self) -> bool {
+        self.allow_small_compress.load(Ordering::SeqCst)
+    }
+
+    /// The loaded model is under [`crate::compress::SMALL_MODEL_PARAMS`] and no override is set:
+    /// the default is drop and compress is refused.
+    pub fn compress_gated(&self) -> bool {
+        crate::compress::below_compress_gate(self.n_params()) && !self.allow_small_compress()
+    }
+
+    /// The 400 for a chat that asks for compress on a gated model; `None` when compress may run.
+    pub fn small_model_refusal(&self) -> Option<String> {
+        self.compress_gated()
+            .then(|| crate::compress::small_model_compress_error(self.n_params()))
+    }
+
+    /// The loaded model's chat template source (`gguf`, `vicuna_fallback`, `raw`, `unknown`).
+    pub fn template_source(&self) -> &'static str {
+        use artificer_core::TemplateSource as T;
+        template_source_str(match self.template_source.load(Ordering::SeqCst) {
+            1 => Some(T::GgufJinja),
+            2 => Some(T::VicunaFallback),
+            3 => Some(T::Raw),
+            _ => None,
+        })
     }
 
     /// Context length of the loaded model (for `/v1/models`).
@@ -258,12 +353,19 @@ impl ChatControl {
         request: Option<crate::compress::Overflow>,
         backend: &BackendStatus,
     ) -> crate::compress::Overflow {
-        resolve_overflow(
+        let mode = resolve_overflow(
             request,
             self.serve_settings().overflow,
             backend,
             self.n_ctx(),
-        )
+        );
+        // The small-model gate: a gated model never compresses (an explicit request for it is
+        // refused with a 400 before it gets here; the default and the flag become drop).
+        if mode == crate::compress::Overflow::Compress && self.compress_gated() {
+            crate::compress::Overflow::Drop
+        } else {
+            mode
+        }
     }
 
     pub fn template_opens_think(&self) -> bool {
@@ -445,11 +547,36 @@ enum StreamMsg {
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let backend = state.backend.read().await.clone();
     Json(serde_json::json!({
         "status": "ok",
         "metrics": state.metrics.snapshot(),
-        "backend": backend_json(&*state.backend.read().await),
+        "backend": backend_json(&backend),
+        "model": model_json(&state.control, &backend),
     }))
+}
+
+/// `model` object on `GET /health` (additive, 0.2): the parameter count, the chat template
+/// source, and the small-model compress gate (`below` the threshold, the `override` flag, whether
+/// compress is allowed, and the overflow mode a chat without `overflow` gets).
+pub fn model_json(control: &ChatControl, backend: &BackendStatus) -> serde_json::Value {
+    let n_params = control.n_params();
+    let mut j = serde_json::json!({
+        "n_params": n_params,
+        "template_source": control.template_source(),
+        "compress_gate": {
+            "min_params": crate::compress::SMALL_MODEL_PARAMS,
+            "below": crate::compress::below_compress_gate(n_params),
+            "override": control.allow_small_compress(),
+            "compress_allowed": !control.compress_gated(),
+            "default_overflow": control.overflow_for(None, backend).as_str(),
+        },
+    });
+    // Additive (0.2.0): only while a vision projector is loaded; never a path.
+    if let (Some(v), Some(obj)) = (control.vision(), j.as_object_mut()) {
+        obj.insert("vision".into(), v.card());
+    }
+    j
 }
 
 /// After `POST /v1/models/load`: the serve flags were checked against the startup model,
@@ -474,6 +601,13 @@ fn note_swap_settings(control: &ChatControl, backend: &BackendStatus) {
         && n_ctx < crate::compress::MIN_COMPRESS_CTX
     {
         tracing::warn!("--overflow compress needs a context of at least 4,096 tokens (n_ctx={n_ctx}); this model uses drop");
+    }
+    if serve.overflow == Some(crate::compress::Overflow::Compress) && control.compress_gated() {
+        tracing::warn!(
+            n_params = control.n_params(),
+            "--overflow compress: this model is under 1B parameters, so it uses drop \
+             (--allow-small-model-compress allows compress)"
+        );
     }
     tracing::info!(
         "overflow: {}, max reply tokens: {}, compress_at: {:.2}",
@@ -505,6 +639,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoRespons
             compress_at_tokens: compress.trigger_tokens(n_ctx),
             summary_target: compress.summary_target,
             summary_target_tokens: compress.target_tokens(n_ctx, None),
+            vision: state.control.vision().map(|v| v.card()),
         }],
     })
 }
@@ -564,6 +699,22 @@ pub async fn load_model(
     new_engine.set_prefix_reuse(artificer_runtime::prefix_reuse_from_env());
     let status = new_engine.backend_status().clone();
     state.control.set_model(&new_engine);
+    // A loaded vision projector stays only if it fits the new model (same checks as at
+    // startup); otherwise image requests get the no-projector 400 until a restart.
+    if let Some(v) = state.control.vision() {
+        let rebound = if new_engine.backend_kind() == artificer_runtime::BackendKind::Cpu {
+            v.rebind(new_engine.model())
+        } else {
+            Err("image input needs the CPU backend".to_owned())
+        };
+        match rebound {
+            Ok(v) => state.control.set_vision(Some(Arc::new(v))),
+            Err(e) => {
+                tracing::warn!("vision projector turned off for the new model: {e}");
+                state.control.set_vision(None);
+            }
+        }
+    }
     *engine = new_engine;
     *state.backend.write().await = status.clone();
     {
@@ -756,6 +907,281 @@ pub async fn chat_completions(
     plain_chat_completions(state, req).await
 }
 
+/// `POST /v1/chat/completions` as routed: reads the body under the right cap, then hands a
+/// parsed request to [`chat_completions`].
+///
+/// - **Body cap, on the stream.** The body is read chunk by chunk and refused with a 413 as soon
+///   as it passes the cap (a `Content-Length` over the cap is refused before reading). The cap
+///   is [`RequestLimits::max_body_bytes`] (1 MiB) unless a vision projector is loaded, when it
+///   grows by room for the image payloads ([`crate::vision::VisionLimits::body_cap`]). Even then
+///   a request without image parts must fit the text cap.
+/// - **String contents** (every request before 0.2.0): parsed by axum's `Json` extractor on the
+///   same bytes, so they behave exactly as before.
+/// - **Content-part arrays**: [`crate::vision::intake`] checks the parts and images (400s carry
+///   no input bytes) and turns the arrays into text with image slots.
+pub async fn chat_completions_http(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
+    use axum::extract::FromRequest;
+    let text_cap = state.limits.max_body_bytes;
+    let vision = state.control.vision();
+    let cap = vision
+        .as_ref()
+        .map_or(text_cap, |v| v.limits().body_cap(text_cap));
+    let (parts, body) = request.into_parts();
+    let bytes = if vision.is_some() && cap > text_cap {
+        match read_body_vision(&parts.headers, body, text_cap, cap).await {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        }
+    } else {
+        match read_body_capped(&parts.headers, body, cap).await {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        }
+    };
+    // Over the text cap and nothing in the body can be an image part: 413 without parsing.
+    if vision.is_some() && bytes.len() > text_cap && !may_be_image_request(&bytes) {
+        return body_too_large(text_cap, true);
+    }
+    let value: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+    let has_parts = value.as_ref().is_some_and(crate::vision::has_content_parts);
+    if !has_parts {
+        if bytes.len() > text_cap {
+            return body_too_large(text_cap, true);
+        }
+        // N2 / V5-06: strip slot delimiters here too, as the content-part path does.
+        let bytes = strip_string_path(&bytes).unwrap_or(bytes);
+        let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        return match Json::<ChatCompletionRequest>::from_request(req, &state).await {
+            Ok(json) => chat_completions(State(state), json).await,
+            Err(rejection) => rejection.into_response(),
+        };
+    }
+    if !json_content_type(&parts.headers) {
+        return err_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with Content-Type: application/json",
+        );
+    }
+    let body_len = bytes.len();
+    drop(bytes);
+    let Some(mut value) = value else {
+        return err_response(StatusCode::BAD_REQUEST, "request body is not valid JSON");
+    };
+    let images = match crate::vision::intake(&mut value, vision.as_ref()) {
+        Ok(i) => i,
+        Err(msg) => return err_response(StatusCode::BAD_REQUEST, msg),
+    };
+    if images.is_none() && body_len > text_cap {
+        return body_too_large(text_cap, true);
+    }
+    let mut req: ChatCompletionRequest = match serde_json::from_value(value) {
+        Ok(r) => r,
+        Err(e) => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid chat request: {e}"),
+            )
+        }
+    };
+    if let Some(i) = images.as_ref().filter(|i| !i.is_empty()) {
+        tracing::info!(
+            images = i.len(),
+            image_positions = i.positions(),
+            body_bytes = body_len,
+            "chat request with images"
+        );
+    }
+    req.images = images.map(Arc::new);
+    chat_completions(State(state), Json(req)).await
+}
+
+fn body_too_large(cap: usize, text_only: bool) -> Response {
+    let mut msg = format!("request body is larger than the limit of {cap} bytes");
+    if text_only {
+        msg.push_str(" (a larger body is accepted only for a request with images while a vision projector is loaded)");
+    }
+    err_response(StatusCode::PAYLOAD_TOO_LARGE, msg)
+}
+
+/// `application/json` or `application/*+json`, as axum's `Json` extractor accepts.
+fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(sub) = essence.strip_prefix("application/") else {
+        return false;
+    };
+    sub == "json" || sub.ends_with("+json")
+}
+
+/// Read a request body, refusing it with a 413 once it passes `cap` bytes: a declared
+/// `Content-Length` over the cap before reading, otherwise as soon as the streamed chunks pass
+/// it (chunked bodies have no length to trust).
+pub(crate) async fn read_body_capped(
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Body,
+    cap: usize,
+) -> Result<Vec<u8>, Response> {
+    use futures_util::StreamExt;
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > cap as u64) {
+        return Err(body_too_large(cap, false));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let reserve = declared.map_or(0, |n| n as usize).min(cap);
+    if buf.try_reserve_exact(reserve).is_err() {
+        return Err(err_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not enough memory to read the request",
+        ));
+    }
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            err_response(StatusCode::BAD_REQUEST, "failed to read the request body")
+        })?;
+        if buf.len().saturating_add(chunk.len()) > cap {
+            return Err(body_too_large(cap, false));
+        }
+        if buf.try_reserve(chunk.len()).is_err() {
+            return Err(err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not enough memory to read the request",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Read a chat body on a vision server (V5-03), entirely in memory (V2-06: request bytes
+/// are never written to disk). The body is buffered up to the vision cap, but as soon as it
+/// passes the text cap and nothing in it so far can be an image part (no image_url key, no
+/// data:image/ URL, and no JSON escape, backslash plus u, that could spell the key
+/// differently), it is refused with a 413 and the rest of the body is not read. A marker
+/// split across two chunks is still found, through a small overlap window.
+pub(crate) async fn read_body_vision(
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Body,
+    text_cap: usize,
+    cap: usize,
+) -> Result<Vec<u8>, Response> {
+    use futures_util::StreamExt;
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > cap as u64) {
+        return Err(body_too_large(cap, false));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = body.into_data_stream();
+    let mut may_have_image = false;
+    // Bytes already scanned, minus the overlap kept for the next chunk.
+    let mut scanned = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            err_response(StatusCode::BAD_REQUEST, "failed to read the request body")
+        })?;
+        if buf.len().saturating_add(chunk.len()) > cap {
+            return Err(body_too_large(cap, false));
+        }
+        if buf.try_reserve(chunk.len()).is_err() {
+            return Err(err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not enough memory to read the request",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+        if !may_have_image {
+            let from = scanned.saturating_sub(IMAGE_SCAN_OVERLAP);
+            may_have_image = may_be_image_request(&buf[from..]);
+            scanned = buf.len();
+        }
+        if !may_have_image && buf.len() > text_cap {
+            return Err(body_too_large(text_cap, true));
+        }
+    }
+    Ok(buf)
+}
+
+/// Bytes kept from the end of the scanned body so a marker split across chunks is found.
+const IMAGE_SCAN_OVERLAP: usize = 16;
+
+/// The data: URL prefix of an inline image.
+pub(crate) const IMAGE_DATA_MARKER: &[u8] = b"data:image/";
+
+/// The JSON key of an image part.
+pub(crate) const IMAGE_KEY_MARKER: &[u8] = b"\"image_url\"";
+
+/// Whether a body could carry an image part: it contains the image_url key, or a JSON
+/// escape (backslash followed by u) that could spell it differently.
+pub(crate) fn may_be_image_request(bytes: &[u8]) -> bool {
+    bytes
+        .windows(IMAGE_KEY_MARKER.len())
+        .any(|w| w == IMAGE_KEY_MARKER)
+        || bytes
+            .windows(IMAGE_DATA_MARKER.len())
+            .any(|w| w == IMAGE_DATA_MARKER)
+        || bytes.windows(2).any(|w| w[0] == b'\\' && w[1] == b'u')
+}
+
+/// Whether any string in v holds a character that JSON writes as an escape and that could
+/// be U+FDD3 or U+FDD4.
+fn may_hide_slot_chars(v: &serde_json::Value) -> bool {
+    let odd = |s: &str| {
+        s.chars().any(|c| {
+            let u = c as u32;
+            c == '\\' || !((0x20..0xFDD0).contains(&u) || (0xFDF0..0x10000).contains(&u))
+        })
+    };
+    match v {
+        serde_json::Value::String(s) => odd(s),
+        serde_json::Value::Array(a) => a.iter().any(may_hide_slot_chars),
+        serde_json::Value::Object(m) => m.iter().any(|(k, v)| odd(k) || may_hide_slot_chars(v)),
+        _ => false,
+    }
+}
+
+/// Strip the slot delimiter characters from a string-content request (N2 / V5-06), so the
+/// string path and the content-part path treat them the same. Returns the re-serialized
+/// body when something was stripped, else None (the original bytes are parsed as before).
+pub(crate) fn strip_string_path(bytes: &[u8]) -> Option<Vec<u8>> {
+    const OPEN: &[u8] = "\u{FDD3}".as_bytes();
+    const CLOSE: &[u8] = "\u{FDD4}".as_bytes();
+    let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
+    let raw = has(OPEN) || has(CLOSE);
+    let escaped = bytes.windows(2).any(|w| w[0] == b'\\' && w[1] == b'u');
+    if !raw && !escaped {
+        return None;
+    }
+    let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if !raw && !may_hide_slot_chars(&v) {
+        return None;
+    }
+    let before = v.clone();
+    crate::vision::strip_value(&mut v);
+    if v == before {
+        return None;
+    }
+    serde_json::to_vec(&v).ok()
+}
+
 /// The plain route (no overflow handling): a checked request the server default left
 /// alone. Its own entry point so its streaming and non-stream error branches can be tested
 /// directly.
@@ -782,6 +1208,7 @@ pub(crate) async fn plain_chat_completions(
     let thinking = req.thinking;
     let created = now_secs();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let images = req.images.clone();
 
     if stream {
         return stream_chat(
@@ -794,7 +1221,9 @@ pub(crate) async fn plain_chat_completions(
             id,
             created,
             thinking,
-        );
+            images,
+        )
+        .await;
     }
 
     // Generation runs on a blocking thread so this handler future stays cancellable:
@@ -842,10 +1271,19 @@ pub(crate) async fn plain_chat_completions(
             }
         };
         overflow::fit_to_room_extra(&engine, &prompt, extra.len(), &mut cfg_bg);
+        if let Err(msg) = crate::vision::check_kept_images_decode(
+            &engine.model().tokenizer,
+            &prompt,
+            images.as_deref(),
+        ) {
+            guard.fail();
+            return Err((StatusCode::BAD_REQUEST, msg));
+        }
         match overflow::generate_reply(
             &mut engine,
             &prompt,
             &extra,
+            images.as_deref(),
             &cfg_bg,
             |_| {},
             || cancel.load(Ordering::SeqCst),
@@ -862,7 +1300,13 @@ pub(crate) async fn plain_chat_completions(
             }
             Err(e) => {
                 guard.fail();
-                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                let msg = e.to_string();
+                let code = if crate::vision::is_undecodable_image_error(&msg) {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                Err((code, msg))
             }
         }
     })
@@ -1054,7 +1498,8 @@ fn build_generate_config(req: &ChatCompletionRequest, cap: usize) -> GenerateCon
 ///
 /// When tools are active, tokens are buffered and emitted as either content
 /// deltas or a single `tool_calls` delta (OpenAI-compatible), not raw XML mid-stream.
-fn stream_chat(
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat(
     state: Arc<AppState>,
     messages: Vec<ChatMessage>,
     tools: Vec<Tool>,
@@ -1064,11 +1509,15 @@ fn stream_chat(
     id: String,
     created: u64,
     thinking: Thinking,
+    images: Option<Arc<crate::vision::RequestImages>>,
 ) -> Response {
-    let (tx, rx) = mpsc::channel::<StreamMsg>(64);
+    let (tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut ready_tx = Some(ready_tx);
     let state_bg = Arc::clone(&state);
     let tools_on = tools_active(&tool_mode);
     let id_bg = id.clone();
+    let has_images = images.is_some();
 
     tokio::task::spawn_blocking(move || {
         let guard = state_bg.metrics.begin_request();
@@ -1078,7 +1527,7 @@ fn stream_chat(
         let mut cfg = cfg;
         let max_tokens = cfg.max_tokens;
         let send_error = |msg: String| {
-            let _ = tx.blocking_send(StreamMsg::Finish {
+            let _ = tx.send(StreamMsg::Finish {
                 choice_reason: None,
                 usage: None,
                 timings: None,
@@ -1103,7 +1552,7 @@ fn stream_chat(
             }
             Err(e) => {
                 send_error(e);
-                let _ = tx.blocking_send(StreamMsg::DoneMarker);
+                let _ = tx.send(StreamMsg::DoneMarker);
                 guard.fail();
                 return;
             }
@@ -1112,13 +1561,28 @@ fn stream_chat(
             Ok(x) => x,
             Err(e) => {
                 send_error(e);
-                let _ = tx.blocking_send(StreamMsg::DoneMarker);
+                let _ = tx.send(StreamMsg::DoneMarker);
                 guard.fail();
                 return;
             }
         };
 
-        let _ = tx.blocking_send(StreamMsg::Role);
+        if let Some(r) = ready_tx.take() {
+            let bad = crate::vision::check_kept_images_decode(
+                &engine.model().tokenizer,
+                &prompt,
+                images.as_deref(),
+            )
+            .err();
+            let failed = bad.is_some();
+            let _ = r.send(bad);
+            if failed {
+                guard.fail();
+                return;
+            }
+        }
+
+        let _ = tx.send(StreamMsg::Role);
         overflow::fit_to_room_extra(&engine, &prompt, extra.len(), &mut cfg);
         let max_tokens = cfg.max_tokens;
 
@@ -1126,19 +1590,29 @@ fn stream_chat(
         // `POST /v1/chat/cancel` stops decoding before the next token, and prefill
         // before the next chunk (no tokens; final chunk says `finish_reason: "user"`).
         let is_cancelled = || tx.is_closed() || cancel.load(Ordering::SeqCst);
+        let images = images.as_deref();
         let result = if tools_on {
             // Buffer full generation so we can emit proper tool_calls shape.
-            overflow::generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, is_cancelled)
+            overflow::generate_reply(
+                &mut engine,
+                &prompt,
+                &extra,
+                images,
+                &cfg,
+                |_| {},
+                is_cancelled,
+            )
         } else {
             overflow::generate_reply(
                 &mut engine,
                 &prompt,
                 &extra,
+                images,
                 &cfg,
                 |ev| {
                     let StreamEvent::Token { text, .. } = ev;
                     if !text.is_empty() {
-                        let _ = tx.blocking_send(StreamMsg::Delta(text));
+                        let _ = tx.send(StreamMsg::Delta(text));
                     }
                 },
                 is_cancelled,
@@ -1160,18 +1634,18 @@ fn stream_chat(
                     let declared = declared_names(&tools);
                     match reply_tool_calls(&out.text, &outcome, &tool_mode, &declared) {
                         Some(tcs) => {
-                            let _ = tx.blocking_send(StreamMsg::ToolCalls(tcs));
+                            let _ = tx.send(StreamMsg::ToolCalls(tcs));
                             choice_reason = tool_calls_finish_reason(&outcome);
                         }
                         _ => {
                             if !out.text.is_empty() {
-                                let _ = tx.blocking_send(StreamMsg::Delta(out.text.clone()));
+                                let _ = tx.send(StreamMsg::Delta(out.text.clone()));
                             }
                         }
                     }
                 }
                 // Harmless no-op when the client is gone.
-                let _ = tx.blocking_send(StreamMsg::Finish {
+                let _ = tx.send(StreamMsg::Finish {
                     choice_reason: Some(choice_reason),
                     usage: Some(Usage::from_output(&out)),
                     timings: Some(timings_json_with_reuse(
@@ -1187,10 +1661,37 @@ fn stream_chat(
                 send_error(e.to_string());
             }
         }
-        let _ = tx.blocking_send(StreamMsg::DoneMarker);
+        let _ = tx.send(StreamMsg::DoneMarker);
     });
 
-    sse_response(rx, id, model_id, created)
+    if has_images {
+        // V5-01: a kept image that does not decode is a 400, sent before the SSE response
+        // starts. The task has checked it once the prompt is built.
+        if let Ok(Some(msg)) = ready_rx.await {
+            return err_response(StatusCode::BAD_REQUEST, msg);
+        }
+    }
+    sse_response_rx(rx, id, model_id, created)
+}
+
+/// [`sse_response`] for an unbounded channel (image streams, which may hold the response
+/// back until the kept images are checked, V5-01).
+fn sse_response_rx(
+    rx: mpsc::UnboundedReceiver<StreamMsg>,
+    id: String,
+    model_id: String,
+    created: u64,
+) -> Response {
+    let (btx, brx) = mpsc::channel::<StreamMsg>(64);
+    tokio::spawn(async move {
+        let mut rx = rx;
+        while let Some(m) = rx.recv().await {
+            if btx.send(m).await.is_err() {
+                break;
+            }
+        }
+    });
+    sse_response(brx, id, model_id, created)
 }
 
 /// The SSE response for one completion's [`StreamMsg`] channel.

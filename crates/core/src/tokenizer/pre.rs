@@ -12,6 +12,9 @@ pub enum PreType {
     Llama3,
     /// Qwen2 / StableLM2: like Llama-3 but single digits (`\p{N}` not `{1,3}`).
     Qwen2,
+    /// SmolLM / SmolLM2 / SmolVLM (`smollm`): every `\p{N}` character is isolated first, then
+    /// the classic GPT-2 split runs inside each piece (llama.cpp `LLAMA_VOCAB_PRE_TYPE_SMOLLM`).
+    SmolLm,
 }
 
 impl PreType {
@@ -28,6 +31,7 @@ impl PreType {
             | "pixtral" | "falcon3" | "falcon-h1" | "midm-2.0" | "lfm2" | "jina-v5-nano"
             | "chatglm-bpe" | "chatglm4" => Self::Llama3,
             "qwen2" | "stablelm2" | "hunyuan" | "solar-open" | "qwen2vl" => Self::Qwen2,
+            "smollm" => Self::SmolLm,
             _ => return None,
         })
     }
@@ -51,7 +55,31 @@ pub fn pre_tokenize(text: &str, pre: PreType) -> Vec<String> {
         PreType::Gpt2 => split_gpt2(text),
         PreType::Llama3 => split_llama3(text, true),
         PreType::Qwen2 => split_llama3(text, false),
+        PreType::SmolLm => split_smollm(text),
     }
+}
+
+/// SmolLM: llama.cpp applies `\p{N}` first, which cuts every number character out as its own
+/// piece (matches and the gaps between them), then runs the GPT-2 regex inside each piece
+/// (`unicode_regex_split`, sequential offsets). A space before a digit therefore never joins it.
+fn split_smollm(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut gap = String::new();
+    for c in text.chars() {
+        if is_number(c) {
+            if !gap.is_empty() {
+                out.extend(split_gpt2(&gap));
+                gap.clear();
+            }
+            out.push(c.to_string());
+        } else {
+            gap.push(c);
+        }
+    }
+    if !gap.is_empty() {
+        out.extend(split_gpt2(&gap));
+    }
+    out
 }
 
 fn is_letter(c: char) -> bool {
@@ -398,7 +426,6 @@ mod tests {
     #[test]
     fn try_from_gguf_pre_refuses_unknown_names() {
         for name in [
-            "smollm",
             "smollm2",
             "qwen35",
             "",
@@ -414,6 +441,57 @@ mod tests {
             "no-such-scheme",
         ] {
             assert_eq!(PreType::try_from_gguf_pre(Some(name)), None, "{name:?}");
+        }
+    }
+
+    /// 0.2: `smollm` (SmolLM / SmolLM2 / SmolVLM) is llama.cpp `LLAMA_VOCAB_PRE_TYPE_SMOLLM`;
+    /// `smollm2` is not a llama.cpp name and stays refused.
+    #[test]
+    fn smollm_pre_name_resolves_to_smollm() {
+        assert_eq!(
+            PreType::try_from_gguf_pre(Some("smollm")),
+            Some(PreType::SmolLm)
+        );
+        assert_eq!(PreType::try_from_gguf_pre(Some("smollm2")), None);
+        assert_eq!(PreType::try_from_gguf_pre(Some("SmolLM")), None);
+        assert!(!PreType::SmolLm.ignore_merges());
+    }
+
+    /// SmolLM = isolate every `\p{N}` character, then the GPT-2 split inside each piece.
+    /// Token-id parity with llama.cpp on the real SmolVLM vocabulary is checked by
+    /// `real_smolvlm_ids_match_llama_cpp_smollm`.
+    #[test]
+    fn smollm_isolates_digits_then_splits_like_gpt2() {
+        let p = |t: &str| pre_tokenize(t, PreType::SmolLm);
+        assert_eq!(p("12345"), ["1", "2", "3", "4", "5"]);
+        assert_eq!(p(" 123"), [" ", "1", "2", "3"]);
+        assert_eq!(p("x 42 y"), ["x", " ", "4", "2", " y"]);
+        assert_eq!(p("3.14"), ["3", ".", "1", "4"]);
+        assert_eq!(p("a1b22"), ["a", "1", "b", "2", "2"]);
+        // GPT-2 rules still apply away from digits: case-sensitive contractions, leading spaces.
+        // GPT-2 contractions are case-sensitive, so "'M" is not one piece.
+        assert_eq!(
+            p("it's I'M we'll"),
+            ["it", "'s", " I", "'", "M", " we", "'ll"]
+        );
+        assert_eq!(p("Hello world!"), ["Hello", " world", "!"]);
+        assert_eq!(p("a  \n\nb"), ["a", "  \n", "\n", "b"]);
+        assert_eq!(p("a  \n\nb"), pre_tokenize("a  \n\nb", PreType::Gpt2));
+        assert_eq!(p("  "), ["  "]);
+        assert_eq!(p(""), Vec::<String>::new());
+        // Image placeholder text is ordinary text to the pre-tokenizer.
+        assert_eq!(p("<image>"), ["<", "image", ">"]);
+        assert_eq!(p("<global-img>"), ["<", "global", "-", "img", ">"]);
+        // Unicode numbers are `\p{N}` too; letters with accents stay words.
+        assert_eq!(p("½ ² x٣"), ["½", " ", "²", " x", "٣"]);
+        assert_eq!(p("café 7"), ["café", " ", "7"]);
+        // Without digits, SmolLM and GPT-2 agree.
+        for t in ["it's a test", "  spaced\tout\n", "Ünïcödé words?!", "'S"] {
+            assert_eq!(p(t), pre_tokenize(t, PreType::Gpt2), "{t:?}");
+        }
+        // Every split rejoins to the input.
+        for t in ["", "1", " 12 3", "<image> 4\n", "🙂 5"] {
+            assert_eq!(p(t).concat(), t, "{t:?}");
         }
     }
 }

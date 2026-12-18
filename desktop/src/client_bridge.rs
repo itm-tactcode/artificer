@@ -596,6 +596,66 @@ pub(crate) fn stream_turn_limited(
     turn_with(&response, &extras, requested_max)
 }
 
+/// 0.2.0 vision (V6): [`chat_stream`] with `images` (base64 `data:image/` URLs, checked by
+/// [`crate::vision::check_images`]) on the new user turn. `messages` are text only: earlier
+/// image turns carry their "[image not stored]" placeholders, and the new turn may be empty (an
+/// image-only message). Stop ([`stop_stream`]) works the same, also while the server is still
+/// reading the images.
+pub fn chat_stream_images(
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
+    messages: Vec<ChatMessageIn>,
+    images: Vec<String>,
+    options: ChatOptions,
+    limits: SendLimits,
+) -> Result<ChatTurn, String> {
+    stream_turn_images(&client(), messages, &images, &options, &limits, |ev| {
+        let _ = on_delta.send(channel_item(ev));
+    })
+}
+
+pub(crate) fn stream_turn_images(
+    c: &artificer_client::Client,
+    history: Vec<ChatMessageIn>,
+    images: &[String],
+    options: &ChatOptions,
+    limits: &SendLimits,
+    on_event: impl FnMut(ChatEvent<'_>),
+) -> Result<ChatTurn, String> {
+    crate::vision::check_images(images)?;
+    check_history_with_images(&history)?;
+    let mut request = request_with_limits(history, options, limits)?;
+    request.stream = true;
+    let requested_max = request.max_tokens.unwrap_or_else(chat_max_tokens);
+    let handle = StreamCancel::new();
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+    let result = c.chat_completion_stream_events_with_images(&request, images, &handle, on_event);
+    {
+        let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|h| h.is_finished()) {
+            *g = None;
+        }
+    }
+    let (response, extras) = result.map_err(error_text)?;
+    turn_with(&response, &extras, requested_max)
+}
+
+/// [`check_history`] for a send with images: the same rules, except that the new user turn may
+/// be empty (the images are the message).
+pub(crate) fn check_history_with_images(history: &[ChatMessageIn]) -> Result<(), String> {
+    let Some((last, earlier)) = history.split_last() else {
+        return Err("chat history is empty".into());
+    };
+    if last.role != "user" {
+        return Err("chat history must end with a user turn".into());
+    }
+    let mut probe = earlier.to_vec();
+    probe.push(ChatMessageIn {
+        role: "user".into(),
+        content: "[image]".into(),
+    });
+    check_history(&probe)
+}
+
 /// SKIP while compressing: skip the summary on the server (`POST /v1/chat/skip`), keep
 /// the stream (the server drops the oldest messages instead and still answers). With no
 /// stream running, or no compress phase open on it, this is a no-op: never a cancel, so a
@@ -1091,6 +1151,37 @@ pub(crate) fn pick_flow<F>(
         PickOutcome::Cancelled => Ok(None),
         PickOutcome::Unavailable => Err(PICKER_UNAVAILABLE.into()),
     }
+}
+
+/// 0.2.0 vision (V6): the native picker for up to [`crate::vision::max_images`] PNG or JPEG
+/// files. Each comes back as its file name with a data URL or a one-line error; no path
+/// reaches the window. Cancel is an empty list; no picker is `Err("picker-unavailable")`.
+pub fn pick_images<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Vec<crate::vision::PickedImage>, String> {
+    let Some(files) = pick_flow(picker_probes, || open_image_dialog(app))? else {
+        return Ok(Vec::new());
+    };
+    Ok(crate::vision::read_picked(
+        files.into_iter().filter_map(|f| f.into_path().ok()),
+    ))
+}
+
+fn open_image_dialog<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<Vec<tauri_plugin_dialog::FilePath>> {
+    use tauri::Manager;
+    use tauri_plugin_dialog::DialogExt;
+
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Attach images")
+        .add_filter("PNG or JPEG", &["png", "PNG", "jpg", "JPG", "jpeg", "JPEG"]);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.blocking_pick_files()
 }
 
 /// Builds and opens the native dialog; blocks until it closes.
@@ -2440,5 +2531,64 @@ mod tests {
         let old: artificer_client::LoadedModelInfo = serde_json::from_str(r#"{"id":"o"}"#).unwrap();
         let j = serde_json::to_value(model_info_view(old)).unwrap();
         assert!(j["max_reply_tokens"].is_null() && j["compress_at_tokens"].is_null());
+    }
+}
+
+/// 0.2.0 vision (V6): the image send path's history rule and wire body.
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+
+    fn turn(role: &str, content: &str) -> ChatMessageIn {
+        ChatMessageIn {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn an_image_only_new_turn_is_allowed_but_other_rules_hold() {
+        assert!(check_history_with_images(&[turn("user", "")]).is_ok());
+        assert!(check_history_with_images(&[
+            turn("user", "hi [image not stored]"),
+            turn("assistant", "a cat"),
+            turn("user", "  "),
+        ])
+        .is_ok());
+        assert!(check_history_with_images(&[]).is_err());
+        assert!(check_history_with_images(&[turn("user", "x"), turn("assistant", "y")]).is_err());
+        assert!(check_history_with_images(&[
+            turn("user", ""),
+            turn("assistant", "y"),
+            turn("user", "")
+        ])
+        .is_err());
+        assert!(check_history_with_images(&[turn("system", "x"), turn("user", "")]).is_err());
+    }
+
+    #[test]
+    fn bad_images_are_refused_before_any_request() {
+        // Port 9 (discard) is never contacted: the checks run first.
+        let c = artificer_client::Client::with_base_url("http://127.0.0.1:9").unwrap();
+        let err = stream_turn_images(
+            &c,
+            vec![turn("user", "hi")],
+            &["https://example.com/x.png".to_owned()],
+            &ChatOptions::default(),
+            &SendLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.starts_with("image 0: "), "{err}");
+        let err = stream_turn_images(
+            &c,
+            vec![turn("user", "hi")],
+            &[],
+            &ChatOptions::default(),
+            &SendLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("no image"), "{err}");
     }
 }

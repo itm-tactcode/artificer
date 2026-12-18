@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-vision-release-runtime"
+description = "Enables the vision_release_runtime command without any pre-configured scope."
+commands.allow = ["vision_release_runtime"]
+
+[[permission]]
+identifier = "deny-vision-release-runtime"
+description = "Denies the vision_release_runtime command without any pre-configured scope."
+commands.deny = ["vision_release_runtime"]

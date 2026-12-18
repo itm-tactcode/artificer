@@ -38,6 +38,47 @@ pub const SUMMARY_MARGIN: usize = 256;
 pub const REPLY_RESERVE: usize = SUMMARY_MARGIN;
 /// Contexts under this are too small to compress usefully.
 pub const MIN_COMPRESS_CTX: usize = 4096;
+/// The small-model capability gate (0.2 Item T, Q5): a model with fewer parameters than this
+/// (exactly 1,000,000,000, counted as the sum of the GGUF's tensor element counts) summarizes
+/// its own history badly, so it defaults to drop, and compress, asked for by a request or by
+/// `--overflow compress`, is refused unless explicitly allowed with
+/// `--allow-small-model-compress` or [`ALLOW_SMALL_MODEL_COMPRESS_ENV`].
+pub const SMALL_MODEL_PARAMS: u64 = 1_000_000_000;
+/// Environment override for the small-model gate (`1` / `true` / `on`); read by `serve` and `mcp`.
+pub const ALLOW_SMALL_MODEL_COMPRESS_ENV: &str = "ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS";
+
+/// True when a model with `n_params` parameters is under [`SMALL_MODEL_PARAMS`]. An unknown
+/// count (0) is never gated.
+pub fn below_compress_gate(n_params: u64) -> bool {
+    n_params > 0 && n_params < SMALL_MODEL_PARAMS
+}
+
+/// [`ALLOW_SMALL_MODEL_COMPRESS_ENV`] parsed: only `1` / `true` / `on` (trimmed, any case) allow.
+pub fn allow_small_model_compress_from(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// [`allow_small_model_compress_from`] on the process environment.
+pub fn allow_small_model_compress_from_env() -> bool {
+    allow_small_model_compress_from(
+        std::env::var(ALLOW_SMALL_MODEL_COMPRESS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The 400 text for a request that asks for compress on a gated model.
+pub fn small_model_compress_error(n_params: u64) -> String {
+    format!(
+        "compress is off for models under 1B parameters (this one has {n_params}): small models \
+         summarize their own history unreliably, so they default to drop; send \"overflow\": \
+         \"drop\" or \"error\", or start the server with --allow-small-model-compress \
+         ({ALLOW_SMALL_MODEL_COMPRESS_ENV}=1) to allow it"
+    )
+}
 
 /// Fix D: one summarizer call's generation cap, `min(cap, max(2 * call_target,
 /// SUMMARY_FLOOR))`, at least 1. `cap` is the pass cap (`min(2 * plan target, room_left)`);
@@ -545,7 +586,10 @@ pub fn summary_messages(summary: &str) -> [ChatMessage; 2] {
     [
         text_message(
             "user",
-            &format!("{SUMMARY_CONTEXT_HEADER}\n{}", summary.trim()),
+            &format!(
+                "{SUMMARY_CONTEXT_HEADER}\n{}",
+                crate::vision::strip_slot_chars(summary.trim())
+            ),
         ),
         text_message("assistant", SUMMARY_ACK),
     ]
@@ -761,8 +805,14 @@ pub fn shape_text(text: &str, counter: &dyn Counter) -> String {
     }
 }
 
-fn message_text(m: &ChatMessage) -> String {
-    let mut text = m.content.clone().unwrap_or_default();
+/// A message as the summarizer reads it. Images (vision slots) become the text
+/// [`crate::vision::IMAGE_SUMMARY_PLACEHOLDER`] (`[image]`): the summarizer is a text call and
+/// cannot see pixels, so a summary keeps only what the text around an image says about it.
+pub(crate) fn message_text(m: &ChatMessage) -> String {
+    let mut text = crate::vision::replace_slots(
+        m.content.as_deref().unwrap_or_default(),
+        crate::vision::IMAGE_SUMMARY_PLACEHOLDER,
+    );
     if let Some(tcs) = &m.tool_calls {
         for tc in tcs {
             if !text.is_empty() {
@@ -931,8 +981,16 @@ pub fn kept_from(units: &[Vec<ChatMessage>], counter: &dyn Counter) -> usize {
     if n == 0 {
         return 0;
     }
+    // An image costs its prompt positions here, not its `[image]` stand-in.
     let cost = |u: &Vec<ChatMessage>| -> usize {
-        u.iter().map(|m| counter.count_text(&message_text(m))).sum()
+        u.iter()
+            .map(|m| {
+                counter.count_text(&message_text(m))
+                    + m.content
+                        .as_deref()
+                        .map_or(0, crate::vision::slot_positions)
+            })
+            .sum()
     };
     let mut used = cost(&units[n - 1]);
     let mut from = n - 1;

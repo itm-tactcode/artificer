@@ -326,7 +326,7 @@ Once you can generate, product usefulness comes from **protocols**:
 
 ### 6.1 OpenAI-compatible HTTP
 
-`POST /v1/chat/completions` with JSON messages is the de-facto integration surface for apps, agents, and frontends.  
+`POST /v1/chat/completions` with JSON messages is the de-facto integration surface for apps, agents, and frontends. A message's `content` is a string or (0.2.0) an array of `text` and `image_url` parts; images need a vision projector (`serve --mmproj`).  
 Streaming uses **SSE** (`text/event-stream`) with per-token `delta` chunks.
 
 ### 6.2 Tool calling
@@ -376,6 +376,7 @@ A JSON-RPC way for **agent hosts** to discover and call tools. Artificer exposes
 | `artificer-runtime` | Prefill/decode loop, load options (ctx budget, KV f16) |
 | `artificer-server` | OpenAI HTTP + tools + MCP + metrics |
 | `artificer-cli` | Binary `artificer`: inspect / run / bench / serve / mcp |
+| `artificer-image` | Vision image intake (0.2.0, used by `serve --mmproj`, `run --image` and the desktop app): PNG/JPEG still images only, header-first limits, RGB8 |
 
 ---
 
@@ -441,6 +442,10 @@ In-memory map of metadata keys with typed getters (`architecture`, `context_leng
 
 Synthetic GGUF writer + unit tests (magic, mmap, arrays). Ensures the container parser stays correct without multi‑GB fixtures.
 
+### `crates/gguf/src/synth.rs`
+
+**Synthetic model builder for tests** (cargo feature `synth`, enabled only as a dev-dependency; never in the engine). `SynthModel` writes a whole llama-style GGUF v3 in memory from a seeded PRNG: hyperparameters (`n_embd`, heads, KV heads, FFN width, layers, vocab, `context_length`), an SPM vocabulary with optional control tokens, chat template and BOS/EOS/EOT ids, tied or separate output weights, and random tensor payloads in F32 / F16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q4_K / Q5_K / Q6_K (quant blocks get a fixed small f16 scale so dequantized weights stay well-behaved). A matrix whose input width is not a whole number of the chosen quant's blocks falls back to another type, as small real GGUFs do (K-quants need 256-wide blocks; tiny models have widths like 576). `param_count()` is the exact sum of tensor elements. Used by the tiny-model shape sweep (`core/src/quant/tiny_shape_tests.rs`), the end-to-end synthetic model tests (`runtime/tests/tiny_synth_models.rs`) and the small-model compress gate tests (`server/src/tests_small_model_gate.rs`); meant to be reused by later model-family work. `SynthMmproj` writes a tiny vision projector (mmproj) in llama.cpp's `clip` layout (SigLIP-style encoder plus an Idefics3/SmolVLM or Gemma-3 projector, optional legacy swapped MLP names), with `build_with` / `set_kv` / `remove_kv` / `synth_tensor` for negative tests (`core/src/vision/mmproj_tests.rs`).
+
 ---
 
 ## Crate `artificer-core` — brain of inference (§2–§5)
@@ -468,14 +473,14 @@ Architecture classification (`Llama`, `Qwen`, `Gemma`, `DeepSeek`, `Nemotron`) a
 - **`mod.rs`** — `Tokenizer` facade: load GGUF vocab; dispatch **Unigram** vs **BPE**; BOS/EOS; chat_template; streaming decode.  
 - **`bpe.rs`** — GPT-2 BPE merge engine (ranked bigrams).  
 - **`gpt2_bytes.rs`** — byte ↔ unicode map (Ġ for space, …).  
-- **`pre.rs`** — pre-tokenizers (gpt2 / llama3-pixtral / qwen2).  
+- **`pre.rs`** — pre-tokenizers (gpt2 / llama3-pixtral / qwen2 / smollm). `smollm` (SmolLM / SmolLM2 / SmolVLM, 0.2) isolates every `\p{N}` character first, then runs the GPT-2 split inside each piece, as llama.cpp `LLAMA_VOCAB_PRE_TYPE_SMOLLM` does; `smollm2` is not a llama.cpp name and is still refused.  
 - **`utf8_stream.rs`** — `Utf8StreamDecoder`: incremental UTF-8 for streamed detokenization. One character can span tokens (`<0xE4><0xBD><0xA0>` = 你, byte-level BPE pieces), so streaming feeds each token's raw bytes (`Tokenizer::decode_token_bytes`) and gets back only complete characters; an incomplete tail is held until the next token, and flushed lossily (U+FFFD) at end of stream. Streamed text then equals a one-shot `decode`; per-token `decode_token` alone would print one U+FFFD per partial piece.  
 
 Without this crate area, weights alone cannot talk text.
 
 ### `crates/core/src/chat_template.rs`
 
-§2 / §5 prompt shaping: MiniJinja render of GGUF `tokenizer.chat_template` when present; otherwise Vicuna-style USER/ASSISTANT fallback. Turns chat messages into the raw string that encode() will tokenize—critical for instruction quality.
+§2 / §5 prompt shaping: MiniJinja render of GGUF `tokenizer.chat_template` when present; otherwise Vicuna-style USER/ASSISTANT fallback. Turns chat messages into the raw string that encode() will tokenize—critical for instruction quality. A template written only for typed content (`content` as a list of `{"type": "text"}` parts, e.g. SmolVLM's) is detected once per template by rendering a probe both ways and gets each message as one text part (0.2.0 V5; it used to render the user's text as nothing); every other template still gets a string.
 
 ### `crates/core/src/model.rs`
 
@@ -576,6 +581,10 @@ Orchestrates one token’s forward pass: embed → layers → final norm → opt
 
 Whole-prompt prefill: `LlamaModel::prefill` runs CUDA batched prefill (`backend/cuda_forward.rs::prefill_batched`, GEMM chunks of up to 1024 prompt rows) when supported, otherwise one `forward` per token with logits only for the last. `prefill_cancellable` takes an optional Stop check (`PrefillCancel`): it is polled before the first chunk and between chunks (after a stream sync on CUDA, so the host can't run ahead of the GPU; before every token on the token-by-token path) and returns `PrefillStatus::Cancelled { processed }` with the cache covering whole chunks only. Without a check the path is exactly `prefill`'s, and an untriggered check gives bit-identical logits.
 
+### `crates/core/src/forward/splice.rs`
+
+**Prompt splice for vision (0.2.0, used by image input on the API, `run --image` and the desktop app).** A `SplicedPrompt` is a list of `PromptItem::{Token(id), Embedding(EmbeddingSpan)}` plus a row-major `[rows x n_embd]` buffer of projector output; each token and each embedding row takes one position (1-D RoPE). Embedding rows enter the first layer as they are (no Gemma sqrt(d) scale, as in llama.cpp). Mask rule (`attention_allowed`): causal text, all-to-all inside one `SpanAttention::Bidirectional` span (Gemma 3 images), causal across spans; a sliding window only cuts keys behind the query. `prefill_spliced_cancellable` sends token-only prompts to `prefill_cancellable` unchanged; otherwise the batched CPU prefill runs it with chunk edges moved so a bidirectional span is never split (one chunk per span longer than 64 rows, capped at `MAX_BIDIRECTIONAL_SPAN` = 1024), and causal-only prompts can also run row by row through `forward_embedding`. Hybrid models, models that cannot batch (MoE) and non-CPU backends refuse what they cannot run. `check_spliced_prompt` validates from geometry alone (context first), so callers refuse before encoding. `IMAGE_PLACEHOLDER_ID` (`u32::MAX`) stands for embedding positions in token lists. Tests: `splice_tests.rs` (token-embedding spans reproduce the token prefill bit for bit; mask, chunk edges, Stop, refusals) and `prefill_cpu_span_tests.rs` (read-ahead attention row vs `multi_head_attn`).
+
 ### `crates/core/src/forward/scratch.rs`
 
 Reusable f32 workspaces (`x`, `q`, `k`, `v`, `att`, FFN temps, `logits`) so each decode step doesn’t thrash the allocator (§5 performance hygiene).
@@ -594,15 +603,33 @@ One transformer block: attention path (projections, RoPE, GQA attention over KV 
 
 §5.2 sampling: greedy argmax; temperature + top-k + top-p; small PRNG. Converts logits into the next token id.
 
+### `crates/core/src/vision/mod.rs`
+
+Vision input (0.2.0, still images only; CPU backend only). In 0.2.0 it is reachable through `serve --mmproj` with `image_url` parts, `run --image` and the desktop app's image attachment. Idefics3 / SmolVLM projectors are supported; Gemma 3 projectors are refused. The vision projector loader (V1) and the native CPU encoder with its preprocessing (V3) are below. Image decoding (V2) is the separate `crates/image` crate; the prompt splice (V4) is `crates/core/src/forward/splice.rs` with `generate_spliced_cancellable` in the runtime; the API (V5, `serve --mmproj`, `image_url` parts) is `crates/server/src/vision.rs`. `run --image` (V6) is `crates/server/src/run_images.rs`, and desktop image attachment (V6) is described under "Image input in the desktop app" below.
+
+### `crates/core/src/vision/mmproj.rs`
+
+**Vision projector (mmproj) loader.** A vision model ships as two GGUFs: the text model and an mmproj (`general.architecture = "clip"`) holding a ViT encoder plus a projector into the text embedding space. `Mmproj::load` parses it with the hardened `gguf` loader, range-checks every `clip.vision.*` hyperparameter against `MmprojLimits` (image/patch size, block and head counts, widths, pixel-shuffle or pool factor, finite `image_mean` / `image_std`), then checks the full tensor inventory (`v.patch_embd`, `v.position_embd`, `v.blk.N.{attn_q,attn_k,attn_v,attn_out,ln1,ln2,ffn_up,ffn_down}`, `v.post_ln`, and `mm.model.fc` for Idefics3/SmolVLM or `mm.input_projection` + `mm.soft_emb_norm` for Gemma 3) for exact shapes and allowed types. `VisionGeometry` gives tokens per tile from metadata alone (SmolVLM-256M: 64). `validate_against_text_model` rejects a projector whose output width or text architecture does not match. No error carries a file path (I/O errors keep only the error kind). Tests: `mmproj_tests.rs` (synthetic files) and `core/tests/vision_mmproj_real.rs` (published SmolVLM-256M files, skipped without `ARTIFICER_TEST_MODELS`).
+
+### `crates/core/src/vision/preprocess.rs`
+
+**Image preprocessing for the vision encoder** (llama.cpp `tools/mtmd/mtmd-image.cpp` at `8642541b`). `RgbImage` (RGB8, size-checked; Debug prints sizes only); Pillow-compatible separable fixed-point resampling (bilinear, bicubic a = -0.5, Lanczos-3; 22 fractional bits) with stretch or fit-and-pad (`PAD_CEIL`); `clip_image_f32` normalization `(v / 255 - mean) / std`. `TilePlan` is the Idefics3/SmolVLM layout from the image size alone: one overview tile plus a grid of `image_size` slices. With `clip.vision.preproc_image_size` set, Lanczos to that longest edge (other side even) then up to whole tiles; without it (the published SmolVLM-256M file) llama.cpp's `calc_size_preserved_ratio` grid (each side rounds to the nearest whole tile), bicubic overview stretch and bicubic fit-and-pad for the slices. **Tile cap** (`VisionEncodeOptions::max_tiles`, default 16 slices): an over-cap plan is redone with llama.cpp's `max_pixels` rule (what `--image-max-tokens` does), then clamped so even extreme aspect ratios fit.
+
+### `crates/core/src/vision/encoder.rs`
+
+**Native CPU vision encoder (SigLIP + Idefics3/SmolVLM projector).** `VisionEncoder::new(&Mmproj)` borrows the matrices in their file type and dequantizes norms, biases and the position table; Gemma 3 returns `UnsupportedProjector` (its projector waits on the license check). Per tile: patch conv as a matmul over patchified pixels ([c][ky][kx] order, plus bias; inputs rounded to f16 for an F16 kernel as ggml's im2col does), learned position embeddings (antialiased bilinear interpolation, as `resize_position_embeddings`, when the patch grid is not the trained one), N pre-LN blocks (LayerNorm with the file's eps, bidirectional multi-head attention with Q/K/V/O biases and scale 1/sqrt(head_dim), residual, LayerNorm, MLP with tanh GELU for `clip.use_gelu` else quick GELU, honouring the legacy swapped MLP names, residual), optional post-LN, pixel shuffle (token `by * (w / s) + bx` holds its s x s block in raster order, llama.cpp `build_patch_merge_permute`) and `mm.model.fc`. Matmuls go through `matmul_rows`; attention rows split over scoped threads; output is deterministic. `plan_tiles` gives token counts before any decode or encode. **Safety rails:** the activation bytes of the whole encode (preprocessing images, output, one tile's peak) are estimated with checked arithmetic and refused above `activation_budget_bytes` (default 512 MiB) before anything is allocated; the Stop hook (`VisionCancel`, same shape as the prefill one) is polled before every tile, every block and the projector and returns `VisionError::Cancelled`; input sides and pixels are capped (8,192 / 32 MP defaults). Errors and Debug carry numbers and fixed text only. Tests: `encoder_tests.rs` (synthetic files: geometry, determinism, F32 vs F16 / Q8_0 parity, Stop, budget, tiling and cap, resize, Gemma 3) and `core/tests/vision_encode_real.rs` (ignored: SmolVLM-256M encode, plus an optional parity check against embeddings dumped by the pinned llama.cpp `llama-mtmd-debug`; cosine above 0.9997 on its checkerboard, gray and rainbow inputs at 2026-12-16).
+
 ---
 
 ## Crate `artificer-runtime` — the generation loop (§5)
+
 
 ### `crates/runtime/src/lib.rs`
 
 Owns `Engine` (model + scratch + KV cache) and `EngineLoadOptions` (auto context budget, max ctx, KV f16). Implements:
 
 - prefill over prompt tokens (`prefill_cancellable`; the `is_cancelled` check of `generate_tokens_cancellable` is polled between prefill chunks too, so a Stop during a long prompt returns `FinishReason::Cancelled` with no tokens within one chunk)  
+- spliced prompts (`generate_spliced_cancellable`, vision V4): positions counted from geometry and checked against the context before any encode, span rows filled by a caller's `SpanEmbedder` (Stop polled before and inside each encode), then `prefill_spliced_cancellable`; `prompt_tokens` carries `IMAGE_PLACEHOLDER_ID` per image position so usage counts them; such prompts start cold and leave no reusable token log  
 - decode loop with sampling  
 - stop on EOS / stop strings / max tokens  
 - `generate_with_callback` for streaming (`StreamEvent::Token`); pieces go through one `Utf8StreamDecoder` per generation, so a token that ends mid-character streams nothing until the character is complete (its bytes are flushed lossily at the end only if still incomplete). `GenerateOutput::text` is built from the same pieces, so CLI `run`, server SSE / non-stream and MCP all get whole characters.  
@@ -649,9 +676,24 @@ Handlers: `/health`, `/v1/models`, `/v1/chat/completions`. Non-stream path retur
 
 What the server does when a chat no longer fits (request field `overflow: "compress" | "drop"`; absent means the request is served exactly as before). Pure planning over a token counter: the 80% trigger, Drop (fewest whole turns, oldest first), and Compress (keep the system messages and the newest whole turns that fit in about 25% of n_ctx, shape older turns over 400 tokens to their first and last 150, never drop turn 1 from the summarizer input, budget `min(round(0.15 * n_ctx), 2048, room_left)` with a 128 floor, or with the request's `summary_budget` override `min(override, round(0.20 * n_ctx), room_left)`; a latest turn too long on its own skips the summary up front). A summary is rendered as a user-role context block plus a fixed assistant "Understood.", after every system message. The fixed summarizer prompt has a golden (`testdata/compress-summarizer.golden`).
 
+
+**Small-model gate (0.2):** `SMALL_MODEL_PARAMS` (exactly 1,000,000,000) against the loaded model's parameter count (`LlamaModel::n_params`, the sum of GGUF tensor elements). Under it the overflow default is drop on every backend, and compress (a request's field, `--overflow compress`, or the MCP `overflow` argument) is refused unless `--allow-small-model-compress` / `ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS` is set. `ChatControl` (`routes.rs`) holds the count, the override and the chat template source, which `GET /health` reports under `model`.
+
 ### `crates/server/src/routes/overflow.rs`
 
 Runs `compress.rs` on the engine for `/v1/chat/completions` with `overflow` set: the summary is a second, separate cancellable generation (greedy, fixed seed, no tools) before the reply, in the same request. Streams `artificer_status` (reading / writing, at most every 2 s, emitted from the cancel check and the token callback) and one early `artificer_compressed` chunk before any reply token; the final chunk (or the non-stream body) carries `trimmed_messages` and `compress_fallback`. `POST /v1/chat/skip` sets a skip flag that only the summary reads (a Stop during the summary is also a Skip): the turn falls back to Drop and is still answered. Stop/Skip state is cleared whenever the summary returns, followed by `artificer_status {"phase":"done"}`, so a late Skip never stops the reply. The reply's `max_tokens` is cut to the room left. `/v1/models` reports `n_ctx`, `overflow_modes` and `backend`.
+
+### `crates/server/src/vision.rs` (0.2.0 V5)
+
+Image input on `POST /v1/chat/completions`. Off unless `serve --mmproj PATH` loads a vision projector (CPU backend only; only that file, never a projector found next to the model). Flow: `routes::chat_completions_http` reads the body with its own cap (1 MiB as before; with a projector loaded the cap grows by `max_images x base64(max_image_bytes)`, about 44.7 MiB by default, but a request without images still has to fit 1 MiB), enforced on the streamed body and on `Content-Length`. A body with only string contents goes through axum's `Json` extractor exactly as before. A body with content arrays goes through `intake`: parts are `text` or `image_url` (`url` must be a base64 `data:` URL with an image or empty media type; `detail` auto/low/high, low = one slice); anything else is a 400 that names the part index, never the input. Images only in user messages; an image with no projector loaded is a 400. Every image is checked before any pixel is decoded: count (4), bytes (8 MiB, on the base64 length first), header probe by magic bytes (PNG/JPEG only; the declared media type is ignored), side (8,192) and pixels (32 MP), the request's total decoded RGB (384 MiB), the tile plan and the encoder activation budget. Each image becomes an in-band slot in its message (`U+FDD3` + a per-process random nonce + index + positions + `U+FDD4`; the slot characters are stripped from every client string first, so a slot cannot be forged), and `to_core_messages` makes slots trusted markup, so the chat template carries them and drop / compress / trim work unchanged on whole turns.
+
+Counting and overflow: `count_positions` = text tokens + each slot's positions, from geometry (`plan_tiles`), so `context_length_exceeded` and drop decisions happen before any image is decoded or encoded; drop removes the oldest whole turns, images with them (an image whose slot left the prompt is never decoded). The compress summarizer sees each image as the text `[image]` (`IMAGE_SUMMARY_PLACEHOLDER`; it is a text call and cannot see pixels) and the summary is text only (slot characters stripped). `usage.prompt_tokens` includes image positions.
+
+Generation: `generate_with_images` splits the rendered prompt at slots (text runs tokenized separately, the first with BOS) and expands each image in llama.cpp `mtmd`'s Idefics3 layout (per slice `<fake_token_around_image><row_Y_col_X>` + rows, `\n` between grid rows, then `\n\n<fake_token_around_image><global-img>` + overview rows + `<fake_token_around_image>`), then calls `Engine::generate_spliced_cancellable`. It runs inside the existing `spawn_blocking` under the engine lock, so the encoder never runs on the async executor and image requests are serialized like every generation. `ImageEmbedder` decodes one image at a time when its first span is reached (raw bytes taken and dropped at decode, RGB dropped after encode: peak memory is one image, V2-02 / V2-06), honors Stop (`VisionCancel`) and the per-request encode deadline (`--image-encode-timeout`, 120 s). Nothing stores or re-serves image bytes; logs carry counts and sizes only, and neither `/health`, `/v1/models` (a `vision` card: projector, tokens per tile, limits) nor errors name the projector path. A model swap re-checks the projector against the new model and turns vision off (with a warning) if it no longer fits. Flags (CLI `serve`): `--mmproj`, `--image-max-bytes`, `--image-max-side`, `--image-max-pixels`, `--image-max-count`, `--image-max-request-decoded-bytes`, `--image-max-tiles`, `--image-activation-budget-bytes`, `--image-encode-timeout` (validated at startup; `--image-*` without `--mmproj` is an error). Tests: `vision_tests.rs` (synthetic model + synthetic Idefics3 projector, CI).
+
+### `crates/server/src/run_images.rs` (0.2.0 V6)
+
+**One-shot image generation for `artificer run --image`.** `generate_once_with_images` takes the raw image bytes the CLI read, refuses an empty list, too many images or an oversize/empty file before touching the projector, loads it with the same CPU-only loader as `serve --mmproj`, then turns the bytes into base64 data URLs and goes through V5's own `vision::intake`, `check_kept_images_decode` and `generate_with_images` (same limits, header probe, decoded and activation budgets, Stop and encode timeout). Images come first in the user turn, then the text. Errors are V5's fixed text renumbered `image N: ...` (1-based); none carries a path or image data. Tests: `run_images_tests.rs` (synthetic model + projector, CI).
 
 ### `crates/server/src/mcp.rs`
 
@@ -670,7 +712,7 @@ Counters: requests started/completed/failed, prompt/completion tokens, in-flight
 Binary **`artificer`** (the Artificer app):
 
 - **`inspect`** — dump GGUF summary/metadata/tensors (§5 debugging)  
-- **`run`** — load model, apply chat template (unless `--raw`), generate with sampling/stop/`--ctx`/`--kv-f16` (§4)  
+- **`run`** — load model, apply chat template (unless `--raw`), generate with sampling/stop/`--ctx`/`--kv-f16` (§4); `--image PATH` (repeatable, up to `--image-max-count`, default 4) with an explicit `--mmproj PATH` sends PNG/JPEG images through `generate_once_with_images` (0.2.0 V6). Count and size are checked before the model loads; errors name the image by its position and file name only (`--image 2 (cat.png): file not found`), never a directory, and never echo image bytes. `--image` with `--raw`, without `--mmproj`, or `--mmproj` without `--image` is an error  
 - **`bench`** — timed generate + tok/s + peak RSS (§7 measurement)  
 - **`serve`** — start the HTTP server + MCP HTTP endpoint (§6)  
 - **`mcp`** — MCP server over stdio for agent hosts (§6.3)  
@@ -678,6 +720,33 @@ Binary **`artificer`** (the Artificer app):
 - **`--experimental-moe`** (`run` / `bench` / `serve` / `mcp` / `perplexity`) — load an MoE family whose status is experimental (one-line warning); without it such a model is refused with an error naming the flag  
 
 Tracing always goes to **stderr** so stdout stays free for MCP protocol.
+
+---
+
+## Image input in the desktop app (0.2.0 V6)
+
+`artificer-client` gains additive `ContentPart` / `ImageUrl` types and `chat_completion_stream_events_with_images` (images go first in the last user turn; only `data:image/...;base64` URLs). The desktop shell adds Tauri commands `pick_images` (PNG/JPEG file dialog; returns name, size and a data URL, or a per-image error), `pick_mmproj` / `clear_mmproj` (explicit projector choice, kept in memory only; the window sees the file name), `vision_release_runtime` (restarts the built-in runtime so the projector loads; refused for a reused server) and `chat_stream_images`, each with its permission file and capability entry. `dist/images.js` owns the composer strip: Attach, paste and drag-drop (HTML5 drop, `dragDropEnabled: false`, so no file path crosses IPC), thumbnails, per-image errors (server errors mapped to the image they name), and “Reading image...” until the first token, with Stop wired to `stop_stream`. The transcript and the history keep text only: each sent image becomes `[image not stored]` (chips read “name · image not stored”); image bytes live only in the composer until sent. Tests: `desktop/tests/v6-images*.test.cjs`, `desktop/src/vision.rs` and `client_bridge.rs` unit tests, `crates/client/src/images_tests.rs`.
+
+---
+
+## Crate `artificer-image` — image intake for vision (0.2.0)
+
+Untrusted image bytes become an `RgbImage` (8-bit RGB, row-major) for the vision encoder. Linked into the server (so the CLI and desktop binaries) since V5; the server (`crates/server/src/vision.rs`) owns body caps and the request-level flags.
+
+### `crates/image/src/lib.rs`
+Public API and policy: `ImageLimits` (defaults 8 MiB encoded per image, 8,192 px per side, 32 MP = 8,192 x 4,096, 4 images per request, total-pixel cap per request), `probe` (header-only), `decode`, `decode_request` (count first, then probe every image and the pixel total, then decode). Typed `ImageError`/`RequestError` with no image bytes in messages; `RgbImage`'s `Debug` prints geometry only. Alpha is composited onto white; EXIF (orientation included), ICC and gamma are ignored. Decoder calls run under `catch_unwind` as a backstop.
+
+### `crates/image/src/sniff.rs`
+Format from magic bytes only (never a declared MIME type): PNG and JPEG accepted; GIF, WebP, AVIF/HEIF, BMP, TIFF, JPEG XL, ICO and QOI named and refused.
+
+### `crates/image/src/container.rs`
+Allocation-free walks of the PNG chunk list and the JPEG marker list. Dimensions are checked against the limits the moment `IHDR`/`SOFn` is read (decompression bombs stop here); APNG chunks, unsupported JPEG processes and truncation are refused. A PNG with bytes after `IEND` is refused; for a JPEG only the first image (`SOI`..its `EOI`, found by walking the marker structure) is used and trailing bytes are discarded (owner decision, 9:51 PM ET Dec 16: motion photos, MPO). The JPEG walk also refuses Extended XMP APP1 segments and caps APPn/COM segment count (64) and bytes (1 MiB) of the first image (red-team finding V2-01).
+
+### `crates/image/src/pngdec.rs` / `jpeg.rs`
+Decoders: image-rs `png` (expand palette and low bit depths, strip 16-bit, row by row into the RGB buffer) and `zune-jpeg` (scalar build, strict mode, limits set to the walked dimensions, RGB output).
+
+### `crates/image/tests/decode.rs`
+Format gate, bombs, truncation (every prefix), PNG trailing-data refusal, JPEG trailing data ignored (motion photo, MPO, junk, EXIF thumbnail with its own EOI, over-8-MiB upload), animation, color and alpha exactness, limit boundaries (at the cap passes, +1 fails), request caps, and a deterministic mutation pass that must never panic. JPEG/GIF fixtures are tiny files under `tests/fixtures/` (regenerate with `gen_fixtures.py`).
 
 ---
 

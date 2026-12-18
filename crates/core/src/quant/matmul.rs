@@ -84,9 +84,9 @@ type CellFn<'a> = dyn Fn(usize, usize, &mut [f32]) -> Result<()> + Sync + 'a;
 /// every activation row against a tile while it is cache-resident, so the weights are streamed
 /// from RAM once per call instead of once per row.
 ///
-/// Env-gated vendor paths (`ARTIFICER_GGML_FFI`, `ARTIFICER_CPU_REPACK`) and the dev-only
-/// `ARTIFICER_DEV_Q6K_Q8K` flag keep their `matmul_vec` behaviour: the first two run
-/// `matmul_vec` once per row, the last selects the same Q6_K kernel as `matmul_vec`.
+/// Env-gated vendor paths (`ARTIFICER_GGML_FFI`, `ARTIFICER_CPU_REPACK`) keep their
+/// `matmul_vec` behaviour and run `matmul_vec` once per row. Q6_K selects the same kernel as
+/// `matmul_vec` (the retired `ARTIFICER_DEV_Q6K_Q8K` flag is a no-op).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_rows(
     weight: &[u8],
@@ -227,19 +227,60 @@ fn matmul_rows_impl(
         Ok(())
     };
 
-    // Q4_K: Q8_K activations + integer dots (as `matmul_vec`).
+    // Q4_K: Q8_K activations + integer dots (as `matmul_vec`). Within each tile, 4 activation
+    // rows × 4 weight rows go through the 4×4 kernel (weights unpacked once per tile, bit-identical
+    // to the per-cell dot); row and column tails use the per-cell dot itself.
     if ty == TensorType::Q4_K && k.is_multiple_of(QK_K) && k >= QK_K {
+        use super::q8k::{vec_dot_q4_k_q8_k_4x4_with, Q4kTileKernel, Q4K_TILE};
         let nb = k / QK_K;
         let y = q8k_rows(nb);
         let _t = profile::time_q4k();
-        let cell = |m: usize, j0: usize, o: &mut [f32]| -> Result<()> {
-            let ym = &y[m * nb..(m + 1) * nb];
-            for (l, oj) in o.iter_mut().enumerate() {
-                *oj = vec_dot_q4_k_q8_k(weight, (j0 + l) * k, k, ym)?;
+        let kernel = Q4kTileKernel::detected();
+        let ym = |m: usize| &y[m * nb..(m + 1) * nb];
+        let run = |jb: usize, jl: usize| -> Result<()> {
+            let mut t = 0;
+            while t < jl {
+                let len = ROWS_TILE.min(jl - t);
+                let j0 = jb + t;
+                let len4 = len - len % Q4K_TILE;
+                let mut m = 0;
+                while m + Q4K_TILE <= rows {
+                    let ys = [ym(m), ym(m + 1), ym(m + 2), ym(m + 3)];
+                    let mut c = 0;
+                    while c < len4 {
+                        let mut o4 = [[0.0f32; Q4K_TILE]; Q4K_TILE];
+                        vec_dot_q4_k_q8_k_4x4_with(kernel, weight, j0 + c, k, ys, &mut o4)?;
+                        for (a, row) in o4.iter().enumerate() {
+                            // SAFETY: `j0 + c + 4 <= j_base + j_len <= n <= out_stride` and
+                            // `m + a < rows` were bounds-checked above; this job owns these columns.
+                            let o = unsafe { dst.row(m + a, out_stride, j0 + c, Q4K_TILE) };
+                            o.copy_from_slice(row);
+                        }
+                        c += Q4K_TILE;
+                    }
+                    if len4 < len {
+                        for (a, ya) in ys.iter().enumerate() {
+                            // SAFETY: as above.
+                            let o = unsafe { dst.row(m + a, out_stride, j0 + len4, len - len4) };
+                            for (l, oj) in o.iter_mut().enumerate() {
+                                *oj = vec_dot_q4_k_q8_k(weight, (j0 + len4 + l) * k, k, ya)?;
+                            }
+                        }
+                    }
+                    m += Q4K_TILE;
+                }
+                for m in m..rows {
+                    // SAFETY: as above.
+                    let o = unsafe { dst.row(m, out_stride, j0, len) };
+                    for (l, oj) in o.iter_mut().enumerate() {
+                        *oj = vec_dot_q4_k_q8_k(weight, (j0 + l) * k, k, ym(m))?;
+                    }
+                }
+                t += len;
             }
             Ok(())
         };
-        return parallel_rows_multi(k, n, n_threads, &|jb, jl| tiled(jb, jl, &cell));
+        return parallel_rows_multi(k, n, n_threads, &run);
     }
 
     // Q5_0: Q8_0 activations; the Q5_0×4 interleave (fat-N) or the row-major 4-row kernel.
@@ -360,11 +401,12 @@ pub fn matmul_vec_no_repack(
     matmul_vec_impl(weight, ty, k, n, x, out, false, dev_q6k_q8k())
 }
 
-/// DEV-ONLY env flag (diagnostic only; never a user option).
-/// `ARTIFICER_DEV_Q6K_Q8K=1` makes every CPU Q6_K matmul quantize its activations to Q8_K
-/// (integer Q6_K×Q8_K dots, as ggml's CPU backend does) at every width, instead of only on the
-/// k ≥ 8192 && n ≤ 8192 speed heuristic below. Read once per process. Unset (the default and
-/// release behaviour): the selection is exactly the heuristic, so outputs are byte-identical.
+/// Retired env flag (diagnostic only; never a user option). `ARTIFICER_DEV_Q6K_Q8K=1` used to
+/// make every CPU Q6_K matmul quantize its activations to Q8_K (integer Q6_K×Q8_K dots, as
+/// ggml's CPU backend does) at every width, instead of only on the old k ≥ 8192 && n ≤ 8192
+/// speed heuristic. That flag behaviour is now the default for every Q6_K matmul, so the
+/// variable is still parsed (and still prints its one-line notice when set) but no longer
+/// changes the selection. Read once per process.
 pub(crate) const DEV_Q6K_Q8K_ENV: &str = "ARTIFICER_DEV_Q6K_Q8K";
 
 static DEV_Q6K_Q8K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -389,14 +431,23 @@ pub(crate) fn dev_q6k_q8k_from(v: Option<&str>) -> bool {
     }
 }
 
-/// Whether a Q6_K matmul of input width `k` and `n` rows takes the Q8_K-activation path.
-/// Default (`dev == false`): the speed heuristic — K fat enough to amortize unpack (Nemotron
-/// ffn_down k=12544); mid-size Q6 (tiny-vicuna ffn_down k=5632) stays on fused f32 (int
-/// unpack was a net loss there); huge-n LM heads also skip. `dev == true`: every Q6_K
-/// matmul whose width is a whole number of Q8_K blocks (all real Q6_K tensors).
+/// Whether a Q6_K matmul of input width `k` and `n` rows takes the Q8_K-activation path:
+/// every Q6_K matmul whose width is a whole number of Q8_K blocks (all real Q6_K tensors),
+/// whatever `k` and `n`. This was the `ARTIFICER_DEV_Q6K_Q8K=1` behaviour; the old default
+/// speed heuristic (Q8_K only for k ≥ 8192 && n ≤ 8192) sent mid-width Q6_K, including tied
+/// LM heads and attn_v, to the scalar fused-f32 loop. The fused-f32 path remains only for
+/// widths that are not a whole number of blocks. `n` and `dev` are kept for the callers and
+/// tests but no longer affect the choice.
 #[inline]
-fn q6k_uses_q8k(k: usize, n: usize, dev: bool) -> bool {
-    k.is_multiple_of(QK_K) && k >= QK_K && (dev || (k >= 8192 && n <= 8192))
+fn q6k_uses_q8k(k: usize, _n: usize, _dev: bool) -> bool {
+    k.is_multiple_of(QK_K) && k >= QK_K
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many times this thread entered the per-call `thread::scope` fallback of
+    /// [`matmul_vec_impl`] (thread-local, so parallel tests do not see each other's calls).
+    static SCOPED_SPAWN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn matmul_vec_impl(
@@ -477,8 +528,8 @@ fn matmul_vec_impl(
         });
     }
 
-    // Q6_K hot path: Q8_K act quant + int dots, selected by `q6k_uses_q8k` (speed
-    // heuristic by default; every width under the dev-only ARTIFICER_DEV_Q6K_Q8K flag).
+    // Q6_K hot path: Q8_K act quant + int dots (AVX2+FMA kernel, or its scalar fallback
+    // without AVX2), for every Q6_K width that is a whole number of Q8_K blocks.
     if ty == TensorType::Q6_K && q6k_uses_q8k(k, n, q6k_q8k_dev) {
         use super::q8k::{quantize_row_q8_k, BlockQ8K};
         use std::cell::RefCell;
@@ -535,6 +586,8 @@ fn matmul_vec_impl(
     }
     let _t = profile::time_mm_other();
 
+    #[cfg(test)]
+    SCOPED_SPAWN_CALLS.with(|c| c.set(c.get() + 1));
     let chunk = n.div_ceil(n_threads);
     std::thread::scope(|scope| -> Result<()> {
         let mut remaining = out;
@@ -902,15 +955,16 @@ fn fused_dot_q6_k(data: &[u8], elem_offset: usize, k: usize, x: &[f32]) -> Resul
 }
 
 #[cfg(test)]
-mod dev_q6k_q8k_tests {
-    //! DEV-ONLY flag ARTIFICER_DEV_Q6K_Q8K: default path unchanged, flag path = Q8_K reference.
+pub(super) mod dev_q6k_q8k_tests {
+    //! Q6_K kernel selection: the default and the retired ARTIFICER_DEV_Q6K_Q8K flag (now a
+    //! no-op) both take the Q8_K reference path; a partial-block width is refused with a shape error.
     use super::*;
     use crate::quant::half::f32_to_f16;
     use crate::quant::q6k::vec_dot_q6_k_q8_k;
     use crate::quant::q8k::{quantize_row_q8_k, BlockQ8K};
 
     /// Deterministic Q6_K rows (n × k) with a sane per-block scale d ≈ 0.01 (bytes 208..210).
-    fn q6k_rows(k: usize, n: usize, seed: u32) -> Vec<u8> {
+    pub(super) fn q6k_rows(k: usize, n: usize, seed: u32) -> Vec<u8> {
         let nb = n * (k / QK_K);
         let mut s = seed;
         let mut v: Vec<u8> = (0..nb * BLOCK_Q6_K)
@@ -926,21 +980,21 @@ mod dev_q6k_q8k_tests {
         v
     }
 
-    fn act(k: usize) -> Vec<f32> {
+    pub(super) fn act(k: usize) -> Vec<f32> {
         (0..k)
             .map(|i| (((i * 37 + 11) % 101) as f32) * 0.02 - 1.0)
             .collect()
     }
 
     /// Today's fused-f32 Q6_K path, row by row (`fused_dot_q6_k`).
-    fn ref_f32(w: &[u8], k: usize, n: usize, x: &[f32]) -> Vec<f32> {
+    pub(super) fn ref_f32(w: &[u8], k: usize, n: usize, x: &[f32]) -> Vec<f32> {
         (0..n)
             .map(|j| fused_dot_q6_k(w, j * k, k, x).unwrap())
             .collect()
     }
 
     /// The Q8_K-activation path, row by row, from the existing helpers.
-    fn ref_q8k(w: &[u8], k: usize, n: usize, x: &[f32]) -> Vec<f32> {
+    pub(super) fn ref_q8k(w: &[u8], k: usize, n: usize, x: &[f32]) -> Vec<f32> {
         let mut y = vec![
             BlockQ8K {
                 d: 0.0,
@@ -955,13 +1009,20 @@ mod dev_q6k_q8k_tests {
             .collect()
     }
 
-    fn run(w: &[u8], k: usize, n: usize, x: &[f32], dev: bool, repack: bool) -> Vec<f32> {
+    pub(super) fn run(
+        w: &[u8],
+        k: usize,
+        n: usize,
+        x: &[f32],
+        dev: bool,
+        repack: bool,
+    ) -> Vec<f32> {
         let mut out = vec![0.0f32; n];
         matmul_vec_impl(w, TensorType::Q6_K, k, n, x, &mut out, repack, dev).unwrap();
         out
     }
 
-    fn bits(v: &[f32]) -> Vec<u32> {
+    pub(super) fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|f| f.to_bits()).collect()
     }
 
@@ -970,26 +1031,29 @@ mod dev_q6k_q8k_tests {
     const SHAPES: [(usize, usize); 5] =
         [(2048, 72), (5632, 40), (8192, 24), (12544, 20), (256, 8200)];
 
+    /// Updated for the intentional behaviour change (owner-approved 2026-12-16): the default
+    /// is now the old flag-on selection, i.e. every whole-block Q6_K width takes the Q8_K path,
+    /// whatever `n` and whether or not the retired flag is set.
     #[test]
-    fn flag_off_selection_is_exactly_the_old_heuristic() {
+    fn default_selection_is_q8k_at_every_whole_block_width() {
         for k in (0..=16384).step_by(128) {
             for n in [1usize, 64, 8192, 8193, 50304] {
-                let old = k % QK_K == 0 && k >= 8192 && n <= 8192;
-                assert_eq!(q6k_uses_q8k(k, n, false), old, "k={k} n={n}");
+                let want = k % QK_K == 0 && k >= QK_K;
+                assert_eq!(q6k_uses_q8k(k, n, false), want, "k={k} n={n}");
+                assert_eq!(q6k_uses_q8k(k, n, true), want, "k={k} n={n} (flag)");
             }
         }
     }
 
+    /// Updated for the intentional behaviour change (owner-approved 2026-12-16): the default
+    /// path is now byte-identical to the Q8_K-activation reference at every shape, including
+    /// the widths below 8192 and the n > 8192 LM-head-like shape that used to take fused f32.
     #[test]
-    fn flag_off_is_byte_identical_to_todays_paths_below_and_above_8192() {
+    fn default_is_byte_identical_to_q8k_path_below_and_above_8192() {
         for (i, &(k, n)) in SHAPES.iter().enumerate() {
             let w = q6k_rows(k, n, 7 + i as u32);
             let x = act(k);
-            let want = if k >= 8192 && n <= 8192 {
-                ref_q8k(&w, k, n, &x)
-            } else {
-                ref_f32(&w, k, n, &x)
-            };
+            let want = ref_q8k(&w, k, n, &x);
             for repack in [true, false] {
                 assert_eq!(
                     bits(&run(&w, k, n, &x, false, repack)),
@@ -1023,7 +1087,7 @@ mod dev_q6k_q8k_tests {
                 );
             }
         }
-        // The small-width case really changes arithmetic vs the default f32 path.
+        // The Q8_K path really changes arithmetic vs the fused-f32 reference (the 0.1.4 default).
         let (k, n) = (2048, 72);
         let w = q6k_rows(k, n, 7);
         let x = act(k);
@@ -1048,6 +1112,192 @@ mod dev_q6k_q8k_tests {
         assert_eq!(dev_q6k_q8k(), expect);
         // Non-Q6_K widths below one Q8_K block never take the Q8_K path, flag or not.
         assert!(!q6k_uses_q8k(128, 4, true));
+    }
+}
+
+/// Q6_K default path (Q8_K activations) vs the fused-f32 reference, within a tolerance.
+#[cfg(test)]
+mod q6k_default_q8k_tolerance_tests {
+    use super::dev_q6k_q8k_tests::*;
+    use super::*;
+
+    /// Bound justification: Q8_K stores each 256-value activation block as int8 with one f32
+    /// scale, so each activation is rounded by at most half a quantization step, d/2 with
+    /// d = max|x| / 127, i.e. up to about 0.4% of the block maximum per value. The existing
+    /// kernel test q6_int_matmul_close_to_fused_f32 (q6k.rs) allows 5% relative error for
+    /// Q6_K x Q8_K against the f32 dot. This test uses the same 5e-2 on the relative L2 norm of
+    /// the whole output vector, which is above the expected quantization error (a few percent
+    /// at most, larger for single-block k=256 where there is no averaging over blocks) and far
+    /// below the error of a wrong kernel, row stride or block alignment.
+    const REL_L2_BOUND: f64 = 5e-2;
+
+    fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+        let num: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| ((*x - *y) as f64).powi(2))
+            .sum();
+        let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+        (num / den.max(1e-30)).sqrt()
+    }
+
+    fn max_abs_rel(a: &[f32], b: &[f32]) -> f64 {
+        let scale = b
+            .iter()
+            .fold(0.0f64, |m, y| m.max(y.abs() as f64))
+            .max(1e-30);
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).abs() as f64 / scale)
+            .fold(0.0, f64::max)
+    }
+
+    /// k ∈ {256, 3072, 5632, 8192}: one block, Llama attn_v / tied LM-head width, tiny-vicuna
+    /// ffn_down, the old heuristic boundary. n ∈ {1, 7, 63, 64, 65, 1024, 4096}: single row,
+    /// odd counts, pool chunk edges and tails, attn_v-like, LM-head-like (kept small for CI).
+    #[test]
+    fn q6k_default_matches_f32_reference_within_tolerance_narrow_wide_and_tails() {
+        let mut worst = 0.0f64;
+        for (i, &k) in [256usize, 3072, 5632, 8192].iter().enumerate() {
+            for (j, &n) in [1usize, 7, 63, 64, 65, 1024, 4096].iter().enumerate() {
+                let w = q6k_rows(k, n, 11 + (i * 16 + j) as u32);
+                let x = act(k);
+                let f32_ref = ref_f32(&w, k, n, &x);
+                let q8k_ref = ref_q8k(&w, k, n, &x);
+                for repack in [true, false] {
+                    // Default selection (dev = false).
+                    let got = run(&w, k, n, &x, false, repack);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&q8k_ref),
+                        "k={k} n={n} repack={repack}: default is not the Q8_K path"
+                    );
+                    let e = rel_l2(&got, &f32_ref);
+                    worst = worst.max(e);
+                    assert!(
+                        e <= REL_L2_BOUND,
+                        "k={k} n={n} repack={repack}: rel L2 {e:.3e} > {REL_L2_BOUND:.1e}"
+                    );
+                    assert!(
+                        max_abs_rel(&got, &f32_ref) <= 5.0 * REL_L2_BOUND,
+                        "k={k} n={n} repack={repack}: max abs err too large"
+                    );
+                }
+                // Public entry point, default environment.
+                let mut a = vec![0.0f32; n];
+                matmul_vec(&w, TensorType::Q6_K, k, n, &x, &mut a).unwrap();
+                assert_eq!(bits(&a), bits(&q8k_ref), "matmul_vec k={k} n={n}");
+            }
+        }
+        eprintln!("q6k default vs f32 reference: worst rel L2 {worst:.3e}");
+    }
+
+    /// Q6_K widths that are not a whole number of blocks skip the Q8_K kernel and fall through to
+    /// the generic path, whose Q6_K dequantizer only accepts block-aligned rows: both
+    /// `matmul_vec` and `matmul_rows` return a shape error instead of a wrong result. `k * n`
+    /// is a whole number of blocks in every case, so only the row width is misaligned. (Real
+    /// GGUF Q6_K tensors always have whole-block rows.)
+    #[test]
+    fn q6k_partial_block_widths_are_rejected_not_miscomputed() {
+        for &(k, n) in &[(128usize, 2usize), (128, 66), (384, 2), (384, 64), (640, 4)] {
+            assert!(
+                !q6k_uses_q8k(k, n, false) && !q6k_uses_q8k(k, n, true),
+                "k={k}"
+            );
+            let w = q6k_rows(k * n, 1, 31 + k as u32);
+            let x = act(k);
+            let mut out = vec![0.0f32; n];
+            assert!(
+                matmul_vec(&w, TensorType::Q6_K, k, n, &x, &mut out).is_err(),
+                "matmul_vec k={k} n={n}"
+            );
+            let rows = 3;
+            let xr: Vec<f32> = (0..rows * k).map(|i| (i % 7) as f32 * 0.1).collect();
+            let mut out = vec![0.0f32; rows * n];
+            assert!(
+                matmul_rows(&w, TensorType::Q6_K, k, n, rows, &xr, k, &mut out, n).is_err(),
+                "matmul_rows k={k} n={n}"
+            );
+        }
+    }
+
+    /// Whole-block Q6_K widths, narrow ones included (the tied LM head / attn_v width 3072 that
+    /// used to take the scalar path), never enter `matmul_vec`'s per-call `thread::scope`
+    /// fallback; they run on the persistent pool. A partial-block width with n >= 64 still enters
+    /// it before its dequantizer rejects the width, which shows the counter works.
+    #[test]
+    fn q6k_whole_block_widths_do_not_spawn_per_call_threads() {
+        let spawns = || SCOPED_SPAWN_CALLS.with(|c| c.get());
+        for &(k, n) in &[
+            (256usize, 64usize),
+            (3072, 64),
+            (3072, 1024),
+            (5632, 65),
+            (8192, 128),
+        ] {
+            let w = q6k_rows(k, n, 5);
+            let x = act(k);
+            let mut out = vec![0.0f32; n];
+            let before = spawns();
+            matmul_vec(&w, TensorType::Q6_K, k, n, &x, &mut out).unwrap();
+            matmul_vec_no_repack(&w, TensorType::Q6_K, k, n, &x, &mut out).unwrap();
+            assert_eq!(
+                spawns(),
+                before,
+                "k={k} n={n}: Q6_K spawned per-call threads"
+            );
+        }
+        let parallel = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1);
+        if parallel > 1 {
+            let (k, n) = (384usize, 64usize);
+            let w = q6k_rows(k * n, 1, 6);
+            let x = act(k);
+            let mut out = vec![0.0f32; n];
+            let before = spawns();
+            assert!(matmul_vec(&w, TensorType::Q6_K, k, n, &x, &mut out).is_err());
+            assert_eq!(
+                spawns(),
+                before + 1,
+                "control: partial-block Q6_K fallback not counted"
+            );
+        }
+    }
+
+    /// `matmul_rows` (prefill) takes the same default Q6_K path as `matmul_vec`, bit for bit,
+    /// at the narrow and wide shapes above, with row counts that are not multiples of the tile.
+    #[test]
+    fn q6k_default_matmul_rows_bit_identical_to_matmul_vec() {
+        for &(k, n) in &[(3072usize, 65usize), (3072, 1024), (5632, 63), (256, 7)] {
+            for rows in [1usize, 3, 17] {
+                let w = q6k_rows(k, n, 99);
+                let xs = k + 3;
+                let x: Vec<f32> = (0..rows * xs)
+                    .map(|i| (((i * 29 + 5) % 97) as f32) * 0.02 - 0.9)
+                    .collect();
+                let os = n + 2;
+                let mut got = vec![f32::NAN; rows * os];
+                matmul_rows(&w, TensorType::Q6_K, k, n, rows, &x, xs, &mut got, os).unwrap();
+                for m in 0..rows {
+                    let mut want = vec![0.0f32; n];
+                    matmul_vec(
+                        &w,
+                        TensorType::Q6_K,
+                        k,
+                        n,
+                        &x[m * xs..m * xs + k],
+                        &mut want,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        bits(&got[m * os..m * os + n]),
+                        bits(&want),
+                        "k={k} n={n} rows={rows} row {m}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1214,6 +1464,31 @@ mod rows_tests {
                 seed += 1;
                 check(ty, k, n, rows, false, seed);
             }
+        }
+    }
+
+    /// Q4_K through the 4×4 tile path: activation-row counts and column counts on and off the
+    /// 4-multiple (row tails, column tails inside a 16-row tile, tiles smaller than 4), and a
+    /// 524-row prefill-sized batch, all bit-identical to `matmul_vec` per row. Runs again under
+    /// every `ARTIFICER_SIMD` cap via `all_simd_levels_run_the_parity_tests`.
+    #[test]
+    fn simd_parity_q4k_matmul_rows_4x4_tiles_and_tails() {
+        println!(
+            "simd-kernel-path: {}",
+            super::super::simd::simd_kernel_path()
+        );
+        let mut seed = 0x4a4a;
+        for k in [256usize, 768] {
+            for n in [1usize, 2, 3, 4, 5, 15, 16, 17, 33, 67] {
+                for rows in [2usize, 3, 4, 5, 7, 8, 9, 17] {
+                    seed += 1;
+                    check(TensorType::Q4_K, k, n, rows, false, seed);
+                }
+            }
+        }
+        for (k, n, rows) in [(3072usize, 40usize, 524usize), (3072, 130, 6)] {
+            seed += 1;
+            check(TensorType::Q4_K, k, n, rows, false, seed);
         }
     }
 

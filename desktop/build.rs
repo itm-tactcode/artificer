@@ -38,6 +38,11 @@ fn main() {
             "smoke_prompt",
             "runtime_probe",
             "runtime_ensure",
+            "chat_stream_images",
+            "pick_images",
+            "pick_mmproj",
+            "clear_mmproj",
+            "vision_release_runtime",
         ]),
     ))
     .expect("failed to run tauri-build");

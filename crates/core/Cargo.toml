@@ -21,6 +21,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+gguf = { workspace = true, features = ["synth"] }
+
 [features]
 default = []
 # Optional CUDA backend (device GEMV/GEMM via cuBLAS dlopen). CPU path never requires CUDA.

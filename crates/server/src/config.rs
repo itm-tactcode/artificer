@@ -59,6 +59,16 @@ pub struct ServerConfig {
     pub compress_at: Option<f64>,
     /// `--summary-target`: the summary ceiling share (0.05-0.30). `None`: 0.20.
     pub summary_target: Option<f64>,
+    /// `--allow-small-model-compress`: let models under 1B parameters compress (by default they
+    /// drop and compress is refused; see [`crate::compress::SMALL_MODEL_PARAMS`]). The
+    /// `ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS` environment variable allows it too.
+    pub allow_small_model_compress: bool,
+    /// `--mmproj`: a vision projector GGUF loaded next to the model (0.2.0). Only this explicit
+    /// path is used (no sibling-file discovery); it is never logged at INFO or reported by any
+    /// endpoint. `None`: text only, and the 1 MiB body cap applies to every request.
+    pub mmproj_path: Option<PathBuf>,
+    /// Image limits for vision requests (the `--image-*` flags; scope Q4 defaults).
+    pub vision_limits: crate::vision::VisionLimits,
 }
 
 /// A bearer token for the HTTP API. `Debug` never prints it.
@@ -119,6 +129,9 @@ impl Default for ServerConfig {
             max_reply_tokens: None,
             compress_at: None,
             summary_target: None,
+            allow_small_model_compress: false,
+            mmproj_path: None,
+            vision_limits: crate::vision::VisionLimits::default(),
         }
     }
 }

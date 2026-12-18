@@ -168,6 +168,11 @@ pub struct LlamaModel {
 }
 
 impl LlamaModel {
+    /// Exact parameter count: the sum of every tensor's element count in the GGUF.
+    pub fn n_params(&self) -> u64 {
+        self.gguf.total_tensor_elements()
+    }
+
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let gguf = GgufModel::load(path)?;
         Self::from_gguf(gguf)

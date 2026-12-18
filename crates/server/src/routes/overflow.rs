@@ -168,9 +168,9 @@ impl TurnEngine for Engine {
     ) -> Result<usize, String> {
         let tok = &self.model().tokenizer;
         let (p, _) = messages_to_prompt(tok, messages, tools, mode)?;
-        p.encode(tok, true)
-            .map(|ids| ids.len())
-            .map_err(|e| e.to_string())
+        // Image slots count their positions from geometry (no decode or encode); a prompt
+        // without images counts its tokens exactly as before.
+        crate::vision::count_positions(tok, &p).map_err(|e| e.to_string())
     }
 
     fn count_text(&self, text: &str) -> usize {
@@ -293,11 +293,15 @@ pub(crate) fn think_off_extra(
 }
 
 /// Generate the reply for `prompt` followed by `extra` (see [`think_off_extra`]). With no
-/// extra tokens this is exactly [`Engine::generate_prompt_cancellable`].
+/// extra tokens and no images this is exactly [`Engine::generate_prompt_cancellable`]. When the
+/// request has images and its prompt still holds image slots (the overflow handling may have
+/// dropped every image turn), the images are encoded and spliced in
+/// ([`crate::vision::generate_with_images`]).
 pub(crate) fn generate_reply<F, C>(
     engine: &mut Engine,
     prompt: &RenderedPrompt,
     extra: &[u32],
+    images: Option<&crate::vision::RequestImages>,
     cfg: &GenerateConfig,
     on_token: F,
     is_cancelled: C,
@@ -306,6 +310,17 @@ where
     F: FnMut(StreamEvent),
     C: FnMut() -> bool,
 {
+    if let Some(images) = images.filter(|_| crate::vision::prompt_has_images(prompt)) {
+        return crate::vision::generate_with_images(
+            engine,
+            prompt,
+            extra,
+            images,
+            cfg,
+            on_token,
+            is_cancelled,
+        );
+    }
     if extra.is_empty() {
         return engine.generate_prompt_cancellable(prompt, cfg, on_token, is_cancelled);
     }
@@ -736,6 +751,11 @@ pub(super) async fn chat_completions(
         Ok(p) => p,
         Err(e) => return bad_request(e),
     };
+    if mode == Overflow::Compress {
+        if let Some(e) = state.control.small_model_refusal() {
+            return bad_request(e);
+        }
+    }
     let server = state.control.compress_settings();
     let settings = match request_settings(&req, server, mode, state.control.n_ctx()) {
         Ok(s) => s,
@@ -759,6 +779,7 @@ pub(super) async fn chat_completions(
     let thinking = req.thinking;
     let created = now_secs();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let images = req.images.take();
     let job = Job {
         mode,
         summary,
@@ -770,7 +791,10 @@ pub(super) async fn chat_completions(
         cfg,
     };
     if stream {
-        return stream_overflow(state, job, settings, model_id, id, created, thinking);
+        return stream_overflow(
+            state, job, settings, model_id, id, created, thinking, images,
+        )
+        .await;
     }
 
     // Non-stream: no total timeout here while compressing; Stop (`/v1/chat/cancel`) is the
@@ -813,7 +837,23 @@ pub(super) async fn chat_completions(
                 return Err(e);
             }
         };
-        match generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, stopped) {
+        if let Err(msg) = crate::vision::check_kept_images_decode(
+            &engine.model().tokenizer,
+            &prompt,
+            images.as_deref(),
+        ) {
+            guard.fail();
+            return Err(TurnError::from((StatusCode::BAD_REQUEST, msg)));
+        }
+        match generate_reply(
+            &mut engine,
+            &prompt,
+            &extra,
+            images.as_deref(),
+            &cfg,
+            |_| {},
+            stopped,
+        ) {
             Ok(out) => {
                 guard.success(
                     out.prompt_tokens.len() as u64,
@@ -823,10 +863,13 @@ pub(super) async fn chat_completions(
             }
             Err(e) => {
                 guard.fail();
-                Err(TurnError::from((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    e.to_string(),
-                )))
+                let msg = e.to_string();
+                let code = if crate::vision::is_undecodable_image_error(&msg) {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                Err(TurnError::from((code, msg)))
             }
         }
     })
@@ -863,7 +906,8 @@ pub(super) async fn chat_completions(
     .into_response()
 }
 
-fn stream_overflow(
+#[allow(clippy::too_many_arguments)]
+async fn stream_overflow(
     state: Arc<AppState>,
     job: Job,
     settings: CompressSettings,
@@ -871,8 +915,12 @@ fn stream_overflow(
     id: String,
     created: u64,
     thinking: Thinking,
+    images: Option<Arc<crate::vision::RequestImages>>,
 ) -> Response {
-    let (tx, rx) = mpsc::channel::<StreamMsg>(64);
+    let (tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut ready_tx = Some(ready_tx);
+    let has_images = images.is_some();
     let state_bg = Arc::clone(&state);
     let tools_on = tools_active(&job.tool_mode);
     let id_bg = id.clone();
@@ -886,7 +934,18 @@ fn stream_overflow(
             Arc::clone(&flags.cancel),
             Arc::clone(&flags.skip),
         );
-        let _ = tx.blocking_send(StreamMsg::Role);
+        // V5-01: with images, the SSE response waits until the kept images are checked, so
+        // hold Role and the summary notes until then.
+        let hold = has_images;
+        let held: std::sync::Mutex<Vec<StreamMsg>> = std::sync::Mutex::new(Vec::new());
+        let emit = |m: StreamMsg| {
+            if hold && ready_tx.is_some() {
+                held.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+            } else {
+                let _ = tx.send(m);
+            }
+        };
+        emit(StreamMsg::Role);
         let is_cancelled = || flags.reply_stopped(tx.is_closed());
         let prepared = prepare(
             &mut engine,
@@ -905,38 +964,68 @@ fn stream_overflow(
                     Note::Status(v) => m.insert("artificer_status".into(), v),
                     Note::Compressed(v) => m.insert("artificer_compressed".into(), v),
                 };
-                let _ = tx.blocking_send(StreamMsg::Ext(m));
+                emit(StreamMsg::Ext(m));
             },
         );
+        if let Some(r) = ready_tx.take() {
+            let bad = match &prepared {
+                Ok((prompt, _, _, _)) => crate::vision::check_kept_images_decode(
+                    &engine.model().tokenizer,
+                    prompt,
+                    images.as_deref(),
+                )
+                .err(),
+                Err(_) => None,
+            };
+            let failed = bad.is_some();
+            let _ = r.send(bad);
+            if failed {
+                guard.fail();
+                return;
+            }
+            for m in held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                let _ = tx.send(m);
+            }
+        }
         // The summary phase is over (or never ran): Skip is closed for the reply.
         state_bg.control.end_skip(&id_bg);
         let (prompt, cfg, report, extra) = match prepared {
             Ok(p) => p,
             Err(e) => {
-                let _ = tx.blocking_send(StreamMsg::Finish {
+                let _ = tx.send(StreamMsg::Finish {
                     choice_reason: None,
                     usage: None,
                     timings: None,
                     outcome: Outcome::error_with_code(job.cfg.max_tokens, e.message, e.code),
                 });
-                let _ = tx.blocking_send(StreamMsg::DoneMarker);
+                let _ = tx.send(StreamMsg::DoneMarker);
                 guard.fail();
                 return;
             }
         };
         let max_tokens = cfg.max_tokens;
+        let images = images.as_deref();
         let result = if tools_on {
-            generate_reply(&mut engine, &prompt, &extra, &cfg, |_| {}, is_cancelled)
+            generate_reply(
+                &mut engine,
+                &prompt,
+                &extra,
+                images,
+                &cfg,
+                |_| {},
+                is_cancelled,
+            )
         } else {
             generate_reply(
                 &mut engine,
                 &prompt,
                 &extra,
+                images,
                 &cfg,
                 |ev| {
                     let StreamEvent::Token { text, .. } = ev;
                     if !text.is_empty() {
-                        let _ = tx.blocking_send(StreamMsg::Delta(text));
+                        let _ = tx.send(StreamMsg::Delta(text));
                     }
                 },
                 is_cancelled,
@@ -954,17 +1043,17 @@ fn stream_overflow(
                     let declared = declared_names(&job.tools);
                     match reply_tool_calls(&out.text, &outcome, &job.tool_mode, &declared) {
                         Some(tcs) => {
-                            let _ = tx.blocking_send(StreamMsg::ToolCalls(tcs));
+                            let _ = tx.send(StreamMsg::ToolCalls(tcs));
                             choice_reason = tool_calls_finish_reason(&outcome);
                         }
                         _ => {
                             if !out.text.is_empty() {
-                                let _ = tx.blocking_send(StreamMsg::Delta(out.text.clone()));
+                                let _ = tx.send(StreamMsg::Delta(out.text.clone()));
                             }
                         }
                     }
                 }
-                let _ = tx.blocking_send(StreamMsg::FinishWith {
+                let _ = tx.send(StreamMsg::FinishWith {
                     choice_reason: Some(choice_reason),
                     usage: Some(Usage::from_output(&out)),
                     timings: Some(timings_json_with_reuse(
@@ -978,7 +1067,7 @@ fn stream_overflow(
             Err(e) => {
                 guard.fail();
                 tracing::error!("generation failed mid-stream: {e}");
-                let _ = tx.blocking_send(StreamMsg::FinishWith {
+                let _ = tx.send(StreamMsg::FinishWith {
                     choice_reason: None,
                     usage: None,
                     timings: None,
@@ -987,10 +1076,15 @@ fn stream_overflow(
                 });
             }
         }
-        let _ = tx.blocking_send(StreamMsg::DoneMarker);
+        let _ = tx.send(StreamMsg::DoneMarker);
     });
 
-    sse_response(rx, id, model_id, created)
+    if has_images {
+        if let Ok(Some(msg)) = ready_rx.await {
+            return err_response(StatusCode::BAD_REQUEST, msg);
+        }
+    }
+    sse_response_rx(rx, id, model_id, created)
 }
 
 /// The summarizer's generation settings: greedy, fixed seed, the pass's cap as
@@ -1063,9 +1157,8 @@ pub(crate) fn fit_to_room_extra(
     extra: usize,
     cfg: &mut GenerateConfig,
 ) {
-    if let Ok(ids) = prompt.encode(&engine.model().tokenizer, true) {
-        cfg.max_tokens =
-            fit_max_tokens(cfg.max_tokens, ids.len() + extra, TurnEngine::n_ctx(engine));
+    if let Ok(n) = crate::vision::count_positions(&engine.model().tokenizer, prompt) {
+        cfg.max_tokens = fit_max_tokens(cfg.max_tokens, n + extra, TurnEngine::n_ctx(engine));
     }
 }
 

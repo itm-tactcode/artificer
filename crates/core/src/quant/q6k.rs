@@ -1,5 +1,6 @@
-//! Q6_K × Q8_K integer vec_dot (ggml-compatible) for mid-size Q6_K projections
-//! (Nemotron `ffn_down`). Large Q6 LM heads stay on fused f32 (see matmul gate).
+//! Q6_K × Q8_K integer vec_dot (ggml-compatible), used for every Q6_K matmul whose width is a
+//! whole number of blocks (tied LM heads, `attn_v`, `ffn_down`); a partial-block width is refused
+//! with a shape error (see `q6k_uses_q8k` in matmul).
 
 use super::blocks::{BLOCK_Q6_K, QK_K};
 use super::half::f16_to_f32;

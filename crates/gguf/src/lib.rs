@@ -32,5 +32,7 @@ pub use types::{
     DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_MAX, GGUF_VERSION_MIN,
 };
 
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
 #[cfg(test)]
 mod tests;

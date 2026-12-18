@@ -1,12 +1,12 @@
 # Third-party notices
 
-> Covers every binary in the Artificer 0.1.4 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
+> Covers every binary in the Artificer 0.2.0 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
 
 ## Scope and caveats
 
 - **Artificer itself** is dual-licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Its workspace crates are not listed here.
-- **363** crates.io packages: every crate compiled for a shipped binary on any of the three targets (90 for the CLI, 343 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
-- `Cargo.lock` lists 456 crates.io packages for the whole workspace; the 93 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
+- **365** crates.io packages: every crate compiled for a shipped binary on any of the three targets (100 for the CLI, 345 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
+- `Cargo.lock` lists 458 crates.io packages for the whole workspace; the 93 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
 - **CUDA:** no NVIDIA binaries or code ship with Artificer: no NVIDIA headers, PTX/cubin, cuBLAS stubs or NVRTC builtins are linked, embedded or bundled. `libcuda`, `libcudart`, `libcublas` and NVRTC are opened at run time with `dlopen` from the user's own CUDA installation, which is under NVIDIA's own license (EULA); NVRTC compiles only Artificer's own kernel source at run time. NVIDIA and CUDA are trademarks of NVIDIA Corporation. Artificer is not affiliated with or endorsed by NVIDIA.
 - **ggml / llama.cpp:** some CPU quantization code is adapted from ggml / llama.cpp (MIT); see the section below. Separately, the developer-only `ARTIFICER_GGML_FFI` / `ARTIFICER_CPU_REPACK` path can `dlopen` ggml CPU libraries already on the machine; no ggml library is bundled and normal inference never loads them.
 - **Desktop app, system libraries:** on Linux the desktop app links the system GTK 3, WebKitGTK 4.1, libsoup 3, JavaScriptCore, GLib, cairo, pango, gdk-pixbuf and D-Bus libraries dynamically (shared libraries of the user's distribution, under their own licenses, mostly LGPL); the download bundles no shared libraries. On macOS it uses the system WebKit framework. On Windows it uses the Microsoft Edge WebView2 Runtime installed on the system, and the Microsoft WebView2 loader is statically linked into the `.exe` (see the WebView2 section below).
@@ -34,6 +34,7 @@ Resolved by rule, listed for review:
 | `Zlib OR Apache-2.0 OR MIT` | 6 |
 | `MPL-2.0` | 5 |
 | `Apache-2.0` | 4 |
+| `MIT OR Apache-2.0 OR Zlib` | 3 |
 | `BSD-3-Clause` | 2 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 2 |
 | `MIT OR Zlib OR Apache-2.0` | 2 |
@@ -45,7 +46,6 @@ Resolved by rule, listed for review:
 | `Zlib` | 1 |
 | `ISC` | 1 |
 | `MIT AND BSD-3-Clause` | 1 |
-| `MIT OR Apache-2.0 OR Zlib` | 1 |
 | `Apache-2.0 OR BSL-1.0` | 1 |
 | `Apache-2.0 WITH LLVM-exception` | 1 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 |
@@ -82,7 +82,7 @@ Resolved by rule, listed for review:
 | `core-graphics` | 0.25.0 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
 | `core-graphics-types` | 0.2.0 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
 | `cpufeatures` | 0.2.17 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
-| `crc32fast` | 1.5.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/srijs/rust-crc32fast |
+| `crc32fast` | 1.5.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/srijs/rust-crc32fast |
 | `crossbeam-channel` | 0.5.17 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | 0.8.23 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/crossbeam-rs/crossbeam |
 | `crypto-common` | 0.1.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/traits |
@@ -97,10 +97,10 @@ Resolved by rule, listed for review:
 | `embed_plist` | 1.2.2 | desktop: macos-aarch64 | https://github.com/nvzqz/embed-plist-rs |
 | `erased-serde` | 0.4.11 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/erased-serde |
 | `errno` | 0.3.14 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64 | https://github.com/lambda-fairy/rust-errno |
-| `fdeflate` | 0.3.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/fdeflate |
+| `fdeflate` | 0.3.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/fdeflate |
 | `field-offset` | 0.3.6 | desktop: linux-x86_64 | https://github.com/Diggsey/rust-field-offset |
 | `find-msvc-tools` | 0.1.15 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
-| `flate2` | 1.1.10 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/flate2-rs |
+| `flate2` | 1.1.10 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/flate2-rs |
 | `foreign-types` | 0.5.0 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `foreign-types-macros` | 0.2.4 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `foreign-types-shared` | 0.3.1 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
@@ -144,7 +144,7 @@ Resolved by rule, listed for review:
 | `parking_lot_core` | 0.9.12 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `percent-encoding` | 2.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
 | `pkg-config` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/pkg-config-rs |
-| `png` | 0.18.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/image-png |
+| `png` | 0.18.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/image-png |
 | `powerfmt` | 0.2.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/powerfmt |
 | `proc-macro-crate` | 1.3.1 | desktop: linux-x86_64 | https://github.com/bkchr/proc-macro-crate |
 | `proc-macro-crate` | 2.0.2 | desktop: linux-x86_64 | https://github.com/bkchr/proc-macro-crate |
@@ -299,7 +299,7 @@ Resolved by rule, listed for review:
 | `schemars` | 0.8.22 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/GREsau/schemars |
 | `schemars_derive` | 0.8.22 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/GREsau/schemars |
 | `sharded-slab` | 0.1.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/hawkw/sharded-slab |
-| `simd-adler32` | 0.3.10 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/mcountryman/simd-adler32 |
+| `simd-adler32` | 0.3.10 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/mcountryman/simd-adler32 |
 | `slab` | 0.4.12 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/slab |
 | `soup3` | 0.5.0 | desktop: linux-x86_64 | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | `soup3-sys` | 0.5.0 | desktop: linux-x86_64 | https://gitlab.gnome.org/World/Rust/soup3-rs |
@@ -437,6 +437,14 @@ Resolved by rule, listed for review:
 | `sync_wrapper` | 1.0.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Actyx/sync_wrapper |
 | `tao` | 0.37.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tao |
 
+### `MIT OR Apache-2.0 OR Zlib` (3)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `raw-window-handle` | 0.6.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-windowing/raw-window-handle |
+| `zune-core` | 0.5.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/etemesi254/zune-image |
+| `zune-jpeg` | 0.5.15 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
+
 ### `BSD-3-Clause` (2)
 
 | Crate | Version | Scope | Repository |
@@ -455,14 +463,14 @@ Resolved by rule, listed for review:
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `miniz_oxide` | 0.8.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
-| `miniz_oxide` | 0.9.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `miniz_oxide` | 0.8.9 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `miniz_oxide` | 0.9.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 
 ### `0BSD OR MIT OR Apache-2.0` (1)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `adler2` | 2.0.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/oyvindln/adler2 |
+| `adler2` | 2.0.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/oyvindln/adler2 |
 
 ### `BSD-3-Clause AND MIT` (1)
 
@@ -505,12 +513,6 @@ Resolved by rule, listed for review:
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
 | `matchit` | 0.8.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/ibraheemdev/matchit |
-
-### `MIT OR Apache-2.0 OR Zlib` (1)
-
-| Crate | Version | Scope | Repository |
-|---|---|---|---|
-| `raw-window-handle` | 0.6.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-windowing/raw-window-handle |
 
 ### `Apache-2.0 OR BSL-1.0` (1)
 
@@ -1195,6 +1197,8 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `zerovec 0.11.9` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zerovec-derive 0.11.7` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zmij 1.0.23` | `MIT` | MIT | zmij 1.0.23, by David Tolnay (author per Cargo.toml `authors`; the upstream LICENSE-MIT carries no copyright notice). Used under the MIT License, full text in the License texts section. |
+| `zune-core 0.5.3` | `MIT OR Apache-2.0 OR Zlib` | MIT (elected from MIT OR Apache-2.0 OR Zlib) | Copyright (c) zune-image developers |
+| `zune-jpeg 0.5.15` | `MIT OR Apache-2.0 OR Zlib` | MIT (elected from MIT OR Apache-2.0 OR Zlib) | Copyright (c) zune-image developers |
 
 ## Per-crate COPYRIGHT, AUTHORS, NOTICE and third-party files
 
@@ -3225,5 +3229,5 @@ Creator: Person: Daniel Thompson-Yvetot
 
 ## Coverage check
 
-- Shipped crates (from `crates.txt`): 363; listed above: 363; missing: 0.
-- `Cargo.lock` crates.io packages: 456; shipped: 363; not shipped: 93.
+- Shipped crates (from `crates.txt`): 365; listed above: 365; missing: 0.
+- `Cargo.lock` crates.io packages: 458; shipped: 365; not shipped: 93.

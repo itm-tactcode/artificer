@@ -160,6 +160,11 @@ pub struct ChatCompletionRequest {
     /// handler. Never read from the wire.
     #[serde(skip)]
     pub thinking: Thinking,
+    /// Images from `image_url` content parts (0.2.0 vision), checked at intake; each one's
+    /// place in its message text is an image slot ([`crate::vision`]). Never read from the
+    /// wire (the HTTP handler fills it) and never serialized.
+    #[serde(skip)]
+    pub images: Option<std::sync::Arc<crate::vision::RequestImages>>,
 }
 
 fn default_max_tokens() -> usize {
@@ -385,4 +390,8 @@ pub struct ModelCard {
     /// The server's summary ceiling share and its tokens (`round(summary_target * n_ctx)`).
     pub summary_target: f64,
     pub summary_target_tokens: usize,
+    /// Additive (0.2.0): the vision projector's facts and image limits while one is loaded
+    /// (`serve --mmproj`); absent otherwise. Never a path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<Value>,
 }

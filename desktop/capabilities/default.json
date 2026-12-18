@@ -22,6 +22,11 @@
     "allow-load-local-weights",
     "allow-smoke-prompt",
     "allow-runtime-probe",
-    "allow-runtime-ensure"
+    "allow-runtime-ensure",
+    "allow-chat-stream-images",
+    "allow-pick-images",
+    "allow-pick-mmproj",
+    "allow-clear-mmproj",
+    "allow-vision-release-runtime"
   ]
 }

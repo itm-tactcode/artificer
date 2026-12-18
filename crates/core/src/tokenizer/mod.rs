@@ -1668,14 +1668,7 @@ pub(crate) mod tests {
     /// empty string, which is not the same as a missing key.
     #[test]
     fn bpe_unknown_pre_fails_loud_with_a_typed_error() {
-        for pre in [
-            "smollm",
-            "smollm2",
-            "qwen35",
-            "",
-            "some-future-scheme",
-            "Llama-BPE",
-        ] {
+        for pre in ["smollm2", "qwen35", "", "some-future-scheme", "Llama-BPE"] {
             let err = match try_tok_with_pre("gpt2", Some(pre)) {
                 Ok(_) => panic!("{pre:?} must not load"),
                 Err(e) => e,
@@ -1694,7 +1687,7 @@ pub(crate) mod tests {
     #[test]
     fn bpe_by_name_variants_also_fail_loud() {
         assert!(matches!(
-            try_tok_with_pre("my-bpe", Some("smollm")),
+            try_tok_with_pre("my-bpe", Some("smollm2")),
             Err(CoreError::UnsupportedPreTokenizer { .. })
         ));
     }
@@ -1714,6 +1707,315 @@ pub(crate) mod tests {
             let tok = try_tok_with_pre("llama", pre).unwrap_or_else(|e| panic!("{pre:?}: {e}"));
             assert_eq!(tok.kind, TokenizerKind::Unigram, "{pre:?}");
         }
+    }
+
+    /// 0.2 SmolLM pre-tokenizer: real SmolVLM-256M-Instruct ids must equal llama.cpp's
+    /// (`llama-tokenize --ids --no-bos`, build 12549, whose `smollm` rules match 8642541).
+    /// Each row: (parse_special, text, llama.cpp ids), `add_special = false`. Covers ASCII, digit
+    /// isolation, contractions, whitespace runs, newlines, Unicode letters / numbers, emoji,
+    /// and the image placeholder strings (special ids when parsed, plain text otherwise).
+    /// Loads `$ARTIFICER_TEST_MODELS/SmolVLM-256M-Instruct-Q8_0.gguf`; skips when missing.
+    #[test]
+    fn real_smolvlm_ids_match_llama_cpp_smollm() {
+        let Some(path) = repo_file("SmolVLM-256M-Instruct-Q8_0.gguf") else {
+            return;
+        };
+        let model = gguf::GgufModel::load(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&model).expect("smollm pre-tokenizer loads");
+        assert_eq!(tok.pre, PreType::SmolLm);
+        let cases: &[(bool, &str, &[u32])] = &[
+            (true, "Hello world!", &[19556, 905, 17]),
+            (true, "hello", &[28120]),
+            (true, "12345", &[33, 34, 35, 36, 37]),
+            (true, " 123", &[216, 33, 34, 35]),
+            (true, "x 42 y", &[104, 216, 36, 34, 329]),
+            (true, "3.14", &[35, 30, 33, 36]),
+            (true, "a1b22", &[81, 33, 82, 34, 34]),
+            (true, "it's I'M we'll", &[269, 506, 339, 23, 61, 392, 3060]),
+            (
+                true,
+                "We'll don't CAN'T",
+                &[1882, 3060, 1326, 982, 27190, 23, 68],
+            ),
+            (true, "a  \n\nb", &[81, 32057, 198, 82]),
+            (true, "  ", &[256]),
+            (
+                true,
+                "line1\nline2\n\n  line3",
+                &[1311, 33, 198, 1311, 34, 8866, 1761, 35],
+            ),
+            (true, "\t\ttabbed\t", &[197, 197, 15999, 5776, 197]),
+            (
+                true,
+                "   leading and trailing   ",
+                &[256, 2899, 284, 35079, 333],
+            ),
+            (true, "<image>", &[49190]),
+            (true, "<fake_token_around_image>", &[49189]),
+            (true, "<global-img>", &[49152]),
+            (true, "<row_1_col_1>", &[49153]),
+            (true, "<end_of_utterance>", &[49279]),
+            (
+                true,
+                "<|im_start|>user\nHi<|im_end|>",
+                &[1, 4093, 198, 26843, 2],
+            ),
+            (
+                true,
+                "User: <image>what is in the picture",
+                &[11126, 42, 216, 49190, 5588, 314, 281, 260, 4177],
+            ),
+            (true, "<image><image> two", &[49190, 49190, 827]),
+            (true, "café 7", &[83, 1939, 2756, 216, 39]),
+            (true, "½ ² x٣", &[16738, 216, 19133, 1792, 164, 113]),
+            (
+                true,
+                "Ünïcödé words?!",
+                &[142, 246, 94, 25972, 83, 7466, 84, 2756, 1924, 17593],
+            ),
+            (
+                true,
+                "🙂 5 emoji 🚀🚀",
+                &[
+                    10813, 38887, 216, 37, 649, 33777, 15107, 244, 218, 10813, 244, 218,
+                ],
+            ),
+            (
+                true,
+                "日本語のテキスト 2026年",
+                &[
+                    23274, 115, 40993, 179, 120, 248, 26453, 11100, 224, 10391, 251, 10391, 134,
+                    11100, 226, 216, 34, 32, 34, 38, 32090, 129,
+                ],
+            ),
+            (
+                true,
+                "Привет, мир!",
+                &[155, 249, 46879, 16464, 32547, 28, 41337, 7872, 9175, 17],
+            ),
+            (
+                true,
+                "ελληνικά 12",
+                &[
+                    14240, 17162, 17162, 25723, 11517, 12001, 21118, 26112, 216, 33, 34,
+                ],
+            ),
+            (
+                true,
+                "The year 2026 has 365 days, and 1,000,000 people.",
+                &[
+                    504, 713, 216, 34, 32, 34, 38, 553, 216, 35, 38, 37, 2009, 28, 284, 216, 33,
+                    28, 32, 32, 32, 28, 32, 32, 32, 701, 30,
+                ],
+            ),
+            (
+                true,
+                "price: $19.99 (was $25.00)",
+                &[
+                    17517, 42, 1885, 33, 41, 30, 41, 41, 365, 10591, 1885, 34, 37, 30, 32, 32, 25,
+                ],
+            ),
+            (
+                true,
+                "def f(x):\n    return x**2 + 1\n",
+                &[
+                    1604, 275, 24, 104, 727, 472, 1003, 1792, 828, 34, 1232, 216, 33, 198,
+                ],
+            ),
+            (
+                true,
+                "a-b_c/d\\e|f",
+                &[81, 29, 82, 79, 83, 31, 84, 76, 85, 108, 86],
+            ),
+            (true, "!!!???...", &[29646, 16693, 47, 2026]),
+            (
+                true,
+                "'S 'quoted' \"double\"",
+                &[23, 67, 637, 385, 5036, 23, 476, 21414, 18],
+            ),
+            (
+                true,
+                "MiXeD CaSe WORDS",
+                &[42300, 72, 85, 52, 7784, 4393, 35612, 8521],
+            ),
+            (true, "naïve coöperate", &[3546, 46494, 857, 7466, 38397]),
+            (true, "é combining", &[85, 151, 219, 9301]),
+            (true, " nbsp  1", &[15442, 94, 32093, 15442, 216, 33]),
+            (
+                true,
+                "٠١٢ arabic digits",
+                &[164, 250, 164, 111, 164, 112, 46179, 286, 18638],
+            ),
+            (true, "Ⅻ roman", &[173, 223, 121, 41800]),
+            (true, "a\r\nb", &[81, 201, 198, 82]),
+            (true, "", &[]),
+            (true, " ", &[216]),
+            (true, "0", &[32]),
+            (true, "007", &[32, 32, 39]),
+            (false, "Hello world!", &[19556, 905, 17]),
+            (false, "hello", &[28120]),
+            (false, "12345", &[33, 34, 35, 36, 37]),
+            (false, " 123", &[216, 33, 34, 35]),
+            (false, "x 42 y", &[104, 216, 36, 34, 329]),
+            (false, "3.14", &[35, 30, 33, 36]),
+            (false, "a1b22", &[81, 33, 82, 34, 34]),
+            (false, "it's I'M we'll", &[269, 506, 339, 23, 61, 392, 3060]),
+            (
+                false,
+                "We'll don't CAN'T",
+                &[1882, 3060, 1326, 982, 27190, 23, 68],
+            ),
+            (false, "a  \n\nb", &[81, 32057, 198, 82]),
+            (false, "  ", &[256]),
+            (
+                false,
+                "line1\nline2\n\n  line3",
+                &[1311, 33, 198, 1311, 34, 8866, 1761, 35],
+            ),
+            (false, "\t\ttabbed\t", &[197, 197, 15999, 5776, 197]),
+            (
+                false,
+                "   leading and trailing   ",
+                &[256, 2899, 284, 35079, 333],
+            ),
+            (false, "<image>", &[44, 5028, 46]),
+            (
+                false,
+                "<fake_token_around_image>",
+                &[44, 20970, 79, 8087, 79, 17862, 79, 5028, 46],
+            ),
+            (false, "<global-img>", &[44, 13906, 29, 6266, 46]),
+            (
+                false,
+                "<row_1_col_1>",
+                &[44, 720, 79, 33, 79, 2283, 79, 33, 46],
+            ),
+            (
+                false,
+                "<end_of_utterance>",
+                &[44, 486, 79, 1714, 79, 12088, 524, 46],
+            ),
+            (
+                false,
+                "<|im_start|>user\nHi<|im_end|>",
+                &[
+                    44, 108, 306, 79, 3738, 108, 46, 4093, 198, 26843, 44, 108, 306, 79, 486, 108,
+                    46,
+                ],
+            ),
+            (
+                false,
+                "User: <image>what is in the picture",
+                &[11126, 42, 2067, 5028, 46, 5588, 314, 281, 260, 4177],
+            ),
+            (
+                false,
+                "<image><image> two",
+                &[44, 5028, 21198, 5028, 46, 827],
+            ),
+            (false, "café 7", &[83, 1939, 2756, 216, 39]),
+            (false, "½ ² x٣", &[16738, 216, 19133, 1792, 164, 113]),
+            (
+                false,
+                "Ünïcödé words?!",
+                &[142, 246, 94, 25972, 83, 7466, 84, 2756, 1924, 17593],
+            ),
+            (
+                false,
+                "🙂 5 emoji 🚀🚀",
+                &[
+                    10813, 38887, 216, 37, 649, 33777, 15107, 244, 218, 10813, 244, 218,
+                ],
+            ),
+            (
+                false,
+                "日本語のテキスト 2026年",
+                &[
+                    23274, 115, 40993, 179, 120, 248, 26453, 11100, 224, 10391, 251, 10391, 134,
+                    11100, 226, 216, 34, 32, 34, 38, 32090, 129,
+                ],
+            ),
+            (
+                false,
+                "Привет, мир!",
+                &[155, 249, 46879, 16464, 32547, 28, 41337, 7872, 9175, 17],
+            ),
+            (
+                false,
+                "ελληνικά 12",
+                &[
+                    14240, 17162, 17162, 25723, 11517, 12001, 21118, 26112, 216, 33, 34,
+                ],
+            ),
+            (
+                false,
+                "The year 2026 has 365 days, and 1,000,000 people.",
+                &[
+                    504, 713, 216, 34, 32, 34, 38, 553, 216, 35, 38, 37, 2009, 28, 284, 216, 33,
+                    28, 32, 32, 32, 28, 32, 32, 32, 701, 30,
+                ],
+            ),
+            (
+                false,
+                "price: $19.99 (was $25.00)",
+                &[
+                    17517, 42, 1885, 33, 41, 30, 41, 41, 365, 10591, 1885, 34, 37, 30, 32, 32, 25,
+                ],
+            ),
+            (
+                false,
+                "def f(x):\n    return x**2 + 1\n",
+                &[
+                    1604, 275, 24, 104, 727, 472, 1003, 1792, 828, 34, 1232, 216, 33, 198,
+                ],
+            ),
+            (
+                false,
+                "a-b_c/d\\e|f",
+                &[81, 29, 82, 79, 83, 31, 84, 76, 85, 108, 86],
+            ),
+            (false, "!!!???...", &[29646, 16693, 47, 2026]),
+            (
+                false,
+                "'S 'quoted' \"double\"",
+                &[23, 67, 637, 385, 5036, 23, 476, 21414, 18],
+            ),
+            (
+                false,
+                "MiXeD CaSe WORDS",
+                &[42300, 72, 85, 52, 7784, 4393, 35612, 8521],
+            ),
+            (false, "naïve coöperate", &[3546, 46494, 857, 7466, 38397]),
+            (false, "é combining", &[85, 151, 219, 9301]),
+            (false, " nbsp  1", &[15442, 94, 32093, 15442, 216, 33]),
+            (
+                false,
+                "٠١٢ arabic digits",
+                &[164, 250, 164, 111, 164, 112, 46179, 286, 18638],
+            ),
+            (false, "Ⅻ roman", &[173, 223, 121, 41800]),
+            (false, "a\r\nb", &[81, 201, 198, 82]),
+            (false, "", &[]),
+            (false, " ", &[216]),
+            (false, "0", &[32]),
+            (false, "007", &[32, 32, 39]),
+        ];
+        let mut bad = Vec::new();
+        for (ps, text, want) in cases {
+            let got = tok.encode_with(text, false, *ps).unwrap();
+            if got != *want {
+                bad.push(format!(
+                    "parse_special={ps} {text:?}: got {got:?} want {want:?}"
+                ));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of {} differ:\n{}",
+            bad.len(),
+            cases.len(),
+            bad.join("\n")
+        );
     }
 }
 

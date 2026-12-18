@@ -22,6 +22,7 @@ mod sample;
 mod ssm;
 mod sysmem;
 pub mod tokenizer;
+pub mod vision;
 
 #[cfg(feature = "cuda")]
 pub use backend::cuda::CudaBackend;
@@ -40,9 +41,11 @@ pub use config::{
 };
 pub use error::{CoreError, Result};
 pub use forward::{
-    cpu_batched_prefill_from, cpu_prefill_chunk_scratch_bytes, ChunkDims, ForwardScratch,
-    PrefillCancel, PrefillStatus, CPU_BATCHED_PREFILL_ENV, CPU_PREFILL_CHUNK,
-    CPU_PREFILL_MIN_BATCH,
+    attention_allowed, cpu_batched_prefill_from, cpu_prefill_chunk_scratch_bytes,
+    placeholder_tokens, prompt_positions, tokens_only, ChunkDims, EmbeddingSpan, ForwardScratch,
+    PrefillCancel, PrefillStatus, PromptItem, SpanAttention, SplicedPrompt,
+    CPU_BATCHED_PREFILL_ENV, CPU_PREFILL_CHUNK, CPU_PREFILL_MIN_BATCH, IMAGE_PLACEHOLDER_ID,
+    MAX_BIDIRECTIONAL_SPAN,
 };
 pub use kv::{KvCache, KvElem};
 pub use model::{LayerWeights, LlamaModel, RopeFreqFactors, WeightTensor};

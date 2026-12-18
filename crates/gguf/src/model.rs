@@ -335,6 +335,11 @@ impl GgufModel {
         self.tensors.iter().filter_map(|t| t.nbytes()).sum()
     }
 
+    /// Exact parameter count: the sum of every tensor's element count.
+    pub fn total_tensor_elements(&self) -> u64 {
+        self.tensors.iter().map(|t| t.n_elements()).sum()
+    }
+
     pub fn find_tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensor_index.get(name).map(|&i| &self.tensors[i])
     }

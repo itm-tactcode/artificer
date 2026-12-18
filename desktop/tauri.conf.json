@@ -1,6 +1,6 @@
 {
   "productName": "Artificer",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "identifier": "io.tactcode.artificer.desktop",
   "build": {
     "frontendDist": "dist"
@@ -14,7 +14,8 @@
         "width": 960,
         "height": 760,
         "resizable": true,
-        "decorations": true
+        "decorations": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

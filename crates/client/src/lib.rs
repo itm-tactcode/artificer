@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 mod bearer;
+/// 0.2.0 vision: image content parts on the newest user turn.
+mod images;
+
+pub use images::{check_image_data_url, request_body_with_images, ContentPart, ImageUrl};
 
 /// Default Artificer serve base URL. `GET /` on that server is 404 by design.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";

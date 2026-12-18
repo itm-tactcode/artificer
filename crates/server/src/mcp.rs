@@ -412,7 +412,13 @@ fn call_chat(state: &McpState, args: &Value) -> ToolOutcome {
         .map_err(|_| "engine lock poisoned".to_string())?;
 
     let n_ctx = engine.model().config.n_ctx as usize;
-    let mode = resolve_overflow(requested, state.serve.overflow, &state.backend, n_ctx);
+    if requested == Some(Overflow::Compress) && state.compress_gated() {
+        return Err(crate::compress::small_model_compress_error(state.n_params));
+    }
+    let mode = match resolve_overflow(requested, state.serve.overflow, &state.backend, n_ctx) {
+        Overflow::Compress if state.compress_gated() => Overflow::Drop,
+        m => m,
+    };
     let messages = mcp_messages(
         &mut engine,
         &raw,
@@ -559,6 +565,10 @@ pub struct McpState {
     serve: ServeSettings,
     /// The backend the model loaded on (the overflow default keys off `active`).
     backend: BackendStatus,
+    /// Parameter count of the loaded model (0 = unknown; the small-model gate).
+    n_params: u64,
+    /// `ARTIFICER_ALLOW_SMALL_MODEL_COMPRESS` was set at startup.
+    allow_small_compress: bool,
 }
 
 /// `artificer mcp` flags (0.1.2). `None` means the default, as on `serve`.
@@ -571,9 +581,17 @@ pub struct McpOptions {
 }
 
 impl McpState {
+    /// Under the small-model gate with no override (as `ChatControl::compress_gated`).
+    fn compress_gated(&self) -> bool {
+        crate::compress::below_compress_gate(self.n_params) && !self.allow_small_compress
+    }
+
     pub fn from_engine(engine: Engine, model_id: String) -> Self {
         let backend = engine.backend_status().clone();
+        let n_params = engine.model().n_params();
         Self {
+            n_params,
+            allow_small_compress: crate::compress::allow_small_model_compress_from_env(),
             engine: std::sync::Mutex::new(engine),
             model_id,
             metrics: ServerMetrics::default(),
@@ -601,6 +619,9 @@ impl McpState {
             summary_target_set: false,
         };
         crate::routes::check_serve_settings(&serve, &self.backend, n_ctx)?;
+        if serve.overflow == Some(Overflow::Compress) && self.compress_gated() {
+            return Err(small_model_flag_error(self.n_params));
+        }
         self.serve = serve;
         self.max_tokens = crate::routes::reply_cap(serve.max_reply_tokens, n_ctx);
         tracing::info!(
@@ -610,6 +631,15 @@ impl McpState {
         );
         Ok(())
     }
+}
+
+/// The startup error for `--overflow compress` on a model under the small-model gate.
+pub(crate) fn small_model_flag_error(n_params: u64) -> String {
+    format!(
+        "--overflow compress is off for models under 1B parameters (this one has {n_params}); \
+         use --overflow drop or error, or allow it with --allow-small-model-compress (serve) or {}=1",
+        crate::compress::ALLOW_SMALL_MODEL_COMPRESS_ENV
+    )
 }
 
 // ── stdio transport ─────────────────────────────────────────────────────────
@@ -868,6 +898,11 @@ fn generate_app(
     let owned;
     let messages = match overflow {
         Some(requested) => {
+            if requested == Some(Overflow::Compress) {
+                if let Some(e) = state.control.small_model_refusal() {
+                    return Err(e);
+                }
+            }
             let mode = state.control.overflow_for(requested, &backend);
             let compress = crate::routes::server_settings_for(
                 state.control.compress_settings(),

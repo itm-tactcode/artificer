@@ -19,6 +19,8 @@ mod mcp;
 mod metrics;
 mod prompt;
 mod routes;
+/// 0.2.0 V6: one-shot generation with images for `artificer run --image`.
+mod run_images;
 mod security;
 #[cfg(test)]
 #[path = "../../runtime/tests/common/mod.rs"]
@@ -36,6 +38,8 @@ mod tests_prefix_reuse;
 #[cfg(test)]
 mod tests_session_caps;
 #[cfg(test)]
+mod tests_small_model_gate;
+#[cfg(test)]
 mod tests_think_toolcalls;
 #[cfg(test)]
 mod tests_thinking;
@@ -47,6 +51,7 @@ mod tests_tools_budget;
 mod tests_undeclared_toolcall;
 mod thinking;
 mod tools;
+mod vision;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,7 +70,12 @@ pub use config::{is_loopback_host, ApiKey, RequestLimits, ServerConfig};
 pub use error::{Result, ServerError};
 pub use mcp::{serve_stdio as serve_mcp_stdio, McpOptions, McpState};
 use metrics::ServerMetrics;
-use routes::{cancel_chat, chat_completions, health, list_models, load_model, skip_chat, AppState};
+use routes::{cancel_chat, health, list_models, load_model, skip_chat, AppState};
+pub use run_images::generate_once_with_images;
+pub use vision::{
+    VisionLimits, VisionState, DEFAULT_ENCODE_TIMEOUT_SECS, DEFAULT_MAX_REQUEST_DECODED_BYTES,
+    IMAGE_SUMMARY_PLACEHOLDER,
+};
 
 /// The `host:port` string [`bind`] resolves. A bare IPv6 literal gets brackets (`::` becomes
 /// `[::]:port`, not the unparsable `:::port`), and `localhost` binds `127.0.0.1`, the default
@@ -108,6 +118,43 @@ pub fn bind(host: &str, port: u16) -> std::io::Result<std::net::TcpListener> {
 /// How long `artificer serve` waits for open connections after a stop signal before it
 /// exits anyway.
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Load the `--mmproj` vision projector for `engine` (0.2.0 vision). The path is the user's
+/// explicit flag (no sibling discovery) and appears in no log line or error: projector errors
+/// carry only an I/O error kind or metadata facts. Vision runs on the CPU backend only in 0.2.0.
+fn load_vision(
+    path: &std::path::Path,
+    engine: &Engine,
+    limits: vision::VisionLimits,
+) -> Result<vision::VisionState> {
+    if engine.backend_kind() != artificer_runtime::BackendKind::Cpu {
+        return Err(ServerError::Other(
+            "--mmproj needs the CPU backend in this release (image input on CUDA comes later); \
+             start without --backend cuda"
+                .into(),
+        ));
+    }
+    let t0 = Instant::now();
+    let mmproj = artificer_core::vision::Mmproj::load(path).map_err(|e| {
+        ServerError::Other(format!("cannot load the vision projector (--mmproj): {e}"))
+    })?;
+    let state = vision::VisionState::new(mmproj, engine.model(), limits)
+        .map_err(|e| ServerError::Other(format!("--mmproj: {e}")))?;
+    let l = state.limits();
+    tracing::info!(
+        "vision projector ready in {:.2}s ({}, {} tokens per tile); images: up to {} per \
+         request, {} bytes, {} px per side, {} px; the request body cap grows by {} bytes while a projector is loaded",
+        t0.elapsed().as_secs_f32(),
+        state.projector().as_str(),
+        state.tokens_per_tile(),
+        l.max_images,
+        l.max_image_bytes,
+        l.max_side,
+        l.max_pixels,
+        l.body_cap(0),
+    );
+    Ok(state)
+}
 
 /// Resolves when the process is asked to stop, and names the signal.
 ///
@@ -284,6 +331,13 @@ where
         );
     }
     let control = routes::ChatControl::for_engine(&engine);
+    if let Some(path) = &cfg.mmproj_path {
+        control.set_vision(Some(Arc::new(load_vision(
+            path,
+            &engine,
+            cfg.vision_limits,
+        )?)));
+    }
     tracing::info!(
         template_opens_think = control.template_opens_think(),
         "chat template probed"
@@ -303,6 +357,28 @@ where
     };
     routes::check_serve_settings(&serve_settings, &backend, control.n_ctx())
         .map_err(ServerError::Other)?;
+    control.set_allow_small_compress(
+        cfg.allow_small_model_compress || compress::allow_small_model_compress_from_env(),
+    );
+    if cfg.overflow_default == Some(OverflowMode::Compress) && control.compress_gated() {
+        return Err(ServerError::Other(mcp::small_model_flag_error(
+            control.n_params(),
+        )));
+    }
+    if compress::below_compress_gate(control.n_params()) {
+        tracing::info!(
+            n_params = control.n_params(),
+            override_set = control.allow_small_compress(),
+            "model is under 1B parameters: overflow defaults to drop and compress needs \
+             --allow-small-model-compress"
+        );
+    }
+    if control.template_source() == "vicuna_fallback" {
+        tracing::warn!(
+            "the model's chat template is missing or failed to render; using the built-in \
+             Vicuna-style fallback, which may mis-prompt a model trained on another format"
+        );
+    }
     control.configure(serve_settings);
     let mut limits = cfg.limits.clone();
     limits.max_tokens = control.max_reply_tokens();
@@ -332,7 +408,7 @@ where
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/models/load", post(load_model))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/chat/completions", post(routes::chat_completions_http))
         .route("/v1/chat/cancel", post(cancel_chat))
         .route("/v1/chat/skip", post(skip_chat))
         .route("/mcp", post(mcp::mcp_http))

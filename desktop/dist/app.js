@@ -88,6 +88,22 @@
   var options = null; // the Options popover, once built (needs the title bar)
   var pctEdit = false; // a % box holds an edit that was rejected (its own marks and line show)
   var kbdHintEl = null;
+  /* 0.2.0 V6 (images.js): attach, paste, drop, thumbnails and the Projector control. Absent
+     (or no Tauri bridge) → text only, as before. Image bytes stay in images.js until a send;
+     the history keeps text with "[image not stored]" placeholders. */
+  var IM = window.ArtificerImages || null;
+  var images = IM && invoke
+    ? IM.mount({
+        document: document,
+        composer: composer,
+        draft: draft,
+        weights: document.querySelector(".weights"),
+        invoke: invoke,
+        FileReader: window.FileReader,
+        onProjector: projectorChanged,
+        onProjectorError: function (text) { showText(weightsNote, text); }
+      })
+    : null;
 
   function emptyModelInfo() {
     return { nCtx: null, modes: null, backend: null, maxReply: null, compressAt: null, compressAtTokens: null, summaryTarget: null };
@@ -215,6 +231,7 @@
     showText(emptyDetail, v.detail);
     if (retry) retry.hidden = !v.retry;
     chatEnabled = !v.composerDisabled;
+    if (images) images.setEnabled(chatEnabled);
     // While compressing, the composer stays dimmed and disabled until the waiting message
     // has sent (endCompressing); a state repaint (health, runtime) must not re-enable it.
     draft.disabled = v.composerDisabled || !!(activeStream && activeStream.compressing);
@@ -989,12 +1006,17 @@
     });
   }
 
-  function startStream(text) {
-    if (busy || !text || !chatEnabled) return;
+  function startStream(text, sentImages) {
+    var withImages = !!(IM && sentImages && sentImages.length);
+    if (busy || (!text && !withImages) || !chatEnabled) return;
     if (!caps.stream || !tauri.core.Channel) return;
     busy = true;
+    if (images && images.setBusy) images.setBusy(true);
     var userNode = appendUser(text);
-    history = S.historyAdd(history, text);
+    var imageNames = withImages ? sentImages.map(function (i) { return i.name; }) : [];
+    if (withImages) IM.appendNotStored(document, userNode, imageNames);
+    // The history keeps text only: an image turn is its text plus one placeholder per image.
+    history = S.historyAdd(history, withImages ? IM.historyText(text, sentImages.length) : text);
     historyNodes = historyNodes.concat([userNode]);
     var sent = history;
     var opts = sendOptions();
@@ -1007,11 +1029,23 @@
     view.meterEpoch = epoch;
     view.sent = sent;
     view.sentText = text;
+    view.images = withImages ? sentImages : null;
+    if (withImages) {
+      // The server reads (decodes and encodes) the images before the first token; Stop works.
+      view.reading = true;
+      view.note.textContent = IM.READING;
+      view.note.setAttribute("data-reading", "");
+    }
     setStopButton();
     var channel = new tauri.core.Channel();
     channel.onmessage = function (chunk) {
       if (typeof chunk === "string") {
         endCompressing(view);
+        if (view.reading) {
+          view.reading = false;
+          view.note.removeAttribute("data-reading");
+          if (view.note.textContent === (IM && IM.READING)) view.note.textContent = "Still arriving";
+        }
         appendDelta(view, chunk);
         return;
       }
@@ -1032,22 +1066,45 @@
     // Let the caret paint, then read real deltas. Leave the streaming chrome
     // up briefly after the last chunk so a frame can show it.
     setTimeout(function () {
-      invoke("chat_stream", { messages: sent, onDelta: channel, options: opts, limits: limits })
+      var call = withImages
+        ? invoke("chat_stream_images", {
+            // The new turn goes out with its own text; the images ride beside it (data URLs).
+            messages: sent.slice(0, -1).concat([{ role: "user", content: text }]),
+            images: sentImages.map(function (i) { return i.dataUrl; }),
+            onDelta: channel,
+            options: opts,
+            limits: limits
+          })
+        : invoke("chat_stream", { messages: sent, onDelta: channel, options: opts, limits: limits });
+      sentImages = null; // the view holds them until the turn ends
+      call
         .then(function (turn) {
           view.ended = true; // 0.1.3 fix: no live estimate from a chunk after the turn resolved
+          view.reading = false;
           endCompressing(view);
           meterAfterTurn(turn, view.compressed, epoch);
           setTimeout(function () {
             finishStream(view, turn && turn.content, turn && turn.timings, turn);
+            if (view.images && view.finish && view.finish.finishReason === "error") {
+              images.restore(view.images, IM.serverError(view.finish.errorMessage, imageNames));
+              view.imagesRestored = true;
+            }
             finishHistory(view, turn);
+            view.images = null;
             if (turn && turn.model) setModel(turn.model);
             endBusy();
           }, view.stopped ? 0 : 900);
         })
         .catch(function (err) {
           view.ended = true; // 0.1.3 fix
+          view.reading = false;
           endCompressing(view);
           meterAfterTurn(null, view.compressed, epoch);
+          if (view.images && !view.stopped) {
+            // The images go back to the strip, the one the error names marked.
+            images.restore(view.images, IM.serverError(errText(err), imageNames));
+          }
+          view.images = null;
           if (view.stopped) {
             // The stream was cut after our Stop: finish with what we have (no server count).
             finishStream(view, null, null, { finish_reason: "user" });
@@ -1072,6 +1129,7 @@
     if (kind) {
       if (kind === "too-long") showNotice(view, S.TOO_LONG_NOTICE, "error", view.finish.errorMessage);
       realReset(view.article, view.sentText);
+      if (view.images && images && !view.imagesRestored) images.restore(view.images, null); // back with the text
       return;
     }
     var answer = reason === "error" ? "" : S.replyAnswer(T, view.text, view.implicitOpen, reason);
@@ -1099,6 +1157,7 @@
 
   function endBusy() {
     busy = false;
+    if (images && images.setBusy) images.setBusy(false);
     activeStream = null;
     send.disabled = !chatEnabled;
     setSendLabel(sendLabel);
@@ -1132,12 +1191,23 @@
     }
     if (busy || !chatEnabled) return;
     var text = draft.value.replace(/^\s+|\s+$/g, "");
+    if (images && images.hasItems()) {
+      if (!images.canSend(text)) return; // an image is still reading, or nothing to send
+      var picked = images.ready().length ? images.take() : [];
+      if (picked.length) {
+        if (caps.stream && tauri.core.Channel) startStream(text, picked);
+        else images.restore(picked, { index: null, text: "Images need a runtime that streams replies." });
+        return;
+      }
+      images.clear(); // only refused images were left: send the text alone
+    }
     if (!text) return;
     if (caps.stream && tauri.core.Channel) {
       startStream(text);
       return;
     }
     busy = true;
+    if (images && images.setBusy) images.setBusy(true);
     var userNode = appendUser(text);
     history = S.historyAdd(history, text);
     historyNodes = historyNodes.concat([userNode]);
@@ -1159,6 +1229,7 @@
         applyTurn(sent, turn, answer, article);
         if (turn && turn.model) setModel(turn.model);
         busy = false;
+        if (images && images.setBusy) images.setBusy(false);
       })
       .catch(function (err) {
         // The bridge's error string; a context overflow (or a message over a cap) resets.
@@ -1168,6 +1239,7 @@
         if (kind) realReset(article, text);
         else applyTurn(sent, null, "", null);
         busy = false;
+        if (images && images.setBusy) images.setBusy(false);
       });
   });
 
@@ -1408,8 +1480,21 @@
     draft.value = text;
   }
 
+  /* 0.2.0 V6: a projector was chosen or cleared. The built-in runtime picks it up when it
+     starts, so a loaded model is loaded again (a new conversation); a runtime started outside
+     the app keeps its own --mmproj (the bridge says so). With no model yet it waits for the load. */
+  function projectorChanged() {
+    if (busy) return Promise.reject("Wait for the reply to finish before changing the image projector.");
+    if (!pendingPath || !chatEnabled) return Promise.resolve();
+    return invoke("vision_release_runtime").then(function () {
+      server = null;
+      loadChosen(pendingPath);
+    });
+  }
+
   /* Model load: a new conversation, so no summary and no divider. */
   function resetConversation() {
+    if (images) images.clear();
     history = [];
     historyNodes = [];
     summary = null;

@@ -373,6 +373,10 @@ pub fn app() -> &'static Runtime {
 }
 
 /// Reuse-or-start logic. The app holds one; tests make their own with fakes.
+/// [`Runtime::release_for_projector`] on a server the app did not start.
+pub const REUSED_PROJECTOR: &str =
+    "the runtime was started outside the app, so it uses its own image projector (--mmproj)";
+
 pub struct Runtime {
     reuse_addr: String,
     bind: Box<BindFn>,
@@ -808,6 +812,8 @@ impl Runtime {
             port,
             model_path: path.into(),
             model_id,
+            // 0.2.0 vision: only the projector the user chose (no file next to the model).
+            mmproj_path: crate::vision::mmproj_path(),
             ..ServerConfig::default()
         };
         let shutdown = Shutdown::default();
@@ -1085,6 +1091,26 @@ impl Runtime {
                 st.active = other;
                 None
             }
+        }
+    }
+
+    /// 0.2.0 vision (V6): stop the built-in server so the next load starts it again with the
+    /// projector the user chose (or without one they cleared). A reused server (started outside
+    /// the app) is never stopped: it keeps its own `--mmproj`, and this returns an error that
+    /// says so.
+    /// True when the active runtime was started outside the app (reused).
+    pub fn is_reused(&self) -> bool {
+        matches!(lock(&self.state).active, Active::Reused(_))
+    }
+
+    pub fn release_for_projector(&self) -> Result<(), String> {
+        if self.is_reused() {
+            return Err(REUSED_PROJECTOR.into());
+        }
+        if self.shutdown(EXIT_JOIN) {
+            Ok(())
+        } else {
+            Err(Self::still_stopping())
         }
     }
 
@@ -1792,4 +1818,5 @@ mod tests {
     mod pr8_f1;
     mod pr8_f2;
     mod pr8_n1;
+    mod v6_projector;
 }

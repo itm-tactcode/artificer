@@ -189,10 +189,22 @@
           "markdownDescription": "Enables the chat_stream command without any pre-configured scope."
         },
         {
+          "description": "Enables the chat_stream_images command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chat-stream-images",
+          "markdownDescription": "Enables the chat_stream_images command without any pre-configured scope."
+        },
+        {
           "description": "Enables the check_health command without any pre-configured scope.",
           "type": "string",
           "const": "allow-check-health",
           "markdownDescription": "Enables the check_health command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clear_mmproj command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-mmproj",
+          "markdownDescription": "Enables the clear_mmproj command without any pre-configured scope."
         },
         {
           "description": "Enables the client_caps command without any pre-configured scope.",
@@ -243,10 +255,22 @@
           "markdownDescription": "Enables the mcp_tools_list command without any pre-configured scope."
         },
         {
+          "description": "Enables the pick_images command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-images",
+          "markdownDescription": "Enables the pick_images command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pick_local_weights command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pick-local-weights",
           "markdownDescription": "Enables the pick_local_weights command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_mmproj command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-mmproj",
+          "markdownDescription": "Enables the pick_mmproj command without any pre-configured scope."
         },
         {
           "description": "Enables the runtime_ensure command without any pre-configured scope.",
@@ -291,6 +315,12 @@
           "markdownDescription": "Enables the stop_stream command without any pre-configured scope."
         },
         {
+          "description": "Enables the vision_release_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vision-release-runtime",
+          "markdownDescription": "Enables the vision_release_runtime command without any pre-configured scope."
+        },
+        {
           "description": "Denies the chat_complete command without any pre-configured scope.",
           "type": "string",
           "const": "deny-chat-complete",
@@ -303,10 +333,22 @@
           "markdownDescription": "Denies the chat_stream command without any pre-configured scope."
         },
         {
+          "description": "Denies the chat_stream_images command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chat-stream-images",
+          "markdownDescription": "Denies the chat_stream_images command without any pre-configured scope."
+        },
+        {
           "description": "Denies the check_health command without any pre-configured scope.",
           "type": "string",
           "const": "deny-check-health",
           "markdownDescription": "Denies the check_health command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_mmproj command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-mmproj",
+          "markdownDescription": "Denies the clear_mmproj command without any pre-configured scope."
         },
         {
           "description": "Denies the client_caps command without any pre-configured scope.",
@@ -357,10 +399,22 @@
           "markdownDescription": "Denies the mcp_tools_list command without any pre-configured scope."
         },
         {
+          "description": "Denies the pick_images command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-images",
+          "markdownDescription": "Denies the pick_images command without any pre-configured scope."
+        },
+        {
           "description": "Denies the pick_local_weights command without any pre-configured scope.",
           "type": "string",
           "const": "deny-pick-local-weights",
           "markdownDescription": "Denies the pick_local_weights command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_mmproj command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-mmproj",
+          "markdownDescription": "Denies the pick_mmproj command without any pre-configured scope."
         },
         {
           "description": "Denies the runtime_ensure command without any pre-configured scope.",
@@ -403,6 +457,12 @@
           "type": "string",
           "const": "deny-stop-stream",
           "markdownDescription": "Denies the stop_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vision_release_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vision-release-runtime",
+          "markdownDescription": "Denies the vision_release_runtime command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

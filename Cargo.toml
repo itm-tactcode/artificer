@@ -7,6 +7,7 @@ members = [
     "crates/server",
     "crates/cli",
     "crates/client",
+    "crates/image",
     "desktop",
 ]
 default-members = [
@@ -16,10 +17,11 @@ default-members = [
     "crates/server",
     "crates/cli",
     "crates/client",
+    "crates/image",
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/itm-tactcode/artificer"
@@ -30,6 +32,7 @@ gguf = { path = "crates/gguf" }
 artificer-core = { path = "crates/core" }
 artificer-runtime = { path = "crates/runtime" }
 artificer-server = { path = "crates/server" }
+artificer-image = { path = "crates/image" }
 
 # Shared external deps (minimal, license-friendly)
 thiserror = "2"

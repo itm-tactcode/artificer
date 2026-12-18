@@ -11,6 +11,9 @@ artificer-core = { workspace = true }
 gguf = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+gguf = { workspace = true, features = ["synth"] }
+
 [features]
 default = []
 cuda = ["artificer-core/cuda"]

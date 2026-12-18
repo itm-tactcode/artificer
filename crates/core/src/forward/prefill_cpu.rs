@@ -43,6 +43,7 @@ use crate::quant::{dequantize, matmul_rows, parallel_items};
 use crate::ssm::{add_inplace_fast, mamba2_mix_host_rows, SsmCache};
 
 use super::prefill::{PrefillCancel, PrefillStatus};
+use super::splice::{SpanLayout, SpliceRow};
 use super::weights::{load_f32_vec, matmul_wt};
 use super::ForwardScratch;
 
@@ -136,10 +137,10 @@ impl LlamaModel {
         tokens: &[u32],
         pos0: usize,
         cache: &mut KvCache,
-        mut ssm: Option<&mut SsmCache>,
+        ssm: Option<&mut SsmCache>,
         scratch: &mut ForwardScratch,
         backend: &dyn crate::backend::Backend,
-        mut cancel: PrefillCancel<'_>,
+        cancel: PrefillCancel<'_>,
     ) -> Result<PrefillStatus> {
         let cfg = &self.config;
         if tokens.is_empty() {
@@ -151,19 +152,78 @@ impl LlamaModel {
                 cfg.n_vocab
             )));
         }
+        self.prefill_batched_rows(
+            ChunkRows::Tokens(tokens),
+            pos0,
+            cache,
+            ssm,
+            scratch,
+            backend,
+            cancel,
+        )
+    }
+
+    /// Batched CPU prefill of a spliced prompt (token rows and embedding rows; see
+    /// `splice.rs`). The caller has validated the prompt (`check_spliced_prompt`), the backend
+    /// and the cache width. Chunk edges never split a bidirectional span.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_batched_cpu_spliced(
+        &self,
+        rows: &[SpliceRow],
+        embeddings: &[f32],
+        layout: &SpanLayout,
+        pos0: usize,
+        cache: &mut KvCache,
+        ssm: Option<&mut SsmCache>,
+        scratch: &mut ForwardScratch,
+        backend: &dyn crate::backend::Backend,
+        cancel: PrefillCancel<'_>,
+    ) -> Result<PrefillStatus> {
+        if rows.is_empty() {
+            return Err(CoreError::Other("prefill: empty token list".into()));
+        }
+        self.prefill_batched_rows(
+            ChunkRows::Spliced {
+                rows,
+                embeddings,
+                layout,
+            },
+            pos0,
+            cache,
+            ssm,
+            scratch,
+            backend,
+            cancel,
+        )
+    }
+
+    /// The chunk loop shared by token prompts and spliced prompts.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_batched_rows(
+        &self,
+        src: ChunkRows<'_>,
+        pos0: usize,
+        cache: &mut KvCache,
+        mut ssm: Option<&mut SsmCache>,
+        scratch: &mut ForwardScratch,
+        backend: &dyn crate::backend::Backend,
+        mut cancel: PrefillCancel<'_>,
+    ) -> Result<PrefillStatus> {
+        let cfg = &self.config;
         if cfg.architecture.is_hybrid() && ssm.is_none() {
             return Err(CoreError::Other(
                 "hybrid model requires SsmCache in forward".into(),
             ));
         }
+        let n = src.len();
         let dims = ChunkDims::from_config(cfg);
-        let rows_cap = CPU_PREFILL_CHUNK.min(tokens.len());
+        let rows_cap = src.max_chunk_rows();
         let mut bs = BatchScratch::new(&dims, rows_cap);
         let n_threads = matmul_threads();
         let poll = |cancel: &mut PrefillCancel<'_>| cancel.as_mut().is_some_and(|c| c());
 
         let mut c0 = 0usize;
-        while c0 < tokens.len() {
+        while c0 < n {
             if poll(&mut cancel) {
                 // Chunk boundary: `pos0 + c0` positions are complete. `KvCache::write` only
                 // raises `len`, so set it here too, in case the cache came in longer than
@@ -174,10 +234,21 @@ impl LlamaModel {
                 }
                 return Ok(PrefillStatus::Cancelled { processed: c0 });
             }
-            let c1 = (c0 + CPU_PREFILL_CHUNK).min(tokens.len());
+            let c1 = src.chunk_end(c0);
             let rows = c1 - c0;
             let p0 = pos0 + c0;
-            self.embed_rows(&tokens[c0..c1], &mut bs, &dims)?;
+            match src {
+                ChunkRows::Tokens(tokens) => self.embed_rows(&tokens[c0..c1], &mut bs, &dims)?,
+                ChunkRows::Spliced {
+                    rows: srows,
+                    embeddings,
+                    ..
+                } => self.embed_spliced_rows(&srows[c0..c1], embeddings, &mut bs, &dims)?,
+            }
+            // Last key per row: `None` = causal (the token path); `Some` only for a chunk
+            // that holds a bidirectional span.
+            let key_end = src.key_ends(pos0, c0, c1);
+            let key_end = key_end.as_deref();
             for (li, layer) in self.layers.iter().enumerate() {
                 if li > 0 && poll(&mut cancel) {
                     // K/V of this chunk may be partly written: count whole chunks only.
@@ -197,7 +268,9 @@ impl LlamaModel {
                         self.ssm_rows(layer, li, ssm, rows, &mut bs, &dims, n_threads)?;
                     }
                     LayerType::Attention => {
-                        self.attention_rows(layer, li, p0, rows, cache, &mut bs, &dims, n_threads)?;
+                        self.attention_rows(
+                            layer, li, p0, rows, cache, &mut bs, &dims, n_threads, key_end,
+                        )?;
                     }
                     LayerType::Ffn => self.ffn_rows(layer, rows, &mut bs, &dims)?,
                     LayerType::Dense => {
@@ -206,12 +279,14 @@ impl LlamaModel {
                                 "internal: Dense layer type inside hybrid graph".into(),
                             ));
                         }
-                        self.attention_rows(layer, li, p0, rows, cache, &mut bs, &dims, n_threads)?;
+                        self.attention_rows(
+                            layer, li, p0, rows, cache, &mut bs, &dims, n_threads, key_end,
+                        )?;
                         self.ffn_rows(layer, rows, &mut bs, &dims)?;
                     }
                 }
             }
-            if c1 == tokens.len() {
+            if c1 == n {
                 // Last prompt row: final norm + LM head exactly as `forward` does.
                 let d = dims.d;
                 let r = rows - 1;
@@ -254,6 +329,38 @@ impl LlamaModel {
             dequantize(data, self.token_embd.ty, t as usize * d, d, xr)?;
             if self.config.scale_embeddings {
                 scale_inplace(xr, (d as f32).sqrt());
+            }
+        }
+        Ok(())
+    }
+
+    /// Input rows of a spliced chunk: token embeddings exactly as [`Self::embed_rows`], embedding
+    /// rows copied from the buffer as they are (no √d scale).
+    fn embed_spliced_rows(
+        &self,
+        rows: &[SpliceRow],
+        embeddings: &[f32],
+        bs: &mut BatchScratch,
+        dims: &ChunkDims,
+    ) -> Result<()> {
+        let _t = profile::time_embd();
+        let d = dims.d;
+        let data = self.tensor_bytes(&self.token_embd)?;
+        for (r, row) in rows.iter().enumerate() {
+            let xr = &mut bs.x[r * d..(r + 1) * d];
+            match *row {
+                SpliceRow::Token(t) => {
+                    dequantize(data, self.token_embd.ty, t as usize * d, d, xr)?;
+                    if self.config.scale_embeddings {
+                        scale_inplace(xr, (d as f32).sqrt());
+                    }
+                }
+                SpliceRow::Embedding(i) => {
+                    let src = embeddings.get(i * d..(i + 1) * d).ok_or_else(|| {
+                        CoreError::Other("embedding input: row out of range".into())
+                    })?;
+                    xr.copy_from_slice(src);
+                }
             }
         }
         Ok(())
@@ -303,6 +410,7 @@ impl LlamaModel {
         bs: &mut BatchScratch,
         dims: &ChunkDims,
         n_threads: usize,
+        key_end: Option<&[usize]>,
     ) -> Result<()> {
         let cfg = &self.config;
         let n_head = cfg.n_head as usize;
@@ -384,7 +492,8 @@ impl LlamaModel {
             1.0 / (head_dim as f32).sqrt()
         };
 
-        // K/V for every row of the chunk first, then causal attention per row.
+        // K/V for every row of the chunk first, then causal attention per row (a row inside a
+        // bidirectional span also reads the span rows after it, all in this chunk).
         for r in 0..rows {
             cache.write(
                 layer_idx,
@@ -426,7 +535,11 @@ impl LlamaModel {
                 for r in start..start + len {
                     // SAFETY: row `r` of `xb2` (q_dim wide, in bounds) is written by this job only.
                     let o = unsafe { out.row(r, qd, qd) };
-                    attn_row(&geo, cache_ref, r, &q[r * qd..(r + 1) * qd], o, &mut slot);
+                    let qr = &q[r * qd..(r + 1) * qd];
+                    match key_end {
+                        Some(ends) => attn_row_keys(&geo, cache_ref, r, ends[r], qr, o, &mut slot)?,
+                        None => attn_row(&geo, cache_ref, r, qr, o, &mut slot),
+                    }
                 }
                 Ok(())
             };
@@ -664,6 +777,62 @@ impl LlamaModel {
             })?;
         }
         Ok(())
+    }
+}
+
+/// Rows of one batched prefill: plain token ids (fixed `CPU_PREFILL_CHUNK` chunks, causal) or a
+/// spliced prompt (span-aware chunk edges and last-key positions).
+#[derive(Clone, Copy)]
+enum ChunkRows<'a> {
+    Tokens(&'a [u32]),
+    Spliced {
+        rows: &'a [SpliceRow],
+        embeddings: &'a [f32],
+        layout: &'a SpanLayout,
+    },
+}
+
+impl ChunkRows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            ChunkRows::Tokens(t) => t.len(),
+            ChunkRows::Spliced { rows, .. } => rows.len(),
+        }
+    }
+
+    fn chunk_end(&self, c0: usize) -> usize {
+        match self {
+            ChunkRows::Tokens(t) => (c0 + CPU_PREFILL_CHUNK).min(t.len()),
+            ChunkRows::Spliced { rows, layout, .. } => {
+                layout.chunk_end(c0, rows.len(), CPU_PREFILL_CHUNK)
+            }
+        }
+    }
+
+    /// Rows of the largest chunk (the batch scratch height).
+    fn max_chunk_rows(&self) -> usize {
+        match self {
+            ChunkRows::Tokens(t) => CPU_PREFILL_CHUNK.min(t.len()),
+            ChunkRows::Spliced { .. } => {
+                let (mut c0, mut most) = (0usize, 0usize);
+                while c0 < self.len() {
+                    let c1 = self.chunk_end(c0);
+                    most = most.max(c1 - c0);
+                    c0 = c1;
+                }
+                most
+            }
+        }
+    }
+
+    /// Absolute last key position per row of chunk `c0..c1`, when a bidirectional span is in it.
+    fn key_ends(&self, pos0: usize, c0: usize, c1: usize) -> Option<Vec<usize>> {
+        match self {
+            ChunkRows::Tokens(_) => None,
+            ChunkRows::Spliced { layout, .. } => layout
+                .touches(c0, c1)
+                .then(|| (c0..c1).map(|i| pos0 + layout.last_key(i)).collect()),
+        }
     }
 }
 
@@ -913,7 +1082,35 @@ fn attn_row(
     xb2: &mut [f32],
     w: &mut AttnWork,
 ) {
+    // last == p0 + r < att_stride == p0 + rows, so the range check cannot fail here.
+    let _ = attn_row_keys(geo, cache, r, geo.p0 + r, q, xb2, w);
+}
+
+/// [`attn_row`] reading keys up to position `last` (inclusive) instead of the row's own
+/// position: `last > p0 + r` for a row inside a bidirectional span, whose later rows are in
+/// the same chunk (so already in the cache and within `att_stride`). The window start still
+/// comes from the row's own position. `last == p0 + r` is exactly [`attn_row`].
+///
+/// `pos <= last < att_stride` holds by construction: chunk edges never split a bidirectional
+/// span, so the span's last row is in this chunk and `last <= p0 + rows - 1 < att_stride`. It is
+/// checked in release builds too, and a violation returns an error instead of reading past
+/// the written cache rows.
+fn attn_row_keys(
+    geo: &AttnGeo,
+    cache: &KvCache,
+    r: usize,
+    last: usize,
+    q: &[f32],
+    xb2: &mut [f32],
+    w: &mut AttnWork,
+) -> Result<()> {
     let pos = geo.p0 + r;
+    if last < pos || last >= geo.att_stride {
+        return Err(CoreError::Other(format!(
+            "embedding input: attention key range {pos}..={last} outside the chunk (stride {})",
+            geo.att_stride
+        )));
+    }
     let (n_head, head_dim, stride) = (geo.n_head, geo.head_dim, geo.att_stride);
     let attn_start = match geo.window {
         Some(win) => pos.saturating_sub(win - 1),
@@ -924,7 +1121,7 @@ fn attn_row(
     let kv_mul = n_head / geo.n_head_kv;
     let use_direct = cache.elem == KvElem::F32;
     let start = attn_start.min(pos);
-    let att_len = pos + 1 - start;
+    let att_len = last + 1 - start;
     if w.att.len() < n_head * stride {
         w.att.resize(n_head * stride, 0.0);
     }
@@ -933,7 +1130,7 @@ fn attn_row(
     }
     let li = geo.layer_idx;
 
-    for t in start..=pos {
+    for t in start..=last {
         let k: &[f32] = if use_direct {
             cache.k_at(li, t)
         } else {
@@ -955,7 +1152,7 @@ fn attn_row(
         }
         softmax_inplace(att);
     }
-    for t in start..=pos {
+    for t in start..=last {
         let v: &[f32] = if use_direct {
             cache.v_at(li, t)
         } else {
@@ -970,8 +1167,13 @@ fn attn_row(
             axpy_f32_fast(&mut xb2[h * head_dim..(h + 1) * head_dim], a, v_h);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[path = "prefill_cpu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prefill_cpu_span_tests.rs"]
+mod span_tests;
