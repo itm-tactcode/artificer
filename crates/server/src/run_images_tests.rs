@@ -1,4 +1,4 @@
-//! 0.2.0 Vision V6: `run --image`'s one-shot path on synthetic GGUFs (a tiny llama with
+//! 0.2.0 vision: `run --image`'s one-shot path on synthetic GGUFs (a tiny llama with
 //! the SmolVLM image tokens and a tiny Idefics3 projector, as in `vision_tests.rs`).
 
 use std::path::PathBuf;

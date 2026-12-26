@@ -1,0 +1,48 @@
+#version 450
+// RMSNorm: out[i] = x[i] * (1 / sqrt(mean(x^2) + eps)) * weight[i].
+// mode 0: plain RMSNorm. mode 1: Gemma RMSNorm, scale by (1 + weight[i]).
+// One workgroup per normalized row (rows = 1 for a full-width norm, or one per head).
+// The sum of squares is accumulated in invocation order within each chunk of 256 and the
+// chunk sums are added in order, close to the CPU reference's sequential sum.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { float ws[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+layout(push_constant) uniform Params { uint len; uint rows; uint mode; float eps; } pc;
+
+shared float partial[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.len;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.len; i += 256u) {
+        float v = xs[base + i];
+        ss += v * v;
+    }
+    partial[tid] = ss;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint t = 0u; t < 256u; ++t) {
+            total += partial[t];
+        }
+        partial[0] = inversesqrt(total / float(pc.len) + pc.eps);
+    }
+    barrier();
+    float scale = partial[0];
+    for (uint i = tid; i < pc.len; i += 256u) {
+        float w = ws[i];
+        if (pc.mode == 1u) {
+            w = 1.0 + w;
+        }
+        outs[base + i] = xs[base + i] * scale * w;
+    }
+}

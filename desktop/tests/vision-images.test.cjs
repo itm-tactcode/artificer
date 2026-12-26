@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.2.0 Vision V6: images.js state helpers (attach, paste, drop, per-image errors, "Reading
+// 0.2.0 vision: images.js state helpers (attach, paste, drop, per-image errors, "Reading
 // image...", the text-only history with "[image not stored]").
 const test = require("node:test");
 const assert = require("node:assert/strict");

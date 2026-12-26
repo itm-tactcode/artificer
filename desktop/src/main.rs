@@ -71,7 +71,7 @@ fn chat_stream(
     )
 }
 
-/// 0.2.0 vision (V6): `chat_stream` with images on the new user turn. `images` are base64
+/// 0.2.0 vision: `chat_stream` with images on the new user turn. `images` are base64
 /// `data:image/png` or `data:image/jpeg` URLs (at most 4, 8 MiB each), checked before any request;
 /// `messages` stay text only (earlier image turns hold "[image not stored]"). Stop is
 /// `stop_stream`, as for any stream.
@@ -92,14 +92,14 @@ fn chat_stream_images(
     )
 }
 
-/// 0.2.0 vision (V6): native picker for PNG or JPEG images. Each is its file name plus a data URL
+/// 0.2.0 vision: native picker for PNG or JPEG images. Each is its file name plus a data URL
 /// or a one-line error; never a path. Cancel is `[]`; no picker is `Err("picker-unavailable")`.
 #[tauri::command(async)]
 fn pick_images(app: tauri::AppHandle) -> Result<Vec<vision::PickedImage>, String> {
     client_bridge::pick_images(&app)
 }
 
-/// 0.2.0 vision (V6): choose the image projector (an mmproj `.gguf`) with the native picker.
+/// 0.2.0 vision: choose the image projector (an mmproj `.gguf`) with the native picker.
 /// Returns its file name (never the path), or `None` on Cancel. Only this file is used: nothing
 /// next to the model is looked for. It applies when the built-in runtime next starts.
 #[tauri::command(async)]
@@ -118,7 +118,7 @@ fn pick_mmproj(app: tauri::AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-/// 0.2.0 vision (V6): stop using the image projector (from the next built-in start).
+/// 0.2.0 vision: stop using the image projector (from the next built-in start).
 #[tauri::command]
 fn clear_mmproj() -> Result<(), String> {
     if server::app().is_reused() {
@@ -128,7 +128,7 @@ fn clear_mmproj() -> Result<(), String> {
     Ok(())
 }
 
-/// 0.2.0 vision (V6): stop the built-in runtime so the next load starts it with the chosen
+/// 0.2.0 vision: stop the built-in runtime so the next load starts it with the chosen
 /// projector. Refused for a runtime started outside the app.
 #[tauri::command(async)]
 fn vision_release_runtime() -> Result<(), String> {

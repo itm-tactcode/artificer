@@ -6,8 +6,8 @@ license.workspace = true
 repository.workspace = true
 description = "Artificer image intake for vision models: PNG/JPEG magic sniffing, header-first limits, decode to RGB8"
 
-# Untrusted-input parser for the 0.2.0 vision work (V2). Not linked into a shipped binary yet: the HTTP/API wiring
-# (V5) adds this crate to the server, and THIRD-PARTY-NOTICES picks up its dependencies then.
+# Untrusted-input parser for the 0.2.0 vision work. Not linked into a shipped binary yet: the HTTP/API wiring
+# The chat API image input adds this crate to the server, and THIRD-PARTY-NOTICES picks up its dependencies then.
 [dependencies]
 thiserror = { workspace = true }
 # PNG: image-rs `png` (MIT OR Apache-2.0), pure Rust. Same version the desktop app already locks (via tauri), so it

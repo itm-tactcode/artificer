@@ -12,7 +12,8 @@
 Artificer is a local LLM inference engine written in Rust. It loads **GGUF** models, runs them on the
 **CPU** (AVX2 / AVX-512 kernels chosen at run time) or, optionally, on an **NVIDIA GPU via CUDA**, and serves
 them through an **OpenAI-compatible HTTP API** and **MCP**. It is one binary (`artificer`). It needs no Python
-or background services, and it does not download models: bring your own GGUF.
+or background services. You can bring your own GGUF, or download one from Hugging Face with the
+opt-in `artificer pull` command. `run`, `serve` and `mcp` never use the network to fetch models.
 
 Repository: <https://github.com/itm-tactcode/artificer>
 
@@ -37,7 +38,16 @@ Repository: <https://github.com/itm-tactcode/artificer>
   size is under the cap.
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.2.0
+## New in 0.2.1
+
+0.2.1 adds opt-in model downloads, live output in `artificer run`, and an experimental Vulkan compute backend that is off by default.
+
+- **Model downloads from Hugging Face (opt-in).** `artificer pull <org>/<repo> <file.gguf>` (or `artificer pull <org>/<repo>:<file.gguf>`) downloads a GGUF file into a local model store, and `--mmproj` also downloads a companion vision projector from the same repository. Each file is checked against the repository's SHA-256 before it is moved into the store, and an interrupted download resumes where it stopped. `artificer ls` lists the pulled models with their size and digest, and `artificer rm <ref>` removes one. `artificer run` and `artificer serve` accept a pulled reference such as `<org>/<repo>:<file.gguf>` in place of a file path, and so does `--mmproj`. Downloads are the only network access, and they happen only when you run `artificer pull`. `run`, `serve` and `mcp` stay fully offline. See [Downloading models](#downloading-models).
+- **Live output in `artificer run`.** `artificer run` now writes the reply to stdout as it is generated, for text and image runs alike, instead of printing it all when generation ends. When output is piped, the bytes are the same as before, followed by the same single trailing newline. The timing summary still goes to stderr after generation. If the program reading stdout closes the pipe early (for example `artificer run ... | head`), `artificer run` stops writing and exits with code 0.
+- **Experimental Vulkan compute backend (Phase 1).** Builds with `--features vulkan` (off by default) can run on a Vulkan 1.3 compute device, written directly against Vulkan (`ash`, GLSL 450 shaders compiled to SPIR-V), without wgpu. `--backend vulkan` fails with a clear error when Vulkan is not available, and `--backend auto` falls back to the CPU. Phase 1 checks correctness and conformance, not speed. The release downloads do not include it. See [Experimental Vulkan compute backend (Phase 1)](#experimental-vulkan-compute-backend-phase-1).
+- **Release packaging.** Every release archive now includes `SECURITY.md`, the macOS desktop zip unpacks into a single top-level folder, and the macOS minimum version is 11.0 everywhere it is declared.
+
+### 0.2.0
 
 0.2.0 adds **image input** for vision models on the CPU. Start `artificer serve` with `--mmproj PATH` (the model's vision projector GGUF) and `POST /v1/chat/completions` accepts a message `content` array of `text` and `image_url` parts, where each image is a base64 `data:` URL of a PNG or JPEG. `artificer run --image PATH` (repeatable, up to 4 by default) asks about images together with an explicit `--mmproj PATH`. The desktop app can attach, paste or drag and drop images, and lets you pick the projector; its chat history keeps text only, with an "image not stored" placeholder for each image. Image input needs the CPU backend, and Gemma 3 projectors are not supported yet. The `smollm` byte-level BPE pre-tokenizer is implemented, so models that name it, such as SmolVLM-256M-Instruct, now load; before, they failed with `unsupported tokenizer pre-tokenizer ...`. See [Image input (vision models)](#image-input-vision-models).
 
@@ -75,6 +85,27 @@ errors. A non-loopback `--host` no longer starts without a key unless you pass `
 Please report bugs and problems in the repository's GitHub issues:
 <https://github.com/itm-tactcode/artificer/issues>. Include the OS, the CPU, the asset you downloaded, the model's
 architecture and the exact error text.
+
+## Downloading models
+
+`artificer pull` downloads GGUF files from Hugging Face into a local model store. It is the only command that uses the network.
+
+```bash
+artificer pull <org>/<repo> <file.gguf>
+artificer pull <org>/<repo>:<file.gguf>
+artificer pull <org>/<repo> <file.gguf> --mmproj <projector.gguf>
+artificer ls
+artificer run <org>/<repo>:<file.gguf> -p "Hello"
+artificer rm <org>/<repo>:<file.gguf>
+```
+
+- **Options.** `--revision REV` picks a branch, tag or commit (default `main`). `--sha256 HEX` pins the expected SHA-256 of the model file and must agree with the repository. `--mmproj FILE` downloads a companion vision projector from the same repository; it takes `<file.gguf>` or `<org>/<repo>:<file.gguf>`.
+- **Verification.** The expected SHA-256 comes from the repository metadata. The download goes to a `.part` file, is hashed when complete, and is moved into the store only when the digest matches. On a mismatch the partial file is deleted and nothing is kept. An interrupted download resumes with an HTTP Range request when the server supports it.
+- **Transport.** Downloads use HTTPS only. Redirects are followed by hand with a limit, a redirect from HTTPS to HTTP is refused, and hosts that are or resolve to private or otherwise non-public addresses are refused. If `HF_TOKEN` is set, it is sent as a bearer token to the original host only, for repositories that need it.
+- **Store location.** `ARTIFICER_MODELS_DIR` when set and not empty; otherwise `$XDG_CACHE_HOME/artificer/models` (or `$HOME/.cache/artificer/models`), and `%LOCALAPPDATA%\artificer\models` on Windows. Files are stored as `<store>/<org>/<repo>/<file>`, with a `manifest.json` that lists them. Names are checked so that nothing is written outside the store.
+- **Listing and removing.** `artificer ls` prints each pulled model's reference, size, the first 12 digits of its SHA-256, and its projector if it has one. `artificer rm <ref>` takes the full `<org>/<repo>:<file.gguf>` reference, or a file name or `<org>/<repo>` that matches exactly one entry, and removes the model, its partial download, and its projector when no other entry uses it.
+- **Using pulled models.** `artificer run <MODEL>`, `artificer serve <MODEL>` and `--mmproj` use an existing file path as before. When the argument is not an existing path, the store is searched for a matching reference. `artificer mcp`, `bench`, `perplexity` and `inspect` take a file path.
+- **Offline builds.** Downloads are compiled in by the default `pull` feature. A CLI built with `--no-default-features` has no download code; `artificer pull` then explains that download support is not compiled in, while `ls`, `rm` and pulled references still work.
 
 ## Image input (vision models)
 
@@ -251,6 +282,23 @@ machine). On Windows the libraries are opened with `LoadLibraryExW` and never fr
   containing `..`, is ignored);
 - the NVIDIA driver (`nvcuda.dll`) is loaded from System32 only, never from the application folder or `CUDA_PATH`.
 
+### Experimental Vulkan compute backend (Phase 1)
+
+An optional, experimental Vulkan compute backend is available in builds with `--features vulkan` (off by default). It is written directly against Vulkan 1.3 compute (`ash`, GLSL 450 shaders compiled to SPIR-V ahead of time); it does not use wgpu. Default CPU builds, CUDA builds and the release downloads do not include it and do not need a Vulkan loader.
+
+```bash
+cargo build --release --locked -p artificer-cli --features vulkan
+artificer run model.gguf --backend vulkan -p "Hello"
+artificer run model.gguf --backend auto -p "Hello"
+```
+
+- `--backend vulkan` fails with a clear error when this binary was built without `--features vulkan`, when the Vulkan loader is missing, or when no Vulkan 1.3 device with a compute queue is found. The loader is opened at run time, so a missing `libvulkan` is an error message, not a startup crash.
+- `--backend auto` uses Vulkan when it is compiled in and a suitable device exists, and otherwise runs on the CPU.
+- At start the backend logs the device name, Vulkan version, subgroup size and whether `VK_KHR_cooperative_matrix` is available.
+- Phase 1 runs F32 matrix-vector and matrix-matrix products, `Q8_0`, `Q4_K` and `Q6_K` matrix-vector products, RMSNorm, SiLU, gated SiLU and RoPE (NORM with optional frequency factors, and NEOX) on the device. Each operation copies its inputs to the device and its result back, so Phase 1 is for correctness and conformance, not speed. Other tensor types, attention, and MoE experts run on the CPU. Image input still needs the CPU backend.
+- Numerics: the Vulkan quantized kernels multiply the dequantized weights by the f32 activations, while the CPU quantized kernels first quantize the activations to 8 bits, so quantized results differ from the CPU at about the level of that activation quantization. F32 results match the CPU closely.
+- A later phase plans full device-resident graph execution, the remaining quant kernels, and `VK_KHR_cooperative_matrix` batched prefill.
+
 Building from source needs Rust and the committed `Cargo.lock`. The toolchain is pinned to Rust 1.100.0 via `rust-toolchain.toml` (CI uses the same version); no MSRV is declared.
 
 ## Install a release binary
@@ -313,8 +361,8 @@ What each OS needs at run time:
 - **Windows x86_64:** a zip with `artificer-desktop.exe` (plus README, licenses, notices). It needs the Microsoft Edge
   WebView2 Runtime, which is preinstalled on Windows 11 and current Windows 10; otherwise install the WebView2 Runtime
   from Microsoft. CPU only.
-- **macOS aarch64:** a zip with the unsigned `Artificer.app` (plus README, licenses and notices); unzip it, move it to
-  Applications and follow the Gatekeeper step above. CPU only.
+- **macOS aarch64:** a zip with one top-level folder holding the unsigned `Artificer.app` (plus README, licenses and notices); unzip it, move `Artificer.app` to
+  Applications and follow the Gatekeeper step above. CPU only; needs macOS 11 or later.
 
 From a source checkout, `scripts/install.sh` builds the CLI and the desktop app and installs both (Linux; see
 [Build](#build)).
@@ -346,16 +394,19 @@ The binary is `target/release/artificer`. Local install (Linux): `scripts/instal
 
 ```text
 artificer inspect    <MODEL> [--metadata] [--tensors]       GGUF header, metadata, tensor inventory
-artificer run        <MODEL> -p <PROMPT> [options] [--mmproj P --image PATH ...]   one-shot generation (chat template applied; --raw skips it; --image asks about PNG/JPEG images)
+artificer run        <MODEL> -p <PROMPT> [options] [--mmproj P --image PATH ...]   one-shot generation, printed as it is generated (chat template applied; --raw skips it; --image asks about PNG/JPEG images)
 artificer bench      <MODEL> [-p PROMPT] [--runs N] [--warmup N]   prefill / decode tok/s and peak RSS
 artificer serve      <MODEL> [--host H] [--port P] [--model-id ID] [--cpu-fallback] [--api-key KEY] [--overflow compress|drop|error]   OpenAI-compatible HTTP + MCP at POST /mcp
 artificer mcp        <MODEL> [--model-id ID] [--overflow compress|drop|error]   MCP over stdio (JSON-RPC, newline-delimited; logs on stderr)
 artificer perplexity <MODEL> -f <FILE> [-c N] [--chunks N] [-t N]   perplexity, llama-perplexity method
+artificer pull       <ORG/REPO[:FILE]> [FILE] [--mmproj FILE] [--revision REV] [--sha256 HEX]   download a GGUF (and optional projector) from Hugging Face
+artificer ls                                               list pulled models in the local model store
+artificer rm         <REF>                                 remove a pulled model from the local model store
 ```
 
 Shared options (see `artificer <command> --help`):
 
-- `--backend cpu|cuda` (default `cpu`; overrides `ARTIFICER_BACKEND`)
+- `--backend cpu|cuda|vulkan|auto` (default `cpu`; overrides `ARTIFICER_BACKEND`). `vulkan` and `auto` are for the experimental Vulkan compute backend, which needs a build with `--features vulkan`; see [Experimental Vulkan compute backend (Phase 1)](#experimental-vulkan-compute-backend-phase-1)
 - `--ctx N`: default 8192, shrunk automatically to fit RAM unless `--no-auto-ctx` (not on `perplexity`, where
   `-c/--ctx` is the chunk length, default 512)
 - `--kv-f16`: half-size KV cache
@@ -466,8 +517,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 ## Demo
 
 The examples use `path/to/your-model.gguf`: any GGUF you already have whose architecture is listed under
-[Architecture support](#architecture-support) (a small ~1B Q4 model keeps it fast on the CPU). Artificer does not
-download models; GGUF files are available from Hugging Face and other sources.
+[Architecture support](#architecture-support) (a small ~1B Q4 model keeps it fast on the CPU). You can use a GGUF you already
+have, or download one from Hugging Face with `artificer pull` (see [Downloading models](#downloading-models)).
 
 ```bash
 B=target/release/artificer

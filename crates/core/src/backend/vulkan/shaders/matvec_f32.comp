@@ -1,0 +1,23 @@
+#version 450
+// F32 matrix-vector product: out[j] = sum_i W[j * k + i] * x[i].
+// One invocation per output row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float outs[]; };
+
+layout(push_constant) uniform Params { uint k; uint n; } pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) {
+        return;
+    }
+    uint base = row * pc.k;
+    float acc = 0.0;
+    for (uint i = 0u; i < pc.k; ++i) {
+        acc += uintBitsToFloat(weights[base + i]) * xs[i];
+    }
+    outs[row] = acc;
+}

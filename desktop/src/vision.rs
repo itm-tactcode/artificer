@@ -1,4 +1,4 @@
-//! 0.2.0 vision (V6): the image projector the user chose for the built-in runtime, and the
+//! 0.2.0 vision: the image projector the user chose for the built-in runtime, and the
 //! checks for the images the window sends.
 //!
 //! - The projector (an mmproj `.gguf`) is only ever the file the user picked with Projector:

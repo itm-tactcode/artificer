@@ -1,4 +1,4 @@
-//! Unit tests for the V3 vision encoder on synthetic mmproj files: geometry and token counts,
+//! Unit tests for the vision encoder on synthetic mmproj files: geometry and token counts,
 //! determinism, f32 / F16 / Q8_0 weight parity, Stop, the activation budget, preprocessing and
 //! the tile cap, and the unsupported Gemma 3 projector.
 

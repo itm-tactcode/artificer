@@ -5,7 +5,7 @@
 #   bin/artificer-desktop
 #   share/applications/io.tactcode.artificer.desktop
 #   share/icons/hicolor/<n>x<n>/apps/artificer.png   n = 16 32 48 64 128 256 512
-#   README.md, LICENSE-APACHE, LICENSE-MIT, THIRD-PARTY-NOTICES.md
+#   README.md, SECURITY.md, LICENSE-APACHE, LICENSE-MIT, THIRD-PARTY-NOTICES.md
 # Usage: scripts/linux-desktop-tarball.sh <path/to/artificer-desktop> <out-dir>
 # Writes <out-dir>/artificer-<version>-linux-x86_64-desktop.tar.gz. Entries are sorted, owned by 0:0 and dated
 # SOURCE_DATE_EPOCH (default: the HEAD commit time), and gzip stores no name or time.
@@ -27,7 +27,7 @@ for n in 16 32 48 64 128 256 512; do
   mkdir -p "$STAGE/share/icons/hicolor/${n}x${n}/apps"
   install -m 0644 "$ROOT/desktop/icons/src/artificer-$n.png" "$STAGE/share/icons/hicolor/${n}x${n}/apps/artificer.png"
 done
-install -m 0644 "$ROOT/README.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" "$ROOT/THIRD-PARTY-NOTICES.md" "$STAGE/"
+install -m 0644 "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" "$ROOT/THIRD-PARTY-NOTICES.md" "$STAGE/"
 TGZ="$OUT/$NAME.tar.gz"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" --format=gnu \
   -C "$OUT" -cf - "$NAME" | gzip -9 -n > "$TGZ"

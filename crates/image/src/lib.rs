@@ -1,4 +1,4 @@
-//! Image intake for vision models (Artificer 0.2.0, item V2).
+//! Image intake for vision models (Artificer 0.2.0).
 //!
 //! Turns untrusted encoded bytes (from a request body, a file the user picked, ...) into an [`RgbImage`]: 8-bit RGB,
 //! row-major, no padding. Nothing here does I/O, logs, spawns threads or touches the network.

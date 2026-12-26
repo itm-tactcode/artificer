@@ -1,4 +1,4 @@
-//! Vision V4: embedding rows enter the model unscaled on Gemma-style models,
+//! Vision prompt splice: embedding rows enter the model unscaled on Gemma-style models,
 //! and the spliced-prompt refusal branches. Synthetic in-memory models only, so these run
 //! in every CI job.
 

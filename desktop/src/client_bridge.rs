@@ -596,7 +596,7 @@ pub(crate) fn stream_turn_limited(
     turn_with(&response, &extras, requested_max)
 }
 
-/// 0.2.0 vision (V6): [`chat_stream`] with `images` (base64 `data:image/` URLs, checked by
+/// 0.2.0 vision: [`chat_stream`] with `images` (base64 `data:image/` URLs, checked by
 /// [`crate::vision::check_images`]) on the new user turn. `messages` are text only: earlier
 /// image turns carry their "[image not stored]" placeholders, and the new turn may be empty (an
 /// image-only message). Stop ([`stop_stream`]) works the same, also while the server is still
@@ -1153,7 +1153,7 @@ pub(crate) fn pick_flow<F>(
     }
 }
 
-/// 0.2.0 vision (V6): the native picker for up to [`crate::vision::max_images`] PNG or JPEG
+/// 0.2.0 vision: the native picker for up to [`crate::vision::max_images`] PNG or JPEG
 /// files. Each comes back as its file name with a data URL or a one-line error; no path
 /// reaches the window. Cancel is an empty list; no picker is `Err("picker-unavailable")`.
 pub fn pick_images<R: tauri::Runtime>(
@@ -2534,7 +2534,7 @@ mod tests {
     }
 }
 
-/// 0.2.0 vision (V6): the image send path's history rule and wire body.
+/// 0.2.0 vision: the image send path's history rule and wire body.
 #[cfg(test)]
 mod vision_tests {
     use super::*;

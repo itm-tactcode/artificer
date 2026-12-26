@@ -7,7 +7,9 @@ use artificer_core::{
 };
 use thiserror::Error;
 
-pub use artificer_core::{cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind};
+pub use artificer_core::{
+    cuda_feature_enabled, resolve_backend_kind, vulkan_feature_enabled, Backend, BackendKind,
+};
 pub use artificer_core::{
     placeholder_tokens, prompt_positions, EmbeddingSpan, PromptItem, SpanAttention,
     IMAGE_PLACEHOLDER_ID, MAX_BIDIRECTIONAL_SPAN,
@@ -1249,6 +1251,17 @@ fn backend_device_name(b: &dyn Backend) -> Option<String> {
             let n = c.device_name().trim();
             return Some(if n.is_empty() {
                 "CUDA device".to_owned()
+            } else {
+                n.to_owned()
+            });
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        if let Some(v) = b.as_vulkan() {
+            let n = v.device_name().trim();
+            return Some(if n.is_empty() {
+                "Vulkan device".to_owned()
             } else {
                 n.to_owned()
             });

@@ -19,7 +19,7 @@ mod mcp;
 mod metrics;
 mod prompt;
 mod routes;
-/// 0.2.0 V6: one-shot generation with images for `artificer run --image`.
+/// 0.2.0: one-shot generation with images for `artificer run --image`.
 mod run_images;
 mod security;
 #[cfg(test)]

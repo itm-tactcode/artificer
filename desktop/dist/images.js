@@ -1,4 +1,4 @@
-/* Artificer window: image attachments (0.2.0 vision, V6).
+/* Artificer window: image attachments (0.2.0 vision).
    Pure state helpers (exported for desktop/tests/ under node --test) plus mount(), which adds the
    attach button, the thumbnail strip, paste and drag-drop to the composer and the Projector
    control to the weights row. Loaded by index.html after app-state.js and before app.js

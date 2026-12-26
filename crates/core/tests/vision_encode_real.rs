@@ -1,4 +1,4 @@
-//! The V3 vision encoder on the published SmolVLM-256M-Instruct mmproj (ggml-org GGUF repo).
+//! The vision encoder on the published SmolVLM-256M-Instruct mmproj (ggml-org GGUF repo).
 //! Ignored by default (about ten seconds of CPU); run with `--ignored` and
 //! `$ARTIFICER_TEST_MODELS` holding `mmproj-SmolVLM-256M-Instruct-Q8_0.gguf`. Skips cleanly
 //! when the file is absent.

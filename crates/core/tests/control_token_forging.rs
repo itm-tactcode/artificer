@@ -663,7 +663,7 @@ fn benign_corpus_tokenization_unchanged() {
     }
 }
 
-// ── 0.2.0 vision (V5): image placeholders stay plain text in messages ──────────────────
+// ── 0.2.0 vision: image placeholders stay plain text in messages ──────────────────
 
 /// Image placeholder and wrapper tokens of the vision models we know (SmolVLM / Idefics3,
 /// Gemma 3, Qwen2-VL, LLaVA). Typed by a user, each must tokenize as plain pieces; only the

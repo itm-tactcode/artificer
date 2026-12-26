@@ -1,4 +1,4 @@
-//! Pluggable compute backends (CPU default; optional CUDA).
+//! Pluggable compute backends (CPU default; optional CUDA; optional experimental Vulkan).
 //!
 //! Trait + [`CpuBackend`] + selection seam + device GEMV/GEMM in `cuda`
 //! (feature `cuda`, cuBLAS via `dlopen`). Device attention lives in `cuda_attention`.
@@ -29,6 +29,9 @@ pub mod cuda_quant;
 #[cfg(all(feature = "cuda", target_os = "windows"))]
 mod cuda_win;
 
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
+
 /// Test-only: a GGUF for the model-backed unit tests at `$ARTIFICER_TEST_MODELS/<file>`. Prints a
 /// skip message and returns `None` when the variable is unset/empty or the file is absent.
 #[cfg(test)]
@@ -53,6 +56,11 @@ pub enum BackendKind {
     #[default]
     Cpu,
     Cuda,
+    /// Experimental Vulkan compute backend (Phase 1); needs the vulkan Cargo feature.
+    Vulkan,
+    /// Pick the Vulkan backend when it is compiled in and a Vulkan 1.3 compute device is
+    /// present, otherwise the CPU.
+    Auto,
 }
 
 impl BackendKind {
@@ -61,8 +69,10 @@ impl BackendKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "cpu" => Ok(Self::Cpu),
             "cuda" | "gpu" => Ok(Self::Cuda),
+            "vulkan" => Ok(Self::Vulkan),
+            "auto" => Ok(Self::Auto),
             other => Err(CoreError::Backend(format!(
-                "unknown backend `{other}` (expected `cpu` or `cuda`)"
+                "unknown backend `{other}` (expected `cpu`, `cuda`, `vulkan` or `auto`)"
             ))),
         }
     }
@@ -71,6 +81,8 @@ impl BackendKind {
         match self {
             Self::Cpu => "cpu",
             Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan",
+            Self::Auto => "auto",
         }
     }
 }
@@ -100,7 +112,17 @@ pub const fn cuda_feature_enabled() -> bool {
     cfg!(feature = "cuda")
 }
 
+/// `true` when this build includes the optional `vulkan` Cargo feature.
+pub const fn vulkan_feature_enabled() -> bool {
+    cfg!(feature = "vulkan")
+}
+
 /// Compute backend: matmul (and later dequant / attention) over a device.
+///
+/// Besides [`Backend::matmul_vec`], the trait exposes the Phase 1 elementwise ops (F32
+/// matrix-matrix product, RMSNorm, SiLU, gated SiLU, RoPE). Their default implementations run
+/// the CPU reference code, so the CPU and CUDA backends behave exactly as before; the Vulkan
+/// backend overrides them with compute shaders.
 pub trait Backend: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> BackendKind;
 
@@ -146,6 +168,106 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
     /// Check the device can hold `bytes` of weights before any upload (CPU: no-op).
     fn preflight_weights(&self, _bytes: u64) -> Result<()> {
         Ok(())
+    }
+
+    /// F32 matrix-matrix product over `rows` input rows:
+    /// `out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]`. Default: one CPU matvec per row.
+    fn matmul_f32(
+        &self,
+        weight: &[u8],
+        k: usize,
+        n: usize,
+        rows: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if x.len() < rows * k || out.len() < rows * n {
+            return Err(CoreError::Shape(format!(
+                "matmul: x {} < rows*k {}, or out {} < rows*n {}",
+                x.len(),
+                rows * k,
+                out.len(),
+                rows * n
+            )));
+        }
+        for r in 0..rows {
+            self.matmul_vec(
+                weight,
+                TensorType::F32,
+                k,
+                n,
+                &x[r * k..(r + 1) * k],
+                &mut out[r * n..(r + 1) * n],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// RMSNorm of `x` with `weight` into the first `x.len()` values of `out`; `gemma` selects
+    /// the Gemma variant that scales by `(1 + weight)`.
+    fn rmsnorm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        eps: f32,
+        out: &mut [f32],
+        gemma: bool,
+    ) -> Result<()> {
+        if gemma {
+            crate::ops::rmsnorm_gemma(x, weight, eps, out);
+        } else {
+            crate::ops::rmsnorm(x, weight, eps, out);
+        }
+        Ok(())
+    }
+
+    /// SiLU / Swish in place.
+    fn silu_inplace(&self, x: &mut [f32]) -> Result<()> {
+        crate::ops::silu_inplace(x);
+        Ok(())
+    }
+
+    /// Gated SiLU in place: `gate[i] = silu(gate[i]) * up[i]`.
+    fn silu_mul_inplace(&self, gate: &mut [f32], up: &[f32]) -> Result<()> {
+        crate::ops::silu_inplace(gate);
+        crate::ops::mul_inplace(gate, &up[..gate.len()]);
+        Ok(())
+    }
+
+    /// Rotary position embedding for one token, NORM (interleaved pairs, optional frequency
+    /// factors) or NEOX (half-split pairs).
+    #[allow(clippy::too_many_arguments)]
+    fn rope(
+        &self,
+        q_or_k: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        n_rot: usize,
+        freq_factors: Option<&[f32]>,
+        neox: bool,
+    ) -> Result<()> {
+        if neox {
+            crate::ops::apply_rope_neox(q_or_k, n_heads, head_dim, pos, freq_base, n_rot);
+        } else {
+            crate::ops::apply_rope_ff(
+                q_or_k,
+                n_heads,
+                head_dim,
+                pos,
+                freq_base,
+                n_rot,
+                freq_factors,
+            );
+        }
+        Ok(())
+    }
+
+    /// Downcast to [`vulkan::VulkanBackend`] when this is the Vulkan backend.
+    #[cfg(feature = "vulkan")]
+    fn as_vulkan(&self) -> Option<&vulkan::VulkanBackend> {
+        None
     }
 
     /// Downcast to [`cuda::CudaBackend`] when this is the CUDA backend.
@@ -194,7 +316,28 @@ impl Backend for CpuBackend {
     }
 }
 
+fn create_vulkan_backend() -> Result<Box<dyn Backend>> {
+    if !vulkan_feature_enabled() {
+        return Err(CoreError::Backend(
+            "Vulkan backend requested but this binary was built without the `vulkan` feature; \
+             rebuild with `cargo build -p artificer-cli --features vulkan` or use `--backend cpu`"
+                .into(),
+        ));
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        let b = vulkan::VulkanBackend::try_new()?;
+        Ok(Box::new(b))
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        unreachable!("vulkan_feature_enabled gated above");
+    }
+}
+
 /// Build a backend for `kind`. CUDA requires `--features cuda` and a working device/cuBLAS.
+/// Vulkan requires `--features vulkan` and a Vulkan 1.3 compute device; `Auto` uses Vulkan when
+/// both are available and otherwise returns the CPU backend.
 pub fn create_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
     match kind {
         BackendKind::Cpu => {
@@ -220,6 +363,15 @@ pub fn create_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
             {
                 unreachable!("cuda_feature_enabled gated above");
             }
+        }
+        BackendKind::Vulkan => create_vulkan_backend(),
+        BackendKind::Auto => {
+            if vulkan_feature_enabled() {
+                if let Ok(b) = create_vulkan_backend() {
+                    return Ok(b);
+                }
+            }
+            create_backend(BackendKind::Cpu)
         }
     }
 }

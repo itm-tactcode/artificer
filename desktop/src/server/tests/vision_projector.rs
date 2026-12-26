@@ -1,4 +1,4 @@
-//! 0.2.0 vision (V6): unit tests for projector wiring in `ServerConfig::mmproj_path`
+//! 0.2.0 vision: unit tests for projector wiring in `ServerConfig::mmproj_path`
 //! and `Runtime::release_for_projector` (reused refusal, built-in stop, stuck-thread error).
 
 use super::*;

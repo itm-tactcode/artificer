@@ -1094,7 +1094,7 @@ impl Runtime {
         }
     }
 
-    /// 0.2.0 vision (V6): stop the built-in server so the next load starts it again with the
+    /// 0.2.0 vision: stop the built-in server so the next load starts it again with the
     /// projector the user chose (or without one they cleared). A reused server (started outside
     /// the app) is never stopped: it keeps its own `--mmproj`, and this returns an error that
     /// says so.
@@ -1818,5 +1818,5 @@ mod tests {
     mod key_drop_and_rehandshake;
     mod watchdog_slow_peer;
     mod client_snapshot_lock;
-    mod v6_projector;
+    mod vision_projector;
 }

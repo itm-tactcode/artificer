@@ -1,0 +1,48 @@
+#version 450
+// Q6_K matrix-vector product. Super-block of 256 weights = 210 bytes:
+// 128 bytes lower 4 bits (ql), 64 bytes upper 2 bits (qh), 16 int8 scales, f16 d at byte 208.
+// value = d * scale * (q6 - 32).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; } pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) {
+        return;
+    }
+    uint blocks = pc.k / 256u;
+    uint row_base = row * blocks * 210u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 210u;
+        float d = load_f16(bb + 208u);
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            uint ql = bb + half_idx * 64u;
+            uint qh = bb + 128u + half_idx * 32u;
+            uint sc = bb + 192u + half_idx * 8u;
+            uint y = b * 256u + half_idx * 128u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l / 16u;
+                uint h = load_u8(qh + l);
+                int q1 = int((load_u8(ql + l) & 0xfu) | (((h >> 0u) & 3u) << 4u)) - 32;
+                int q2 = int((load_u8(ql + l + 32u) & 0xfu) | (((h >> 2u) & 3u) << 4u)) - 32;
+                int q3 = int((load_u8(ql + l) >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
+                int q4 = int((load_u8(ql + l + 32u) >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+                acc += d * float(load_i8(sc + is)) * float(q1) * xs[y + l];
+                acc += d * float(load_i8(sc + is + 2u)) * float(q2) * xs[y + l + 32u];
+                acc += d * float(load_i8(sc + is + 4u)) * float(q3) * xs[y + l + 64u];
+                acc += d * float(load_i8(sc + is + 6u)) * float(q4) * xs[y + l + 96u];
+            }
+        }
+    }
+    outs[row] = acc;
+}

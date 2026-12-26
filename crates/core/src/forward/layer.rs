@@ -5,12 +5,12 @@ use crate::error::{CoreError, Result};
 use crate::kv::KvCache;
 use crate::model::{LayerWeights, LlamaModel};
 use crate::ops::{
-    add_inplace, apply_rope_ff, apply_rope_neox, gelu_inplace, mul_inplace, qk_rmsnorm_inplace,
-    relu_sqr_inplace, scale_inplace, silu_inplace, softcap_inplace, softmax_inplace,
+    add_inplace, gelu_inplace, mul_inplace, qk_rmsnorm_inplace, relu_sqr_inplace, scale_inplace,
+    silu_inplace, softcap_inplace, softmax_inplace,
 };
 
 use super::scratch::ForwardScratch;
-use super::weights::{add_bias, apply_norm, load_f32_vec, matmul_wt};
+use super::weights::{add_bias, apply_norm, load_f32_vec, matmul_wt, vulkan_rmsnorm};
 use crate::profile;
 use crate::quant::simd::{axpy_f32_fast, dot_f32_fast};
 
@@ -63,6 +63,15 @@ pub(super) fn attention_block(
         &mut scratch.norm_b,
     )?;
 
+    vulkan_rmsnorm(
+        cfg,
+        &layer.attn_norm,
+        &scratch.x,
+        &mut scratch.xb,
+        &scratch.norm_w,
+        backend,
+    )?;
+
     matmul_wt(model, attn_q, &scratch.xb, &mut scratch.q, backend)?;
     matmul_wt(model, attn_k, &scratch.xb, &mut scratch.k, backend)?;
     matmul_wt(model, attn_v, &scratch.xb, &mut scratch.v, backend)?;
@@ -91,15 +100,33 @@ pub(super) fn attention_block(
                 // Llama 3.x `rope_freqs.weight` (None for every other model: plain RoPE).
                 let ff = model.rope_freq_factors();
                 let fb = cfg.rope_freq_base;
-                apply_rope_ff(&mut scratch.q, n_head, head_dim, pos, fb, n_rot, ff);
-                apply_rope_ff(&mut scratch.k, n_head_kv, head_dim, pos, fb, n_rot, ff);
+                backend.rope(&mut scratch.q, n_head, head_dim, pos, fb, n_rot, ff, false)?;
+                backend.rope(
+                    &mut scratch.k,
+                    n_head_kv,
+                    head_dim,
+                    pos,
+                    fb,
+                    n_rot,
+                    ff,
+                    false,
+                )?;
             }
             RopeType::Neox => {
                 // The loader refuses freq factors with NEOX RoPE.
                 debug_assert!(model.rope_freqs.is_none());
                 let fb = cfg.rope_freq_base;
-                apply_rope_neox(&mut scratch.q, n_head, head_dim, pos, fb, n_rot);
-                apply_rope_neox(&mut scratch.k, n_head_kv, head_dim, pos, fb, n_rot);
+                backend.rope(&mut scratch.q, n_head, head_dim, pos, fb, n_rot, None, true)?;
+                backend.rope(
+                    &mut scratch.k,
+                    n_head_kv,
+                    head_dim,
+                    pos,
+                    fb,
+                    n_rot,
+                    None,
+                    true,
+                )?;
             }
         }
     }
@@ -311,6 +338,14 @@ pub(super) fn ffn_block(
             &mut scratch.norm_w,
             &mut scratch.norm_b,
         )?;
+        vulkan_rmsnorm(
+            cfg,
+            ffn_norm,
+            &scratch.x,
+            &mut scratch.xb,
+            &scratch.norm_w,
+            backend,
+        )?;
         super::moe::moe_ffn(model, moe, moe_cfg, scratch, backend)?;
         let d = cfg.n_embd as usize;
         add_inplace(&mut scratch.x[..d], &scratch.xb[..d]);
@@ -337,6 +372,14 @@ pub(super) fn ffn_block(
             &mut scratch.norm_w,
             &mut scratch.norm_b,
         )?;
+        vulkan_rmsnorm(
+            cfg,
+            ffn_norm,
+            &scratch.x,
+            &mut scratch.xb,
+            &scratch.norm_w,
+            backend,
+        )?;
     } else {
         apply_norm(
             model,
@@ -347,6 +390,14 @@ pub(super) fn ffn_block(
             &mut scratch.xb,
             &mut scratch.norm_w,
             &mut scratch.norm_b,
+        )?;
+        vulkan_rmsnorm(
+            cfg,
+            &layer.attn_norm,
+            &scratch.x,
+            &mut scratch.xb,
+            &scratch.norm_w,
+            backend,
         )?;
     }
 
@@ -362,11 +413,24 @@ pub(super) fn ffn_block(
                 add_bias(model, b, &mut scratch.hb2)?;
             }
             match cfg.ffn_activation {
-                FfnActivation::SiluGated => silu_inplace(&mut scratch.hb),
-                FfnActivation::GeluGated => gelu_inplace(&mut scratch.hb),
-                _ => {}
+                FfnActivation::SiluGated => {
+                    if backend.kind() == crate::backend::BackendKind::Vulkan {
+                        // Gated SiLU on the device (same math as the two CPU steps below).
+                        let n_ff = scratch.hb.len().min(scratch.hb2.len());
+                        backend.silu_mul_inplace(&mut scratch.hb[..n_ff], &scratch.hb2[..n_ff])?;
+                    } else {
+                        silu_inplace(&mut scratch.hb);
+                        mul_inplace(&mut scratch.hb, &scratch.hb2);
+                    }
+                }
+                FfnActivation::GeluGated => {
+                    gelu_inplace(&mut scratch.hb);
+                    mul_inplace(&mut scratch.hb, &scratch.hb2);
+                }
+                _ => {
+                    mul_inplace(&mut scratch.hb, &scratch.hb2);
+                }
             }
-            mul_inplace(&mut scratch.hb, &scratch.hb2);
             matmul_wt(model, ffn_down, &scratch.hb, &mut scratch.xb, backend)?;
         }
         FfnActivation::ReluSqrSequential => {

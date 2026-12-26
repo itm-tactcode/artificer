@@ -1,0 +1,18 @@
+#version 450
+// Gated SiLU in place: gate[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Gate { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer Up { float up[]; };
+
+layout(push_constant) uniform Params { uint len; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.len) {
+        return;
+    }
+    float v = gate[i];
+    gate[i] = (v / (1.0 + exp(-v))) * up[i];
+}

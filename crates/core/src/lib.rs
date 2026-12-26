@@ -28,8 +28,11 @@ pub mod vision;
 pub use backend::cuda::CudaBackend;
 #[cfg(feature = "cuda")]
 pub use backend::cuda_attention::{attention_launch_count, device_multi_head_attn};
+#[cfg(feature = "vulkan")]
+pub use backend::vulkan::{VulkanBackend, VulkanDeviceInfo};
 pub use backend::{
-    create_backend, cuda_feature_enabled, resolve_backend_kind, Backend, BackendKind, CpuBackend,
+    create_backend, cuda_feature_enabled, resolve_backend_kind, vulkan_feature_enabled, Backend,
+    BackendKind, CpuBackend,
 };
 pub use chat_template::{
     render_chat, render_chat_prompt, render_chat_prompt_with, render_user_chat_prompt,

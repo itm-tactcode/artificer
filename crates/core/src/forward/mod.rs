@@ -209,6 +209,14 @@ impl LlamaModel {
             &mut scratch.norm_w,
             &mut scratch.norm_b,
         )?;
+        weights::vulkan_rmsnorm(
+            cfg,
+            &self.output_norm,
+            &scratch.x,
+            &mut scratch.xb,
+            &scratch.norm_w,
+            backend,
+        )?;
         if !compute_logits {
             return Ok(None);
         }

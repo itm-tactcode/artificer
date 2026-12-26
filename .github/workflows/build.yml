@@ -175,7 +175,7 @@ jobs:
     # tag 3.2.0, so it starts on stock Ubuntu 22.04 (kernel 5.15). CUDA is dlopen'd at runtime, so --features cuda
     # needs no CUDA toolkit; nothing runs on a GPU. The linux-cuda job above keeps the compile-tests check.
     # Archive layout (same as the RC archives): artificer-<version>-linux-x86_64/ with artificer (0755),
-    # README.md, THIRD-PARTY-NOTICES.md, LICENSE-APACHE, LICENSE-MIT (0644, from the committed blobs); entries
+    # README.md, SECURITY.md, THIRD-PARTY-NOTICES.md, LICENSE-APACHE, LICENSE-MIT (0644, from the committed blobs); entries
     # sorted, owned by 0:0 and dated the HEAD commit time; gzip stores no name or time.
     # The binary is stripped by [profile.release] strip = "symbols" (Cargo.toml); the check step confirms it.
     runs-on: ubuntu-22.04
@@ -268,7 +268,7 @@ jobs:
           epoch=$(git log -1 --format=%ct)
           rm -rf "$out"; mkdir -p "$stage"
           install -m 0755 target/release/artificer "$stage/artificer"
-          for f in README.md THIRD-PARTY-NOTICES.md LICENSE-APACHE LICENSE-MIT; do
+          for f in README.md SECURITY.md THIRD-PARTY-NOTICES.md LICENSE-APACHE LICENSE-MIT; do
             git cat-file blob "HEAD:$f" > "$stage/$f"
             chmod 0644 "$stage/$f"
             want=$(git rev-parse "HEAD:$f")
@@ -280,7 +280,7 @@ jobs:
             | gzip -n -9 > "$out/$name.tar.gz"
           tar -tzvf "$out/$name.tar.gz"
           got=$(tar -tzf "$out/$name.tar.gz" | LC_ALL=C sort | tr '\n' ' ')
-          want="$name/ $name/LICENSE-APACHE $name/LICENSE-MIT $name/README.md $name/THIRD-PARTY-NOTICES.md $name/artificer "
+          want="$name/ $name/LICENSE-APACHE $name/LICENSE-MIT $name/README.md $name/SECURITY.md $name/THIRD-PARTY-NOTICES.md $name/artificer "
           [ "$got" = "$want" ] || { echo "error: archive entries: $got"; exit 1; }
           (cd "$out" && sha256sum "$name.tar.gz")
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -438,7 +438,7 @@ jobs:
           stage="target/windows-desktop/$name"
           mkdir -p "$stage"
           cp target/release/artificer-desktop.exe "$stage/"
-          for f in README.md LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md; do
+          for f in README.md SECURITY.md LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md; do
             git cat-file blob "HEAD:$f" > "$stage/$f"
             want=$(git rev-parse "HEAD:$f")
             got=$(git hash-object --no-filters "$stage/$f")
@@ -470,6 +470,9 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.100.0"
       RUSTFLAGS: "-C target-cpu=apple-m1"
+      # Minimum macOS version, matching LSMinimumSystemVersion 11.0 in desktop/macos/Info.plist (the
+      # aarch64 default is also 11.0; setting it here keeps the Mach-O minos from drifting).
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

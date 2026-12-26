@@ -1,12 +1,12 @@
 # Third-party notices
 
-> Covers every binary in the Artificer 0.2.0 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
+> Covers every binary in the Artificer 0.2.1 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
 
 ## Scope and caveats
 
 - **Artificer itself** is dual-licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Its workspace crates are not listed here.
-- **365** crates.io packages: every crate compiled for a shipped binary on any of the three targets (100 for the CLI, 345 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
-- `Cargo.lock` lists 458 crates.io packages for the whole workspace; the 93 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
+- **387** crates.io packages: every crate compiled for a shipped binary on any of the three targets (165 for the CLI, 345 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
+- `Cargo.lock` lists 507 crates.io packages for the whole workspace; the 120 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
 - **CUDA:** no NVIDIA binaries or code ship with Artificer: no NVIDIA headers, PTX/cubin, cuBLAS stubs or NVRTC builtins are linked, embedded or bundled. `libcuda`, `libcudart`, `libcublas` and NVRTC are opened at run time with `dlopen` from the user's own CUDA installation, which is under NVIDIA's own license (EULA); NVRTC compiles only Artificer's own kernel source at run time. NVIDIA and CUDA are trademarks of NVIDIA Corporation. Artificer is not affiliated with or endorsed by NVIDIA.
 - **ggml / llama.cpp:** some CPU quantization code is adapted from ggml / llama.cpp (MIT); see the section below. Separately, the developer-only `ARTIFICER_GGML_FFI` / `ARTIFICER_CPU_REPACK` path can `dlopen` ggml CPU libraries already on the machine; no ggml library is bundled and normal inference never loads them.
 - **Desktop app, system libraries:** on Linux the desktop app links the system GTK 3, WebKitGTK 4.1, libsoup 3, JavaScriptCore, GLib, cairo, pango, gdk-pixbuf and D-Bus libraries dynamically (shared libraries of the user's distribution, under their own licenses, mostly LGPL); the download bundles no shared libraries. On macOS it uses the system WebKit framework. On Windows it uses the Microsoft Edge WebView2 Runtime installed on the system, and the Microsoft WebView2 loader is statically linked into the `.exe` (see the WebView2 section below).
@@ -26,25 +26,28 @@ Resolved by rule, listed for review:
 
 | License expression | Crates |
 |---|---|
-| `MIT OR Apache-2.0` | 170 |
-| `MIT` | 103 |
-| `Apache-2.0 OR MIT` | 33 |
+| `MIT OR Apache-2.0` | 181 |
+| `MIT` | 105 |
+| `Apache-2.0 OR MIT` | 34 |
 | `Unicode-3.0` | 18 |
 | `Unlicense OR MIT` | 6 |
 | `Zlib OR Apache-2.0 OR MIT` | 6 |
 | `MPL-2.0` | 5 |
 | `Apache-2.0` | 4 |
+| `BSD-3-Clause` | 3 |
+| `Apache-2.0 OR ISC OR MIT` | 3 |
+| `ISC` | 3 |
 | `MIT OR Apache-2.0 OR Zlib` | 3 |
-| `BSD-3-Clause` | 2 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 2 |
 | `MIT OR Zlib OR Apache-2.0` | 2 |
 | `0BSD OR MIT OR Apache-2.0` | 1 |
+| `ISC AND (Apache-2.0 OR ISC)` | 1 |
+| `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` | 1 |
 | `BSD-3-Clause AND MIT` | 1 |
 | `BSD-3-Clause OR MIT` | 1 |
 | `Apache-2.0 AND MIT` | 1 |
 | `CC0-1.0 OR MIT-0 OR Apache-2.0` | 1 |
 | `Zlib` | 1 |
-| `ISC` | 1 |
 | `MIT AND BSD-3-Clause` | 1 |
 | `Apache-2.0 OR BSL-1.0` | 1 |
 | `Apache-2.0 WITH LLVM-exception` | 1 |
@@ -52,7 +55,7 @@ Resolved by rule, listed for review:
 
 ## Crates by license
 
-### `MIT OR Apache-2.0` (170)
+### `MIT OR Apache-2.0` (181)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
@@ -62,35 +65,36 @@ Resolved by rule, listed for review:
 | `anstyle-query` | 1.1.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-cli/anstyle.git |
 | `anstyle-wincon` | 3.0.11 | CLI: windows-x86_64 | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | 1.0.104 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/anyhow |
-| `base64` | 0.23.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/marshallpierce/rust-base64 |
+| `base64` | 0.23.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/marshallpierce/rust-base64 |
 | `bitflags` | 1.3.2 | desktop: linux-x86_64 | https://github.com/bitflags/bitflags |
 | `bitflags` | 2.13.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/bitflags/bitflags |
-| `block-buffer` | 0.10.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
+| `block-buffer` | 0.10.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
 | `camino` | 1.2.6 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/camino-rs/camino |
 | `cargo-platform` | 0.1.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cargo |
-| `cc` | 1.10.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
+| `cc` | 1.10.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
 | `cfg-expr` | 0.15.8 | desktop: linux-x86_64 | https://github.com/EmbarkStudios/cfg-expr |
 | `cfg-if` | 1.0.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cfg-if |
 | `clap` | 4.6.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
 | `clap_builder` | 4.6.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
 | `clap_derive` | 4.6.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
 | `clap_lex` | 1.1.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
+| `cmake` | 0.1.58 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cmake-rs |
 | `colorchoice` | 1.0.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-cli/anstyle.git |
 | `cookie` | 0.18.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/SergioBenitez/cookie-rs |
-| `core-foundation` | 0.10.1 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
-| `core-foundation-sys` | 0.8.7 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
+| `core-foundation` | 0.10.1 | CLI: macos-aarch64; desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
+| `core-foundation-sys` | 0.8.7 | CLI: macos-aarch64; desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
 | `core-graphics` | 0.25.0 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
 | `core-graphics-types` | 0.2.0 | desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
-| `cpufeatures` | 0.2.17 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
+| `cpufeatures` | 0.2.17 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
 | `crc32fast` | 1.5.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/srijs/rust-crc32fast |
 | `crossbeam-channel` | 0.5.17 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | 0.8.23 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/crossbeam-rs/crossbeam |
-| `crypto-common` | 0.1.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/traits |
+| `crypto-common` | 0.1.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/traits |
 | `deranged` | 0.5.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/deranged |
-| `digest` | 0.10.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/traits |
+| `digest` | 0.10.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/traits |
 | `dirs` | 7.0.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://codeberg.org/dirs/dirs-rs |
 | `dirs-sys` | 0.5.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dirs-dev/dirs-sys-rs |
-| `displaydoc` | 0.2.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/yaahc/displaydoc |
+| `displaydoc` | 0.2.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/yaahc/displaydoc |
 | `downcast-rs` | 1.2.1 | desktop: linux-x86_64 | https://github.com/marcianx/downcast-rs |
 | `dtoa` | 1.0.11 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/dtoa |
 | `dyn-clone` | 1.0.20 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/dyn-clone |
@@ -99,17 +103,18 @@ Resolved by rule, listed for review:
 | `errno` | 0.3.14 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64 | https://github.com/lambda-fairy/rust-errno |
 | `fdeflate` | 0.3.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/fdeflate |
 | `field-offset` | 0.3.6 | desktop: linux-x86_64 | https://github.com/Diggsey/rust-field-offset |
-| `find-msvc-tools` | 0.1.15 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
+| `find-msvc-tools` | 0.1.15 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cc-rs |
 | `flate2` | 1.1.10 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/flate2-rs |
 | `foreign-types` | 0.5.0 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `foreign-types-macros` | 0.2.4 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `foreign-types-shared` | 0.3.1 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `form_urlencoded` | 1.2.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url |
-| `futures-channel` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-channel` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-core` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-executor` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
-| `futures-io` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-io` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-macro` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-sink` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-task` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-util` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `getrandom` | 0.3.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-random/getrandom |
@@ -124,14 +129,16 @@ Resolved by rule, listed for review:
 | `httparse` | 1.10.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/httparse |
 | `httpdate` | 1.0.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/pyfisch/httpdate |
 | `ident_case` | 1.0.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/TedDriggs/ident_case |
-| `idna` | 1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
+| `idna` | 1.1.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
+| `ipnet` | 2.12.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/krisprice/ipnet |
 | `is_terminal_polyfill` | 1.70.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/polyfill-rs/is_terminal_polyfill |
 | `itoa` | 1.0.18 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/itoa |
+| `jobserver` | 0.1.36 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/jobserver-rs |
 | `json-patch` | 4.2.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/idubrov/json-patch |
 | `jsonptr` | 0.7.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/chanced/jsonptr |
 | `keyboard-types` | 0.8.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-windowing/keyboard-types |
 | `lazy_static` | 1.5.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang-nursery/lazy-static.rs |
-| `libc` | 0.2.191 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/libc |
+| `libc` | 0.2.191 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/libc |
 | `lock_api` | 0.4.14 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `log` | 0.4.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/log |
 | `markup5ever` | 0.39.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/html5ever |
@@ -140,10 +147,11 @@ Resolved by rule, listed for review:
 | `num-conv` | 0.2.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/num-conv |
 | `once_cell` | 1.21.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/matklad/once_cell |
 | `once_cell_polyfill` | 1.70.2 | CLI: windows-x86_64 | https://github.com/polyfill-rs/once_cell_polyfill |
+| `openssl-probe` | 0.2.2 | CLI: linux-x86_64 | https://github.com/rustls/openssl-probe |
 | `parking_lot` | 0.12.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | 0.9.12 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `percent-encoding` | 2.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
-| `pkg-config` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/pkg-config-rs |
+| `pkg-config` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/pkg-config-rs |
 | `png` | 0.18.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/image-png |
 | `powerfmt` | 0.2.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/powerfmt |
 | `proc-macro-crate` | 1.3.1 | desktop: linux-x86_64 | https://github.com/bkchr/proc-macro-crate |
@@ -155,9 +163,14 @@ Resolved by rule, listed for review:
 | `regex` | 1.13.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
 | `regex-automata` | 0.4.18 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
 | `regex-syntax` | 0.8.11 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
+| `reqwest` | 0.13.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/reqwest |
 | `rustc_version` | 0.4.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/djc/rustc-version-rs |
+| `rustls-pki-types` | 1.16.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/pki-types |
+| `rustls-platform-verifier` | 0.7.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls-platform-verifier |
 | `scoped-tls` | 1.0.1 | desktop: linux-x86_64 | https://github.com/alexcrichton/scoped-tls |
 | `scopeguard` | 1.2.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/bluss/scopeguard |
+| `security-framework` | 3.7.0 | CLI: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
+| `security-framework-sys` | 2.17.0 | CLI: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
 | `semver` | 1.0.28 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/semver |
 | `serde` | 1.0.229 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/serde-rs/serde |
 | `serde-untagged` | 0.1.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/serde-untagged |
@@ -175,14 +188,14 @@ Resolved by rule, listed for review:
 | `serialize-to-javascript` | 0.1.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/chippers/serialize-to-javascript |
 | `serialize-to-javascript-impl` | 0.1.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/chippers/serialize-to-javascript |
 | `servo_arc` | 0.4.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/stylo |
-| `sha2` | 0.10.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/hashes |
-| `shlex` | 2.0.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/comex/rust-shlex |
+| `sha2` | 0.10.9 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/hashes |
+| `shlex` | 2.0.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/comex/rust-shlex |
 | `signal-hook-registry` | 1.4.8 | CLI: linux-x86_64, macos-aarch64; desktop: linux-x86_64, macos-aarch64 | https://github.com/vorner/signal-hook |
 | `siphasher` | 1.0.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jedisct1/rust-siphash |
 | `smallvec` | 1.16.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-smallvec |
 | `socket2` | 0.6.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/socket2 |
 | `softbuffer` | 0.4.8 | desktop: windows-x86_64 | https://github.com/rust-windowing/softbuffer |
-| `stable_deref_trait` | 1.2.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/storyyeller/stable_deref_trait |
+| `stable_deref_trait` | 1.2.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/storyyeller/stable_deref_trait |
 | `string_cache` | 0.9.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/string-cache |
 | `string_cache_codegen` | 0.6.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/string-cache |
 | `syn` | 1.0.109 | desktop: linux-x86_64 | https://github.com/dtolnay/syn |
@@ -198,6 +211,7 @@ Resolved by rule, listed for review:
 | `time` | 0.3.55 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
 | `time-core` | 0.1.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
 | `time-macros` | 0.2.32 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
+| `tokio-rustls` | 0.26.6 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/tokio-rustls |
 | `toml` | 0.8.2 | desktop: linux-x86_64 | https://github.com/toml-rs/toml |
 | `toml` | 1.1.8+spec-1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/toml-rs/toml |
 | `toml_datetime` | 0.6.3 | desktop: linux-x86_64 | https://github.com/toml-rs/toml |
@@ -207,10 +221,10 @@ Resolved by rule, listed for review:
 | `toml_parser` | 1.1.5+spec-1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/toml-rs/toml |
 | `toml_writer` | 1.1.3+spec-1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/toml-rs/toml |
 | `typeid` | 1.0.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/typeid |
-| `typenum` | 1.20.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/paholg/typenum |
+| `typenum` | 1.20.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/paholg/typenum |
 | `unicode-segmentation` | 1.13.3 | desktop: windows-x86_64 | https://github.com/unicode-rs/unicode-segmentation |
-| `url` | 2.5.8 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url |
-| `version_check` | 0.9.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/SergioBenitez/version_check |
+| `url` | 2.5.8 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url |
+| `version_check` | 0.9.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/SergioBenitez/version_check |
 | `web-time` | 1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/daxpedda/web-time |
 | `web_atoms` | 0.2.6 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/html5ever |
 | `windows` | 0.62.2 | desktop: windows-x86_64 | https://github.com/microsoft/windows-rs |
@@ -227,7 +241,7 @@ Resolved by rule, listed for review:
 | `windows-threading` | 0.2.1 | desktop: windows-x86_64 | https://github.com/microsoft/windows-rs |
 | `windows-version` | 0.1.7 | desktop: windows-x86_64 | https://github.com/microsoft/windows-rs |
 
-### `MIT` (103)
+### `MIT` (105)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
@@ -258,7 +272,7 @@ Resolved by rule, listed for review:
 | `gdkwayland-sys` | 0.18.2 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk3-rs |
 | `gdkx11` | 0.18.2 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk3-rs |
 | `gdkx11-sys` | 0.18.2 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk3-rs |
-| `generic-array` | 0.14.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/fizyk20/generic-array.git |
+| `generic-array` | 0.14.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/fizyk20/generic-array.git |
 | `gio` | 0.18.4 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk-rs-core |
 | `gio-sys` | 0.18.1 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk-rs-core |
 | `glib` | 0.18.5 | desktop: linux-x86_64 | https://github.com/gtk-rs/gtk-rs-core |
@@ -304,7 +318,7 @@ Resolved by rule, listed for review:
 | `soup3` | 0.5.0 | desktop: linux-x86_64 | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | `soup3-sys` | 0.5.0 | desktop: linux-x86_64 | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | `strsim` | 0.11.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rapidfuzz/strsim-rs |
-| `synstructure` | 0.14.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/mystor/synstructure |
+| `synstructure` | 0.14.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/mystor/synstructure |
 | `tauri-winres` | 0.3.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/winres |
 | `tokio` | 1.54.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | 2.7.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tokio |
@@ -317,8 +331,10 @@ Resolved by rule, listed for review:
 | `tracing-core` | 0.1.36 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
 | `tracing-log` | 0.2.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
 | `tracing-subscriber` | 0.3.23 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
+| `try-lock` | 0.2.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/try-lock |
 | `urlpattern` | 0.6.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/denoland/rust-urlpattern |
 | `version-compare` | 0.2.1 | desktop: linux-x86_64 | https://gitlab.com/timvisee/version-compare |
+| `want` | 0.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/want |
 | `wayland-backend` | 0.3.17 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
 | `wayland-client` | 0.31.15 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
 | `wayland-protocols` | 0.32.13 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
@@ -335,7 +351,7 @@ Resolved by rule, listed for review:
 | `x11-dl` | 2.21.0 | desktop: linux-x86_64 | https://github.com/AltF02/x11-rs.git |
 | `zmij` | 1.0.23 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/zmij |
 
-### `Apache-2.0 OR MIT` (33)
+### `Apache-2.0 OR MIT` (34)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
@@ -349,7 +365,7 @@ Resolved by rule, listed for review:
 | `equivalent` | 1.0.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/indexmap-rs/equivalent |
 | `fastrand` | 2.5.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/smol-rs/fastrand |
 | `fnv` | 1.0.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-fnv |
-| `idna_adapter` | 1.2.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/hsivonen/idna_adapter |
+| `idna_adapter` | 1.2.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/hsivonen/idna_adapter |
 | `indexmap` | 1.9.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/bluss/indexmap |
 | `indexmap` | 2.14.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/indexmap-rs/indexmap |
 | `libdbus-sys` | 0.2.7 | desktop: linux-x86_64 | https://github.com/diwic/dbus-rs |
@@ -367,34 +383,35 @@ Resolved by rule, listed for review:
 | `tauri-runtime` | 2.12.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tauri |
 | `tauri-runtime-wry` | 2.12.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tauri |
 | `tauri-utils` | 2.10.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tauri |
-| `utf8_iter` | 1.0.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/hsivonen/utf8_iter |
+| `utf8_iter` | 1.0.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/hsivonen/utf8_iter |
 | `utf8parse` | 0.2.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/alacritty/vte |
 | `uuid` | 1.29.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/uuid-rs/uuid |
 | `window-vibrancy` | 0.8.1 | desktop: macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tauri-plugin-vibrancy |
 | `wry` | 0.57.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/wry |
+| `zeroize` | 1.9.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
 
 ### `Unicode-3.0` (18)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `icu_collections` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_locale_core` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_normalizer` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_normalizer_data` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_properties` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_properties_data` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `icu_provider` | 2.4.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `litemap` | 0.8.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `potential_utf` | 0.1.6 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `tinystr` | 0.8.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `writeable` | 0.6.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `yoke` | 0.8.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `yoke-derive` | 0.8.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `zerofrom` | 0.1.8 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `zerofrom-derive` | 0.1.8 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `zerotrie` | 0.2.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `zerovec` | 0.11.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
-| `zerovec-derive` | 0.11.7 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_collections` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_locale_core` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_normalizer` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_normalizer_data` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_properties` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_properties_data` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `icu_provider` | 2.4.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `litemap` | 0.8.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `potential_utf` | 0.1.6 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `tinystr` | 0.8.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `writeable` | 0.6.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `yoke` | 0.8.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `yoke-derive` | 0.8.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `zerofrom` | 0.1.8 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `zerofrom-derive` | 0.1.8 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `zerotrie` | 0.2.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `zerovec` | 0.11.9 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
+| `zerovec-derive` | 0.11.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/unicode-org/icu4x |
 
 ### `Unlicense OR MIT` (6)
 
@@ -437,6 +454,30 @@ Resolved by rule, listed for review:
 | `sync_wrapper` | 1.0.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Actyx/sync_wrapper |
 | `tao` | 0.37.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tao |
 
+### `BSD-3-Clause` (3)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `alloc-no-stdlib` | 3.0.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `alloc-stdlib` | 0.3.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `subtle` | 2.6.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dalek-cryptography/subtle |
+
+### `Apache-2.0 OR ISC OR MIT` (3)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `hyper-rustls` | 0.27.11 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/hyper-rustls |
+| `rustls` | 0.23.49 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls |
+| `rustls-native-certs` | 0.8.5 | CLI: linux-x86_64 | https://github.com/rustls/rustls-native-certs |
+
+### `ISC` (3)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `libloading` | 0.7.4 | desktop: linux-x86_64 | https://github.com/nagisa/rust_libloading/ |
+| `rustls-webpki` | 0.103.17 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/webpki |
+| `untrusted` | 0.9.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/briansmith/untrusted |
+
 ### `MIT OR Apache-2.0 OR Zlib` (3)
 
 | Crate | Version | Scope | Repository |
@@ -444,13 +485,6 @@ Resolved by rule, listed for review:
 | `raw-window-handle` | 0.6.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-windowing/raw-window-handle |
 | `zune-core` | 0.5.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/etemesi254/zune-image |
 | `zune-jpeg` | 0.5.15 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
-
-### `BSD-3-Clause` (2)
-
-| Crate | Version | Scope | Repository |
-|---|---|---|---|
-| `alloc-no-stdlib` | 3.0.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
-| `alloc-stdlib` | 0.3.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
 
 ### `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (2)
 
@@ -471,6 +505,18 @@ Resolved by rule, listed for review:
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
 | `adler2` | 2.0.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/oyvindln/adler2 |
+
+### `ISC AND (Apache-2.0 OR ISC)` (1)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `aws-lc-rs` | 1.20.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
+
+### `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` (1)
+
+| Crate | Version | Scope | Repository |
+|---|---|---|---|
+| `aws-lc-sys` | 0.48.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
 
 ### `BSD-3-Clause AND MIT` (1)
 
@@ -494,19 +540,13 @@ Resolved by rule, listed for review:
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `dunce` | 1.0.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://gitlab.com/kornelski/dunce |
+| `dunce` | 1.0.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://gitlab.com/kornelski/dunce |
 
 ### `Zlib` (1)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
 | `foldhash` | 0.2.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/orlp/foldhash |
-
-### `ISC` (1)
-
-| Crate | Version | Scope | Repository |
-|---|---|---|---|
-| `libloading` | 0.7.4 | desktop: linux-x86_64 | https://github.com/nagisa/rust_libloading/ |
 
 ### `MIT AND BSD-3-Clause` (1)
 
@@ -531,6 +571,17 @@ Resolved by rule, listed for review:
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
 | `unicode-ident` | 1.0.27 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/unicode-ident |
+
+## Optional Vulkan compute backend (builds with `--features vulkan` only)
+
+The experimental Vulkan compute backend (Phase 1) is compiled only with the optional `vulkan` Cargo feature, which is off by default and not enabled in the 0.2.1 release downloads. It adds these crates to a `--features vulkan` build:
+
+| Crate | Version | License | License used | Copyright / attribution | Repository |
+|---|---|---|---|---|---|
+| `ash` | 0.38.0+1.3.281 | `MIT OR Apache-2.0` | MIT (elected) | Copyright (c) 2016 ASH (MIT file); Copyright 2016 Maik Klein (Apache-2.0 file) | https://github.com/ash-rs/ash |
+| `libloading` | 0.8.9 | `ISC` | ISC | Copyright © 2015, Simonas Kazlauskas | https://github.com/nagisa/rust_libloading/ |
+
+`libloading` 0.8.9 is used by `ash` to open the Vulkan loader at run time; its ISC text is the same as the one reproduced for `libloading` 0.7.4 below. The MIT and Apache-2.0 texts are reproduced below. No Vulkan SDK code, shader compiler or Vulkan loader is bundled: the loader (`libvulkan.so.1`, `vulkan-1.dll` or `libvulkan.dylib`) and the GPU driver come from the user's system. The SPIR-V files in `crates/core/src/backend/vulkan/shaders/` are compiled from Artificer's own GLSL sources. Vulkan is a trademark of the Khronos Group.
 
 ## Code adapted from ggml / llama.cpp
 
@@ -848,6 +899,8 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `atk-sys 0.18.2` | `MIT` | MIT | Copyright (c) The gtk-rs Project Developers (authors per Cargo.toml; the crate's and the upstream license files have no copyright line)<br>(upstream LICENSE: https://github.com/gtk-rs/gtk3-rs/blob/00133512bfc8bbb8e9be59b20e93406c6a3eeb21/atk/sys/LICENSE) |
 | `atomic-waker 1.1.2` | `Apache-2.0 OR MIT` | Apache-2.0 (elected from Apache-2.0 OR MIT; no MIT copyright line) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors<br>(from the crate's LICENSE-THIRD-PARTY: code derived from futures-rs) |
 | `autocfg 1.5.1` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright (c) 2018 Josh Stone |
+| `aws-lc-rs 1.20.0` | `ISC AND (Apache-2.0 OR ISC)` | ISC AND Apache-2.0 (elected from Apache-2.0 OR ISC; all AND terms apply) | Authors (Cargo.toml): AWS-LibCrypto |
+| `aws-lc-sys 0.48.0` | `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` | ISC AND Apache-2.0 AND Apache-2.0 AND MIT AND BSD-3-Clause AND Apache-2.0 AND Apache-2.0 (elected from Apache-2.0 OR ISC; elected from Apache-2.0 OR ISC OR MIT; no MIT copyright line; elected from Apache-2.0 OR ISC OR MIT-0; all AND terms apply) | Copyright (c) AWS-LC (authors per Cargo.toml; the crate's and the upstream license files have no copyright line) |
 | `axum 0.8.9` | `MIT` | MIT | Copyright (c) 2019 axum Contributors |
 | `axum-core 0.5.6` | `MIT` | MIT | Copyright (c) 2019–2025 axum Contributors |
 | `base64 0.23.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2025 Alice Maz, Marshall Pierce |
@@ -875,6 +928,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `clap_builder 4.6.7` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `clap_derive 4.6.7` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `clap_lex 1.1.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
+| `cmake 0.1.58` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Alex Crichton |
 | `colorchoice 1.0.5` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `cookie 0.18.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017 Sergio Benitez<br>Copyright (c) 2014 Alex Crichton |
 | `core-foundation 0.10.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2012-2013 Mozilla Foundation |
@@ -932,6 +986,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `futures-executor 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
 | `futures-io 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
 | `futures-macro 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
+| `futures-sink 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
 | `futures-task 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
 | `futures-util 0.3.34` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Alex Crichton<br>Copyright (c) 2017 The Tokio Authors |
 | `gdk 0.18.2` | `MIT` | MIT | Copyrights in the gtk-rs Project project are retained by their contributors. |
@@ -965,6 +1020,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `httparse 1.10.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2015-2025 Sean McArthur |
 | `httpdate 1.0.3` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 Pyfisch |
 | `hyper 1.12.0` | `MIT` | MIT | Copyright (c) 2014-2026 Sean McArthur |
+| `hyper-rustls 0.27.11` | `Apache-2.0 OR ISC OR MIT` | MIT (elected from Apache-2.0 OR ISC OR MIT) | Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
 | `hyper-util 0.1.21` | `MIT` | MIT | Copyright (c) 2023-2025 Sean McArthur |
 | `ico 0.6.0` | `MIT` | MIT | Copyright (c) 2018 Matthew D. Steele |
 | `icu_collections 2.4.0` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
@@ -980,10 +1036,12 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `indexmap 1.9.3` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright (c) 2016--2017 |
 | `indexmap 2.14.2` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright (c) 2016--2017 |
 | `infer 0.22.0` | `MIT` | MIT | Copyright (c) 2019 Bojan |
+| `ipnet 2.12.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright 2017 Juniper Networks, Inc. |
 | `is_terminal_polyfill 1.70.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `itoa 1.0.18` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
 | `javascriptcore-rs 1.1.2` | `MIT` | MIT | Copyright (c) 2013-2021, The Gtk-rs Project Developers.<br>Copyright (c) 2021, Tauri Programme within The Commons Conservancy. |
 | `javascriptcore-rs-sys 1.1.1` | `MIT` | MIT | Copyright (c) 2013-2017, The Gtk-rs Project Developers. |
+| `jobserver 0.1.36` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Alex Crichton |
 | `json-patch 4.2.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017 Ivan Dubrov |
 | `jsonptr 0.7.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2022 Chance Dinkins |
 | `keyboard-types 0.8.3` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017 Pyfisch |
@@ -1021,6 +1079,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `objc2-web-kit 0.3.2` | `Zlib OR Apache-2.0 OR MIT` | Apache-2.0 (elected from Zlib OR Apache-2.0 OR MIT; no MIT copyright line; license text: upstream) | (upstream LICENSE.md: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md) |
 | `once_cell 1.21.4` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): Aleksey Kladov |
 | `once_cell_polyfill 1.70.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
+| `openssl-probe 0.2.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Alex Crichton |
 | `option-ext 0.2.0` | `MPL-2.0` | MPL-2.0 | Authors (Cargo.toml): Simon Ochsenreither<br>(upstream LICENSE.txt: https://github.com/soc/option-ext/blob/272f22fc9ea1ac6b08f01704af52c4ac338df4e2/LICENSE.txt) |
 | `pango 0.18.3` | `MIT` | MIT | Copyrights in the gtk-rs Project project are retained by their contributors. |
 | `pango-sys 0.18.0` | `MIT` | MIT | Copyright (c) The gtk-rs Project Developers (authors per Cargo.toml; the crate's and the upstream license files have no copyright line)<br>(upstream LICENSE: https://github.com/gtk-rs/gtk-rs-core/blob/0.18.0/pango/sys/LICENSE) |
@@ -1052,16 +1111,24 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `regex 1.13.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 The Rust Project Developers |
 | `regex-automata 0.4.18` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 The Rust Project Developers |
 | `regex-syntax 0.8.11` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 The Rust Project Developers |
+| `reqwest 0.13.5` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016-2026 Sean McArthur |
 | `rfd 0.17.2` | `MIT` | MIT | Copyright (c) 2022 Bartłomiej Maryńczak<br>Copyright (c) 2020 Bilal Elmoussaoui<br>(second MIT notice, Bilal Elmoussaoui 2020: the crate's src/backend/xdg_desktop_portal/window_identifier/LICENSE, full text in the Wayland and file dialog section) |
 | `rustc-hash 2.1.3` | `Apache-2.0 OR MIT` | Apache-2.0 (elected from Apache-2.0 OR MIT; no MIT copyright line) | Authors (Cargo.toml): The Rust Project Developers |
 | `rustc_version 0.4.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016 The Rust Project Developers |
 | `rustix 1.1.5` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Apache-2.0 (elected from Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; no MIT copyright line) | Copyrights in the `rustix` project are retained by their contributors. |
+| `rustls 0.23.49` | `Apache-2.0 OR ISC OR MIT` | MIT (elected from Apache-2.0 OR ISC OR MIT) | Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
+| `rustls-native-certs 0.8.5` | `Apache-2.0 OR ISC OR MIT` | MIT (elected from Apache-2.0 OR ISC OR MIT) | Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
+| `rustls-pki-types 1.16.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl> |
+| `rustls-platform-verifier 0.7.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2022 1Password |
+| `rustls-webpki 0.103.17` | `ISC` | ISC | Copyright 2015 Brian Smith. |
 | `ryu 1.0.23` | `Apache-2.0 OR BSL-1.0` | Apache-2.0 (elected from Apache-2.0 OR BSL-1.0) | Authors (Cargo.toml): David Tolnay |
 | `same-file 1.0.6` | `Unlicense OR MIT` | MIT (elected from Unlicense OR MIT) | Copyright (c) 2017 Andrew Gallant |
 | `schemars 0.8.22` | `MIT` | MIT | Copyright (c) 2019 Graham Esau |
 | `schemars_derive 0.8.22` | `MIT` | MIT | Copyright (c) 2019 Graham Esau |
 | `scoped-tls 1.0.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Alex Crichton |
 | `scopeguard 1.2.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
+| `security-framework 3.7.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2015 Steven Fackler |
+| `security-framework-sys 2.17.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2015 Steven Fackler |
 | `selectors 0.38.0` | `MPL-2.0` | MPL-2.0 (license text: standard SPDX) | Authors (Cargo.toml): The Servo Project Developers<br>(no license file in the package or upstream at 572ecba2d1600e7c3d490586692a209faf703baa; the standard SPDX MPL-2.0 text applies) |
 | `semver 1.0.28` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
 | `serde 1.0.229` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): Erick Tryzelaar, David Tolnay |
@@ -1096,6 +1163,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `string_cache 0.9.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2012-2013 Mozilla Foundation |
 | `string_cache_codegen 0.6.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2012-2013 Mozilla Foundation |
 | `strsim 0.11.1` | `MIT` | MIT | Copyright (c) 2015 Danny Guo<br>Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com><br>Copyright (c) 2018 Akash Kurdekar |
+| `subtle 2.6.1` | `BSD-3-Clause` | BSD-3-Clause | Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.<br>Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved. |
 | `syn 1.0.109` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
 | `syn 2.0.119` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
 | `syn 3.0.9` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
@@ -1127,6 +1195,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `tinystr 0.8.5` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `tokio 1.54.1` | `MIT` | MIT | Copyright (c) Tokio Contributors |
 | `tokio-macros 2.7.2` | `MIT` | MIT | Copyright (c) 2019 Yoshua Wuyts<br>Copyright (c) Tokio Contributors |
+| `tokio-rustls 0.26.6` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017 quininer kel |
 | `toml 0.8.2` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `toml 1.1.8+spec-1.1.0` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) Individual contributors |
 | `toml_datetime 0.6.3` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Alex Crichton |
@@ -1144,10 +1213,12 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `tracing-core 0.1.36` | `MIT` | MIT | Copyright (c) 2019 Tokio Contributors |
 | `tracing-log 0.2.0` | `MIT` | MIT | Copyright (c) 2019 Tokio Contributors |
 | `tracing-subscriber 0.3.23` | `MIT` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `try-lock 0.2.5` | `MIT` | MIT | Copyright (c) 2018-2023 Sean McArthur<br>Copyright (c) 2016 Alex Crichton |
 | `typeid 1.0.3` | `MIT OR Apache-2.0` | Apache-2.0 (elected from MIT OR Apache-2.0; no MIT copyright line) | Authors (Cargo.toml): David Tolnay |
 | `typenum 1.20.1` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2014 Paho Lurie-Gregg |
 | `unicode-ident 1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | Apache-2.0 AND Unicode-3.0 (elected from MIT OR Apache-2.0; no MIT copyright line; all AND terms apply) | Copyright © 1991-2023 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `unicode-segmentation 1.13.3` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2015 The Rust Project Developers |
+| `untrusted 0.9.0` | `ISC` | ISC | Authors (Cargo.toml): Brian Smith |
 | `url 2.5.8` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2013-2025 The rust-url developers |
 | `urlpattern 0.6.0` | `MIT` | MIT | Copyright (c) 2021 the Deno authors |
 | `utf8_iter 1.0.4` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright Mozilla Foundation; portions adapted from the Rust standard library (The Rust Project Developers), Apache-2.0 OR MIT. |
@@ -1156,6 +1227,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `version-compare 0.2.1` | `MIT` | MIT | Copyright (c) 2017 Tim Visée |
 | `version_check 0.9.5` | `MIT OR Apache-2.0` | MIT (elected from MIT OR Apache-2.0) | Copyright (c) 2017-2018 Sergio Benitez |
 | `walkdir 2.5.0` | `Unlicense OR MIT` | MIT (elected from Unlicense OR MIT) | Copyright (c) 2015 Andrew Gallant |
+| `want 0.3.2` | `MIT` | MIT | Copyright (c) 2018-2019 Sean McArthur |
 | `wayland-backend 0.3.17` | `MIT` | MIT | Copyright (c) 2015 Elinor Berger |
 | `wayland-client 0.31.15` | `MIT` | MIT | Copyright (c) 2015 Elinor Berger |
 | `wayland-protocols 0.32.13` | `MIT` | MIT | Copyright (c) 2015 Elinor Berger<br>Copyright © 2008-2013 Kristian Høgsberg<br>Copyright © 2010-2013 Intel Corporation<br>Copyright © 2013      Rafael Antognolli<br>Copyright © 2013      Jasper St. Pierre<br>Copyright © 2014      Jonas Ådahl<br>Copyright © 2014      Jason Ekstrand<br>Copyright © 2014-2015 Collabora, Ltd.<br>Copyright © 2015      Red Hat Inc.<br>(protocols/COPYING in full, and the headers of the protocol XML files used, in the Wayland and file dialog section) |
@@ -1193,6 +1265,7 @@ For OR-licensed crates the license Artificer uses is stated ("elected"). Dual MI
 | `yoke-derive 0.8.4` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zerofrom 0.1.8` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zerofrom-derive 0.1.8` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
+| `zeroize 1.9.2` | `Apache-2.0 OR MIT` | MIT (elected from Apache-2.0 OR MIT) | Copyright (c) 2018-2026 The RustCrypto Project Developers |
 | `zerotrie 0.2.5` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zerovec 0.11.9` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
 | `zerovec-derive 0.11.7` | `Unicode-3.0` | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc.<br>(Unicode-3.0 text below) |
@@ -2270,7 +2343,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Apache-2.0
 
-54 crate license files are Apache-2.0 (7 textual variants, mostly whitespace / appendix differences). One full text:
+56 crate license files are Apache-2.0 (9 textual variants, mostly whitespace / appendix differences). One full text:
 
 ```text
 Apache License
@@ -2601,6 +2674,40 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+Used by: `subtle 2.6.1 (LICENSE)`
+
+```text
+Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
+Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### ISC
 
 Used by: `libloading 0.7.4 (LICENSE)`
@@ -2618,6 +2725,48 @@ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR 
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
+```
+
+Used by: `rustls-webpki 0.103.17 (LICENSE)`
+
+```text
+Except as otherwise noted, this project is licensed under the following
+(ISC-style) terms:
+
+Copyright 2015 Brian Smith.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+The files under third-party/chromium are licensed as described in
+third-party/chromium/LICENSE.
+```
+
+Used by: `untrusted 0.9.0 (LICENSE.txt)`
+
+```text
+// Copyright 2015-2016 Brian Smith.
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
 ### MPL-2.0
@@ -3229,5 +3378,5 @@ Creator: Person: Daniel Thompson-Yvetot
 
 ## Coverage check
 
-- Shipped crates (from `crates.txt`): 365; listed above: 365; missing: 0.
-- `Cargo.lock` crates.io packages: 458; shipped: 365; not shipped: 93.
+- Shipped crates (from `crates.txt`): 387; listed above: 387; missing: 0.
+- `Cargo.lock` crates.io packages: 507; shipped: 387; not shipped: 120.

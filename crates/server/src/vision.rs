@@ -1,4 +1,4 @@
-//! Images in chat requests (Artificer 0.2.0 vision, stage V5): OpenAI `content` parts, `data:`
+//! Images in chat requests (Artificer 0.2.0 vision): OpenAI `content` parts, `data:`
 //! URLs only, the request limits, image placeholders in the prompt, token counting from geometry
 //! and the encode under the engine lock.
 //!

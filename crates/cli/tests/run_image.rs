@@ -1,4 +1,4 @@
-//! 0.2.0 Vision V6: `artificer run --mmproj PATH --image PATH` against the real binary,
+//! 0.2.0 vision: `artificer run --mmproj PATH --image PATH` against the real binary,
 //! on synthetic GGUFs (a tiny llama with the SmolVLM image tokens and a tiny Idefics3
 //! projector, `gguf::synth`). Checks the flags, the refusals (missing, oversize, too
 //! many, bad image, no or wrong projector) and that stderr never shows the projector or image

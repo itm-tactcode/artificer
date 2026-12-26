@@ -20,10 +20,27 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# Model downloads (`artificer pull`) are the only network code in the CLI and sit behind the
+# `pull` feature. The local model store (`ls`, `rm`, resolving pulled refs) is always built.
+sha2 = { version = "0.10", optional = true }
+reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
+    "blocking",
+    "rustls",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
 [dev-dependencies]
+sha2 = "0.10"
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { version = "0.13.5", default-features = false }
 # Synthetic GGUFs (a tiny model and projector) for the `run --image` tests.
 gguf = { workspace = true, features = ["synth"] }
 
 [features]
-default = []
+default = ["pull"]
+pull = ["dep:reqwest", "dep:sha2"]
 cuda = ["artificer-runtime/cuda", "artificer-core/cuda", "artificer-server/cuda"]
+# Experimental Vulkan compute backend (Phase 1); off by default.
+vulkan = ["artificer-runtime/vulkan", "artificer-core/vulkan"]

@@ -9,7 +9,7 @@ description = "Artificer OpenAI-compatible HTTP server with MCP/tool-calling sup
 [dependencies]
 artificer-runtime = { workspace = true }
 artificer-core = { workspace = true }
-# Vision intake (0.2.0 V5): PNG/JPEG probe and decode for image_url data URLs.
+# Vision intake (0.2.0): PNG/JPEG probe and decode for image_url data URLs.
 artificer-image = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -27,3 +27,5 @@ gguf = { workspace = true, features = ["synth"] }
 [features]
 default = []
 cuda = ["artificer-runtime/cuda", "artificer-core/cuda"]
+# Experimental Vulkan compute backend (Phase 1); off by default.
+vulkan = ["artificer-runtime/vulkan", "artificer-core/vulkan"]

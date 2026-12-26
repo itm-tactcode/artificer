@@ -88,7 +88,7 @@
   var options = null; // the Options popover, once built (needs the title bar)
   var pctEdit = false; // a % box holds an edit that was rejected (its own marks and line show)
   var kbdHintEl = null;
-  /* 0.2.0 V6 (images.js): attach, paste, drop, thumbnails and the Projector control. Absent
+  /* 0.2.0 (images.js): attach, paste, drop, thumbnails and the Projector control. Absent
      (or no Tauri bridge) → text only, as before. Image bytes stay in images.js until a send;
      the history keeps text with "[image not stored]" placeholders. */
   var IM = window.ArtificerImages || null;
@@ -1480,7 +1480,7 @@
     draft.value = text;
   }
 
-  /* 0.2.0 V6: a projector was chosen or cleared. The built-in runtime picks it up when it
+  /* 0.2.0: a projector was chosen or cleared. The built-in runtime picks it up when it
      starts, so a loaded model is loaded again (a new conversation); a runtime started outside
      the app keeps its own --mmproj (the bridge says so). With no model yet it waits for the load. */
   function projectorChanged() {

@@ -1,4 +1,4 @@
-//! Wire shape of image requests (0.2.0 V6) and one round trip against a scripted server.
+//! Wire shape of image requests (0.2.0) and one round trip against a scripted server.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

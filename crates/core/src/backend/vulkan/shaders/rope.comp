@@ -1,0 +1,52 @@
+#version 450
+// Rotary position embedding for one token.
+// mode 0 (NORM): interleaved pairs (2j, 2j + 1), theta = pos * freq_base^(-2j / n_rot),
+//                divided by freq_factors[j] when use_ff = 1.
+// mode 1 (NEOX): half-split pairs (j, j + n_rot / 2), theta = pos * freq_base^(-2j / n_rot).
+// Dimensions n_rot..head_dim are left unchanged. One invocation per (head, pair).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Data { float xs[]; };
+layout(set = 0, binding = 1) readonly buffer Factors { float ff[]; };
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint head_dim;
+    uint n_rot;
+    uint pos;
+    uint mode;
+    uint use_ff;
+    float freq_base;
+} pc;
+
+void main() {
+    uint half_rot = pc.n_rot / 2u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n_heads * half_rot) {
+        return;
+    }
+    uint h = idx / half_rot;
+    uint j = idx % half_rot;
+    float freq = 1.0 / pow(pc.freq_base, float(2u * j) / float(pc.n_rot));
+    float val = float(pc.pos) * freq;
+    if (pc.mode == 0u && pc.use_ff == 1u) {
+        val /= ff[j];
+    }
+    float c = cos(val);
+    float s = sin(val);
+    uint base = h * pc.head_dim;
+    uint a;
+    uint b;
+    if (pc.mode == 0u) {
+        a = base + 2u * j;
+        b = base + 2u * j + 1u;
+    } else {
+        a = base + j;
+        b = base + j + half_rot;
+    }
+    float x0 = xs[a];
+    float x1 = xs[b];
+    xs[a] = x0 * c - x1 * s;
+    xs[b] = x0 * s + x1 * c;
+}

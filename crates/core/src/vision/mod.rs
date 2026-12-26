@@ -1,6 +1,6 @@
 //! Vision input (0.2.0 vision work): the vision projector (`mmproj`) GGUF loader and its
-//! validation (stage V1), and the native CPU vision encoder with Idefics3 / SmolVLM
-//! preprocessing (stage V3). No image decoding lives here yet.
+//! validation, and the native CPU vision encoder with Idefics3 / SmolVLM
+//! preprocessing. No image decoding lives here yet.
 
 mod encoder;
 #[cfg(test)]

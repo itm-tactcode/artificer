@@ -11,15 +11,18 @@ use artificer_core::{
     RenderedPrompt, SystemMemory,
 };
 use artificer_runtime::{
-    cuda_feature_enabled, hide_thinking, resolve_backend_kind, BackendKind, Engine,
-    EngineLoadOptions, FinishReason, GenerateConfig,
+    cuda_feature_enabled, hide_thinking, resolve_backend_kind, vulkan_feature_enabled, BackendKind,
+    Engine, EngineLoadOptions, FinishReason, GenerateConfig, StreamEvent,
 };
 use artificer_server::{
     generate_once_with_images, serve_blocking, serve_mcp_stdio_blocking_with, McpOptions,
     OverflowMode, ServerConfig, ServerError, VisionLimits,
 };
 use clap::{Parser, Subcommand};
+
+mod run_stream;
 use gguf::{GgufModel, LoadMode, LoadOptions};
+use run_stream::RunStreamer;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -78,9 +81,11 @@ enum Commands {
         /// Store KV cache in f16 (~half RAM).
         #[arg(long)]
         kv_f16: bool,
-        /// Compute backend: `cpu` (default) or `cuda` (needs `--features cuda`).
+        /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
+        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
-        #[arg(long, value_name = "cpu|cuda")]
+        #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
         #[arg(long)]
         no_mmap: bool,
@@ -110,9 +115,11 @@ enum Commands {
         no_auto_ctx: bool,
         #[arg(long)]
         kv_f16: bool,
-        /// Compute backend: `cpu` (default) or `cuda` (needs `--features cuda`).
+        /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
+        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
-        #[arg(long, value_name = "cpu|cuda")]
+        #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
         /// Number of timed generate passes after the warm-up(s).
         #[arg(long, default_value_t = 1)]
@@ -149,9 +156,11 @@ enum Commands {
         no_auto_ctx: bool,
         #[arg(long)]
         kv_f16: bool,
-        /// Compute backend: `cpu` (default) or `cuda` (needs `--features cuda`).
+        /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
+        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
-        #[arg(long, value_name = "cpu|cuda")]
+        #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
         /// If `--backend cuda` cannot start (no device, no cuBLAS, VRAM, or a
         /// non-CUDA build), serve on CPU and report `fallback_reason` in
@@ -180,15 +189,50 @@ enum Commands {
         no_auto_ctx: bool,
         #[arg(long)]
         kv_f16: bool,
-        /// Compute backend: `cpu` (default) or `cuda` (needs `--features cuda`).
+        /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
+        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
-        #[arg(long, value_name = "cpu|cuda")]
+        #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
         /// Allow MoE models whose family is still experimental (prints a one-line warning).
         /// Without it they are refused. CUDA refuses MoE either way.
         #[arg(long)]
         experimental_moe: bool,
     },
+    /// Download a GGUF file from a Hugging Face repository into the local model store.
+    ///
+    /// Forms: `artificer pull <org>/<repo> <file.gguf>` or `artificer pull <org>/<repo>:<file.gguf>`.
+    /// The download is checked against the repository's SHA-256 and resumed if interrupted.
+    Pull {
+        /// `<org>/<repo>` or `<org>/<repo>:<file.gguf>`.
+        #[arg(value_name = "ORG/REPO[:FILE]")]
+        target: String,
+        /// File in the repository, when the first argument is `<org>/<repo>`.
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+        /// Companion vision projector file in the same repository (`<file.gguf>` or
+        /// `<org>/<repo>:<file.gguf>`).
+        #[arg(long, value_name = "FILE")]
+        mmproj: Option<String>,
+        /// Repository revision (branch, tag or commit).
+        #[arg(long, value_name = "REV", default_value = "main")]
+        revision: String,
+        /// Expected SHA-256 of the model file (64 hex digits). Must match the repository.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+    },
+
+    /// List models in the local model store.
+    Ls,
+
+    /// Remove a pulled model from the local model store.
+    Rm {
+        /// `<org>/<repo>:<file.gguf>`, or a file name or `<org>/<repo>` that matches one entry.
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+
     /// Perplexity over a text file, matching llama.cpp `llama-perplexity` (default mode at
     /// 8642541b): whole-file tokenization, `-c` chunks with BOS replacing each chunk's first
     /// token, second half of each chunk scored. Prints `[k]ppl,` per chunk and
@@ -210,8 +254,10 @@ enum Commands {
         /// Store KV cache in f16 (default f32).
         #[arg(long)]
         kv_f16: bool,
-        /// Compute backend: `cpu` (default) or `cuda` (needs `--features cuda`).
-        #[arg(long, value_name = "cpu|cuda")]
+        /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
+        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// available, otherwise CPU).
+        #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
         /// Debug: write the file's token ids (one per line) here.
         #[arg(long)]
@@ -272,6 +318,8 @@ fn run() -> Result<()> {
             vision,
         } => {
             // Image flags are checked and the files read before the model is touched.
+            let model = artificer_cli::model_store::resolve_arg(model)?;
+            let vision = resolve_mmproj(vision)?;
             let images = RunImages::prepare(image, vision, raw)?;
             cmd_run(
                 model,
@@ -336,7 +384,7 @@ fn run() -> Result<()> {
             cpu_fallback,
             experimental_moe,
         } => cmd_serve_with_opts(
-            model,
+            artificer_cli::model_store::resolve_arg(model)?,
             host,
             port,
             model_id,
@@ -350,7 +398,7 @@ fn run() -> Result<()> {
             )?,
             security,
             overflow,
-            vision,
+            resolve_mmproj(vision)?,
         ),
         Commands::Mcp {
             model,
@@ -374,6 +422,23 @@ fn run() -> Result<()> {
             )?,
             overflow,
         ),
+        Commands::Pull {
+            target,
+            file,
+            mmproj,
+            revision,
+            sha256,
+        } => cmd_pull(target, file, mmproj, revision, sha256),
+        Commands::Ls => {
+            let store = artificer_cli::model_store::store_dir()?;
+            let mut out = std::io::stdout().lock();
+            artificer_cli::model_store::list(&store, &mut out)
+        }
+        Commands::Rm { reference } => {
+            let store = artificer_cli::model_store::store_dir()?;
+            let mut out = std::io::stdout().lock();
+            artificer_cli::model_store::remove(&store, &reference, &mut out)
+        }
         Commands::Perplexity {
             model,
             file,
@@ -410,6 +475,11 @@ fn load_opts(
     if backend == BackendKind::Cuda && !cuda_feature_enabled() && !cpu_fallback {
         anyhow::bail!(
             "CUDA backend requested but this binary was built without `--features cuda`; rebuild with `cargo build -p artificer-cli --release --features cuda` or use `--backend cpu`"
+        );
+    }
+    if backend == BackendKind::Vulkan && !vulkan_feature_enabled() {
+        anyhow::bail!(
+            "Vulkan backend requested but this binary was built without `--features vulkan`; rebuild with `cargo build -p artificer-cli --release --features vulkan` or use `--backend cpu`"
         );
     }
     Ok(EngineLoadOptions {
@@ -632,9 +702,29 @@ fn cmd_run(
         }
         None => eprintln!("template: {template_src:?}"),
     }
+    let implicit_open = formatted
+        .encode(&engine.model().tokenizer, true)
+        .map(|ids| {
+            artificer_runtime::ThinkTracker::new(&engine.model().tokenizer, &ids).starts_inside()
+        })
+        .unwrap_or(false);
+    let mut stream = RunStreamer::new(
+        std::io::stdout(),
+        cfg.stop_strings.clone(),
+        hide_thinking,
+        implicit_open,
+    );
+    let mut stream_err = None;
     let t1 = Instant::now();
     let out = engine
-        .generate_prompt(&formatted, &cfg)
+        .generate_prompt_with_callback(&formatted, &cfg, |ev| {
+            let StreamEvent::Token { text, .. } = ev;
+            if stream_err.is_none() {
+                if let Err(e) = stream.push(&text) {
+                    stream_err = Some(e);
+                }
+            }
+        })
         .context("generation failed")?;
     let elapsed = t1.elapsed().as_secs_f32();
     let n_new = out.completion_tokens.len();
@@ -649,15 +739,26 @@ fn cmd_run(
         out.prompt_tokens.len(),
         out.finish_reason
     );
-    println!(
-        "{}",
-        run_stdout_body(
-            &out.text,
-            hide_thinking,
-            out.prompt_opens_think,
-            out.finish_reason
-        )
+    finish_stream(&mut stream, stream_err, &out)
+}
+
+/// Write the rest of the streamed reply (and its newline). A closed stdout is not an
+/// error; any other stdout failure is reported.
+fn finish_stream(
+    stream: &mut RunStreamer<std::io::Stdout>,
+    stream_err: Option<std::io::Error>,
+    out: &artificer_runtime::GenerateOutput,
+) -> Result<()> {
+    if let Some(e) = stream_err {
+        return Err(e).context("writing to stdout failed");
+    }
+    let body = run_stdout_body(
+        &out.text,
+        stream.hide_thinking(),
+        out.prompt_opens_think,
+        out.finish_reason,
     );
+    stream.finish(&body).context("writing to stdout failed")?;
     Ok(())
 }
 
@@ -1113,7 +1214,7 @@ impl ServeVisionArgs {
     }
 }
 
-/// `run --image` (0.2.0 V6): the projector, the limits and the image files, read before the
+/// `run --image` (0.2.0): the projector, the limits and the image files, read before the
 /// model is loaded. Reading a file the user named on the command line is the user's own act;
 /// only its size is checked here (from metadata, then while reading, so a growing or huge file
 /// is never read whole). Everything else is the server's image intake.
@@ -1257,6 +1358,14 @@ fn run_with_images(
         if count == 1 { "" } else { "s" },
         images.files.iter().map(Vec::len).sum::<usize>()
     );
+    let implicit_open = artificer_runtime::template_opens_think(&engine.model().tokenizer);
+    let mut stream = RunStreamer::new(
+        std::io::stdout(),
+        cfg.stop_strings.clone(),
+        hide_thinking,
+        implicit_open,
+    );
+    let mut stream_err = None;
     let t1 = Instant::now();
     let out = generate_once_with_images(
         engine,
@@ -1265,7 +1374,14 @@ fn run_with_images(
         prompt,
         images.files,
         &cfg,
-        |_| {},
+        |ev| {
+            let StreamEvent::Token { text, .. } = ev;
+            if stream_err.is_none() {
+                if let Err(e) = stream.push(&text) {
+                    stream_err = Some(e);
+                }
+            }
+        },
         || false,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1281,16 +1397,7 @@ fn run_with_images(
         out.prompt_tokens.len(),
         out.finish_reason
     );
-    println!(
-        "{}",
-        run_stdout_body(
-            &out.text,
-            hide_thinking,
-            out.prompt_opens_think,
-            out.finish_reason
-        )
-    );
-    Ok(())
+    finish_stream(&mut stream, stream_err, &out)
 }
 
 /// `mcp` overflow and reply-cap flags (0.1.2), as on `serve`.
@@ -1333,6 +1440,11 @@ fn cmd_perplexity(
     let kind = resolve_backend_kind(backend_flag)?;
     if kind == BackendKind::Cuda && !cuda_feature_enabled() {
         anyhow::bail!("CUDA backend requested but this binary was built without `--features cuda`");
+    }
+    if kind == BackendKind::Vulkan && !vulkan_feature_enabled() {
+        anyhow::bail!(
+            "Vulkan backend requested but this binary was built without `--features vulkan`"
+        );
     }
 
     let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
@@ -1552,6 +1664,9 @@ mod tests {
                 experimental_moe, ..
             } => experimental_moe,
             Commands::Inspect { .. } => panic!("inspect has no --experimental-moe"),
+            Commands::Pull { .. } | Commands::Ls | Commands::Rm { .. } => {
+                panic!("pull, ls and rm have no --experimental-moe")
+            }
         }
     }
 
@@ -1709,4 +1824,47 @@ mod hide_thinking_tests {
         // tags split across chunks is covered in artificer-runtime; the CLI body
         // is the same hide_thinking one-shot over the finished text.
     }
+}
+
+/// `--mmproj` may name a pulled projector reference when it is not an existing file.
+fn resolve_mmproj(mut vision: ServeVisionArgs) -> Result<ServeVisionArgs> {
+    if let Some(p) = vision.mmproj.take() {
+        vision.mmproj = Some(artificer_cli::model_store::resolve_arg(p)?);
+    }
+    Ok(vision)
+}
+
+#[cfg(feature = "pull")]
+fn cmd_pull(
+    target: String,
+    file: Option<String>,
+    mmproj: Option<String>,
+    revision: String,
+    sha256: Option<String>,
+) -> Result<()> {
+    let mut positional = vec![target];
+    positional.extend(file);
+    let req = artificer_cli::model_store::parse_pull_args(
+        &positional,
+        mmproj.as_deref(),
+        Some(&revision),
+        sha256.as_deref(),
+    )?;
+    let store = artificer_cli::model_store::store_dir()?;
+    let opts = artificer_cli::pull::PullOptions::production();
+    let mut out = std::io::stdout().lock();
+    artificer_cli::pull::pull(&store, &req, &opts, &mut out)
+}
+
+#[cfg(not(feature = "pull"))]
+fn cmd_pull(
+    _target: String,
+    _file: Option<String>,
+    _mmproj: Option<String>,
+    _revision: String,
+    _sha256: Option<String>,
+) -> Result<()> {
+    anyhow::bail!(
+        "this build of artificer was compiled without download support (the `pull` feature is disabled); download the GGUF file yourself and pass its path"
+    )
 }

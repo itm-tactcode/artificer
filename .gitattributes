@@ -1,3 +1,4 @@
 # Keep goldens and test data byte-identical on every platform (no CRLF on Windows checkouts).
 *.golden eol=lf
 **/testdata/** eol=lf
+*.spv binary

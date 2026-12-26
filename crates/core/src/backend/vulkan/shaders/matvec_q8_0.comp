@@ -1,0 +1,34 @@
+#version 450
+// Q8_0 matrix-vector product. Block of 32 weights = 34 bytes: f16 d, then 32 int8 quants.
+// value = d * q. Row j starts at byte j * (k / 32) * 34.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; } pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) {
+        return;
+    }
+    uint blocks = pc.k / 32u;
+    uint row_base = row * blocks * 34u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 34u;
+        float d = load_f16(bb);
+        float sum = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            sum += float(load_i8(bb + 2u + j)) * xs[b * 32u + j];
+        }
+        acc += d * sum;
+    }
+    outs[row] = acc;
+}

@@ -1,6 +1,6 @@
-//! 0.2.0 Vision V5: the chat API's image input on synthetic GGUFs (`gguf::synth`: a tiny llama
+//! 0.2.0 vision: the chat API's image input on synthetic GGUFs (`gguf::synth`: a tiny llama
 //! with the SmolVLM image tokens and a tiny Idefics3 projector), so these run in every CI job.
-//! Real-model smoke checks live in the V5 report (SmolVLM-256M).
+//! Real-model smoke checks live in the chat API image input report (SmolVLM-256M).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

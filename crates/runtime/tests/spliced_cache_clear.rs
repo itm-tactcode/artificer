@@ -1,4 +1,4 @@
-//! Vision V4: after an image prompt, a later text prompt must not reuse stale KV positions.
+//! Vision prompt splice: after an image prompt, a later text prompt must not reuse stale KV positions.
 //!
 //! The cache clear before a spliced prefill is the only guard here. The sequence is: a text
 //! prompt (which leaves a token log and KV rows), then a shorter image prompt, then the same

@@ -1,5 +1,5 @@
 // node --test desktop/tests/  (no dependencies)
-// 0.2.0 Vision V6 in the whole window (dist/*.js with images.js, in a minimal fake DOM with a fake
+// 0.2.0 vision in the whole window (dist/*.js with images.js, in a minimal fake DOM with a fake
 // Tauri bridge): attach by picker, paste, drag-drop, thumbnails, per-image errors, "Reading
 // image..." with Stop, the text-only history with "[image not stored]", and the Projector control.
 // The fake DOM is a copy of launch-caps.test.cjs's (that file is not changed), plus the weights row.

@@ -1,4 +1,4 @@
-//! Vision V4 prefill splice through the engine, on tiny synthetic models (`gguf::synth`, no model
+//! Vision prefill splice through the engine, on tiny synthetic models (`gguf::synth`, no model
 //! files): geometry-only context check before any encode, placeholder ids in `prompt_tokens`,
 //! token-embedding spans reproducing the token run, Stop during encode and during prefill, and
 //! no prefix reuse of image positions.

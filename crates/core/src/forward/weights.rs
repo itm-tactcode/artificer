@@ -63,6 +63,36 @@ pub(crate) fn add_bias(model: &LlamaModel, b: &WeightTensor, out: &mut [f32]) ->
     Ok(())
 }
 
+/// Plain RMSNorm on the experimental Vulkan backend, otherwise a no-op.
+///
+/// Call right after [`apply_norm`] with the same arguments. On the Vulkan backend, when the
+/// model uses plain RMSNorm, the normalized vector is recomputed on the device from `x` and
+/// the weight that `apply_norm` loaded into `norm_w`. Every other backend keeps the CPU
+/// result of `apply_norm` unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vulkan_rmsnorm(
+    cfg: &ModelConfig,
+    w: &WeightTensor,
+    x: &[f32],
+    out: &mut [f32],
+    norm_w: &[f32],
+    backend: &dyn Backend,
+) -> Result<()> {
+    if backend.kind() == crate::backend::BackendKind::Vulkan
+        && cfg.norm_kind == crate::config::NormKind::Rms
+    {
+        let n = x.len();
+        backend.rmsnorm(
+            x,
+            &norm_w[..w.n_elements()],
+            cfg.rms_eps,
+            &mut out[..n],
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// Matrix×vector via the active [`Backend`] (CPU or CUDA).
 pub(crate) fn matmul_wt(
     model: &LlamaModel,

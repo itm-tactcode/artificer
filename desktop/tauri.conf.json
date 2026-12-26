@@ -1,6 +1,6 @@
 {
   "productName": "Artificer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "io.tactcode.artificer.desktop",
   "build": {
     "frontendDist": "dist"

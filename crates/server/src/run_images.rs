@@ -1,7 +1,7 @@
-//! One-shot generation with images for `artificer run --image` (0.2.0 vision, V6).
+//! One-shot generation with images for `artificer run --image` (0.2.0 vision).
 //!
 //! The CLI reads the image files (the user's own act) and hands the bytes here. They take the
-//! same route as the images of a `/v1/chat/completions` request: the V5 intake
+//! same route as the images of a `/v1/chat/completions` request: the chat API intake
 //! ([`crate::vision::intake`]: data URL, size, header-first dimension and pixel
 //! checks, decoded-bytes budget, tile plan, activation budget), the kept-image decode check and
 //! [`crate::vision::generate_with_images`] (context counted from geometry before any
@@ -26,7 +26,7 @@ use crate::vision::{self, VisionLimits};
 /// user: no sibling file is ever looked for).
 ///
 /// The image count and byte sizes are checked before the projector is read; every other check is
-/// the V5 intake's. `is_cancelled` is polled while the images are read and during
+/// the chat API intake's. `is_cancelled` is polled while the images are read and during
 /// prefill and decode, as for a server request.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_once_with_images<F, C>(
