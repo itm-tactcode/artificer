@@ -1,0 +1,42 @@
+#version 450
+// Q5_1 matrix-matrix product over `rows` input rows:
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]. One invocation per output value.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint rows; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint r = gid / pc.n;
+    uint row = gid % pc.n;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint xb = r * pc.k;
+    // Q5_1: block of 32 weights = 24 bytes: f16 d, f16 m, 4 bytes of high bits, 16 bytes of low nibbles.
+    // value = d * q + m.
+    uint blocks = pc.k / 32u;
+    uint row_base = row * blocks * 24u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 24u;
+        float d = load_f16(bb);
+        float m = load_f16(bb + 2u);
+        uint qh = load_u8(bb + 4u) | (load_u8(bb + 5u) << 8u) | (load_u8(bb + 6u) << 16u) | (load_u8(bb + 7u) << 24u);
+        for (uint j = 0u; j < 16u; ++j) {
+            uint q = load_u8(bb + 8u + j);
+            uint x0 = (q & 0xfu) | (((qh >> j) << 4u) & 0x10u);
+            uint x1 = (q >> 4u) | ((qh >> (j + 12u)) & 0x10u);
+            acc += (d * float(x0) + m) * xs[xb + b * 32u + j];
+            acc += (d * float(x1) + m) * xs[xb + b * 32u + 16u + j];
+        }
+    }
+    outs[gid] = acc;
+}

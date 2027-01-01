@@ -56,7 +56,7 @@ pub enum BackendKind {
     #[default]
     Cpu,
     Cuda,
-    /// Experimental Vulkan compute backend (Phase 1); needs the vulkan Cargo feature.
+    /// Experimental Vulkan compute backend; needs the vulkan Cargo feature.
     Vulkan,
     /// Pick the Vulkan backend when it is compiled in and a Vulkan 1.3 compute device is
     /// present, otherwise the CPU.
@@ -119,7 +119,7 @@ pub const fn vulkan_feature_enabled() -> bool {
 
 /// Compute backend: matmul (and later dequant / attention) over a device.
 ///
-/// Besides [`Backend::matmul_vec`], the trait exposes the Phase 1 elementwise ops (F32
+/// Besides [`Backend::matmul_vec`], the trait exposes the elementwise ops (F32
 /// matrix-matrix product, RMSNorm, SiLU, gated SiLU, RoPE). Their default implementations run
 /// the CPU reference code, so the CPU and CUDA backends behave exactly as before; the Vulkan
 /// backend overrides them with compute shaders.

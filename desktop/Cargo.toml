@@ -1,6 +1,6 @@
 [package]
 name = "artificer-desktop"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -12,6 +12,8 @@ artificer-client = { path = "../crates/client" }
 artificer-core = { path = "../crates/core" }
 # The built-in runtime: the same server as `artificer serve`, in this process (CPU only).
 artificer-server = { path = "../crates/server" }
+# The local model store and Hugging Face downloads, shared with the `artificer` command line.
+artificer-models = { path = "../crates/models" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "=2.12.1", features = [] }
@@ -29,3 +31,6 @@ windows = { version = "0.62.2", features = [
 
 [build-dependencies]
 tauri-build = { version = "=2.7.1" }
+
+[dev-dependencies]
+sha2 = "0.10"

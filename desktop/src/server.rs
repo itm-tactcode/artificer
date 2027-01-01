@@ -910,6 +910,11 @@ impl Runtime {
             }
             if Instant::now() >= deadline {
                 self.reap();
+                // A newer `ensure` can arrive while `reap` waits for the thread (up to
+                // `EXIT_JOIN`). That start gives way like any other superseded start.
+                if self.superseded(ticket) {
+                    return Err(format!("{SUPERSEDED}a newer model was chosen"));
+                }
                 return Err(format!(
                     "{RUNTIME_FAILED}the runtime did not answer within {} minutes",
                     self.ready_limit.as_secs() / 60
@@ -1819,4 +1824,5 @@ mod tests {
     mod watchdog_slow_peer;
     mod client_snapshot_lock;
     mod vision_projector;
+    mod superseded_after_ready_limit;
 }

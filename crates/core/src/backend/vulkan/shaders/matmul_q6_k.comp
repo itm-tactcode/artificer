@@ -1,0 +1,51 @@
+#version 450
+// Q6_K matrix-matrix product over `rows` input rows:
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]. One invocation per output value.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint rows; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint r = gid / pc.n;
+    uint row = gid % pc.n;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint xb = r * pc.k;
+    // Q6_K: super-block of 256 weights = 210 bytes: 128 bytes of low nibbles, 64 bytes of
+    // high 2 bits, 16 int8 scales, f16 d. value = d * scale * (q - 32).
+    uint blocks = pc.k / 256u;
+    uint row_base = row * blocks * 210u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 210u;
+        float d = load_f16(bb + 208u);
+        for (uint hh = 0u; hh < 2u; ++hh) {
+            uint ql = bb + hh * 64u;
+            uint qh = bb + 128u + hh * 32u;
+            uint sc = bb + 192u + hh * 8u;
+            uint y = b * 256u + hh * 128u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l / 16u;
+                uint hb = load_u8(qh + l);
+                int q1 = int((load_u8(ql + l) & 0xfu) | ((hb & 3u) << 4u)) - 32;
+                int q2 = int((load_u8(ql + l + 32u) & 0xfu) | (((hb >> 2u) & 3u) << 4u)) - 32;
+                int q3 = int((load_u8(ql + l) >> 4u) | (((hb >> 4u) & 3u) << 4u)) - 32;
+                int q4 = int((load_u8(ql + l + 32u) >> 4u) | (((hb >> 6u) & 3u) << 4u)) - 32;
+                acc += d * float(load_i8(sc + is)) * float(q1) * xs[xb + y + l];
+                acc += d * float(load_i8(sc + is + 2u)) * float(q2) * xs[xb + y + l + 32u];
+                acc += d * float(load_i8(sc + is + 4u)) * float(q3) * xs[xb + y + l + 64u];
+                acc += d * float(load_i8(sc + is + 6u)) * float(q4) * xs[xb + y + l + 96u];
+            }
+        }
+    }
+    outs[gid] = acc;
+}

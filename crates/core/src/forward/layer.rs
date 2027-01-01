@@ -401,6 +401,52 @@ pub(super) fn ffn_block(
         )?;
     }
 
+    // Device-resident gated SiLU feed-forward block on the Vulkan backend: normalization,
+    // gate and up products, gated SiLU, down product and residual add run as one submission
+    // with the intermediate vectors kept on the device. Falls through to the per-operation
+    // path when the block has biases, a norm other than plain RMSNorm, or a weight type
+    // without a Vulkan kernel.
+    #[cfg(feature = "vulkan")]
+    if backend.kind() == crate::backend::BackendKind::Vulkan
+        && cfg.ffn_activation == FfnActivation::SiluGated
+        && cfg.norm_kind == crate::config::NormKind::Rms
+        && layer.ffn_norm.is_some()
+        && layer.ffn_norm_b.is_none()
+        && layer.ffn_up_b.is_none()
+        && layer.ffn_down_b.is_none()
+    {
+        if let (Some(vk), Some(gate), Some(ffn_norm)) = (
+            backend.as_vulkan(),
+            layer.ffn_gate.as_ref(),
+            layer.ffn_norm.as_ref(),
+        ) {
+            let d = cfg.n_embd as usize;
+            let mut n_ff_layout_ok = true;
+            // ffn_up maps n_embd -> n_ff; take n_ff from whichever dimension is not n_embd.
+            let n_ff = if ffn_up.k() == d {
+                ffn_up.n()
+            } else {
+                ffn_up.k()
+            };
+            if ffn_down.k() != n_ff || ffn_down.n() != d || gate.k() != d || gate.n() != n_ff {
+                // Unexpected layout: use the per-operation path.
+                n_ff_layout_ok = false;
+            }
+            let w = crate::backend::vulkan::FfnWeights {
+                norm: &scratch.norm_w[..ffn_norm.n_elements()],
+                gate: (model.tensor_bytes(gate)?, gate.ty),
+                up: (model.tensor_bytes(ffn_up)?, ffn_up.ty),
+                down: (model.tensor_bytes(ffn_down)?, ffn_down.ty),
+                n_embd: d,
+                n_ff,
+                eps: cfg.rms_eps,
+            };
+            if n_ff_layout_ok && vk.ffn_silu_resident(&w, &mut scratch.x[..d])? {
+                return Ok(());
+            }
+        }
+    }
+
     match cfg.ffn_activation {
         FfnActivation::SiluGated | FfnActivation::GeluGated => {
             let gate = layer

@@ -1,0 +1,24 @@
+[package]
+name = "artificer-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Artificer local model store and Hugging Face GGUF downloads, shared by the CLI and the desktop app"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Model downloads are the only network code here and sit behind the `pull` feature.
+# The local model store (listing, removing, resolving pulled refs) is always built.
+sha2 = { version = "0.10", optional = true }
+reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
+    "blocking",
+    "rustls",
+] }
+
+[features]
+default = ["pull"]
+pull = ["dep:reqwest", "dep:sha2"]

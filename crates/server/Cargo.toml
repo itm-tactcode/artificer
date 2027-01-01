@@ -27,5 +27,5 @@ gguf = { workspace = true, features = ["synth"] }
 [features]
 default = []
 cuda = ["artificer-runtime/cuda", "artificer-core/cuda"]
-# Experimental Vulkan compute backend (Phase 1); off by default.
+# Experimental Vulkan compute backend; off by default.
 vulkan = ["artificer-runtime/vulkan", "artificer-core/vulkan"]

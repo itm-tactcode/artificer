@@ -1,0 +1,17 @@
+#version 450
+// Remove row padding: out[r * n + j] = input[r * stride + j], for rows rows.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 1) buffer Output { float outs[]; };
+
+layout(push_constant) uniform Params { uint rows; uint n; uint stride; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.n) {
+        return;
+    }
+    outs[i] = xs[(i / pc.n) * pc.stride + (i % pc.n)];
+}

@@ -31,7 +31,7 @@ test("state 1 no-model: SPEC strings, CHANGE primary, path row shown, composer o
   assert.equal(v.pathInvalid, false);
   assert.equal(v.pathError, null);
   assert.equal(v.line, "Choose a .gguf model file with {CHANGE} to start.");
-  assert.equal(v.sub, "Artificer runs models on this computer. It doesn\u2019t download any.");
+  assert.equal(v.sub, "Artificer runs models on this computer. It downloads a model only when you choose Pull.");
   assert.equal(v.retry, false);
   assert.equal(v.composerDisabled, true);
   assert.equal(v.sendDisabled, true);

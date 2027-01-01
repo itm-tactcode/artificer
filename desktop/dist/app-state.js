@@ -19,7 +19,7 @@
    Copy never names a compute backend, a CLI command or a picker tool, and never names a fixed port; may name a detected one. */
 (function (root) {
   var NO_MODEL_LINE = "Choose a .gguf model file with {CHANGE} to start.";
-  var NO_MODEL_SUB = "Artificer runs models on this computer. It doesn\u2019t download any.";
+  var NO_MODEL_SUB = "Artificer runs models on this computer. It downloads a model only when you choose Pull.";
   var READY_LINE = "Ask anything. Replies are generated on this computer.";
   var COMPOSER_OFF = "Load a model to start chatting";
   var COMPOSER_ON = "Message Artificer";

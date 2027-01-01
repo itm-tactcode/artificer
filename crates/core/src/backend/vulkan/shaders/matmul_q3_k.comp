@@ -1,0 +1,71 @@
+#version 450
+// Q3_K matrix-matrix product over `rows` input rows:
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]. One invocation per output value.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint rows; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint r = gid / pc.n;
+    uint row = gid % pc.n;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint xb = r * pc.k;
+    // Q3_K: super-block of 256 weights = 110 bytes: 32 bytes of high-bit mask, 64 bytes of
+    // 2-bit quants, 12 bytes of packed 6-bit scales, f16 d. value = d * (scale - 32) * (q - h).
+    uint blocks = pc.k / 256u;
+    uint row_base = row * blocks * 110u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 110u;
+        uint sb = bb + 96u;
+        float d = load_f16(bb + 108u);
+        uint is = 0u;
+        uint m = 1u;
+        for (uint h = 0u; h < 2u; ++h) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint shift = 2u * s;
+                for (uint hh2 = 0u; hh2 < 2u; ++hh2) {
+                    // Same unpacking as the CPU reference (dequantize_row_q3_K): the 12 scale
+                    // bytes hold 16 6-bit scales, rearranged into 16 bytes.
+                    uint a0 = load_u8(sb) | (load_u8(sb + 1u) << 8u) | (load_u8(sb + 2u) << 16u) | (load_u8(sb + 3u) << 24u);
+                    uint a1 = load_u8(sb + 4u) | (load_u8(sb + 5u) << 8u) | (load_u8(sb + 6u) << 16u) | (load_u8(sb + 7u) << 24u);
+                    uint tmp = load_u8(sb + 8u) | (load_u8(sb + 9u) << 8u) | (load_u8(sb + 10u) << 16u) | (load_u8(sb + 11u) << 24u);
+                    uint word;
+                    if (is < 4u) {
+                        word = (a0 & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4u);
+                    } else if (is < 8u) {
+                        word = (a1 & 0x0f0f0f0fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+                    } else if (is < 12u) {
+                        word = ((a0 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+                    } else {
+                        word = ((a1 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+                    }
+                    uint sc = (word >> ((is & 3u) * 8u)) & 0xffu;
+                    float dl = d * (float(sc) - 32.0);
+                    uint y = b * 256u + h * 128u + s * 32u + hh2 * 16u;
+                    uint q = bb + 32u + h * 32u + hh2 * 16u;
+                    for (uint l = 0u; l < 16u; ++l) {
+                        uint qv = (load_u8(q + l) >> shift) & 3u;
+                        bool hbit = (load_u8(bb + ((y - b * 256u + l) & 31u)) & m) != 0u;
+                        float w = dl * (float(qv) - (hbit ? 0.0 : 4.0));
+                        acc += w * xs[xb + y + l];
+                    }
+                    is += 1u;
+                }
+                // The high-bit mask advances once per 32 weights.
+                m <<= 1u;
+            }
+        }
+    }
+    outs[gid] = acc;
+}

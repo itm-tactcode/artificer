@@ -1,0 +1,66 @@
+#version 450
+// Q4_K matrix-matrix product over `rows` input rows:
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]. One invocation per output value.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint rows; } pc;
+
+// Same unpacking as the CPU reference (get_scale_min_k4).
+void scale_min(uint scales_base, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = load_u8(scales_base + j) & 63u;
+        m = load_u8(scales_base + j + 4u) & 63u;
+    } else {
+        sc = (load_u8(scales_base + j + 4u) & 0xfu) | ((load_u8(scales_base + j - 4u) >> 6u) << 4u);
+        m = (load_u8(scales_base + j + 4u) >> 4u) | ((load_u8(scales_base + j) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint r = gid / pc.n;
+    uint row = gid % pc.n;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint xb = r * pc.k;
+    // Q4_K: super-block of 256 weights = 144 bytes: f16 d, f16 dmin, 12 bytes of packed
+    // 6-bit scales and mins, 128 bytes of 4-bit quants. value = d * scale * q - dmin * min.
+    uint blocks = pc.k / 256u;
+    uint row_base = row * blocks * 144u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 144u;
+        float d = load_f16(bb);
+        float dmin = load_f16(bb + 2u);
+        uint scales = bb + 4u;
+        uint qs = bb + 16u;
+        uint is = 0u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint sc1; uint m1; uint sc2; uint m2;
+            scale_min(scales, is, sc1, m1);
+            scale_min(scales, is + 1u, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+            uint q = qs + g * 32u;
+            uint y = b * 256u + g * 64u;
+            for (uint l = 0u; l < 32u; ++l) {
+                float w0 = d1 * float(load_u8(q + l) & 0xfu) - min1;
+                float w1 = d2 * float(load_u8(q + l) >> 4u) - min2;
+                acc += w0 * xs[xb + y + l];
+                acc += w1 * xs[xb + y + 32u + l];
+            }
+            is += 2u;
+        }
+    }
+    outs[gid] = acc;
+}

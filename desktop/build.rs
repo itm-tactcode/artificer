@@ -43,6 +43,10 @@ fn main() {
             "pick_mmproj",
             "clear_mmproj",
             "vision_release_runtime",
+            "pulled_models",
+            "remove_pulled_model",
+            "pull_model",
+            "cancel_model_pull",
         ]),
     ))
     .expect("failed to run tauri-build");

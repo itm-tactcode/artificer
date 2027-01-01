@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the cancel_model_pull command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-model-pull",
+          "markdownDescription": "Enables the cancel_model_pull command without any pre-configured scope."
+        },
+        {
           "description": "Enables the chat_complete command without any pre-configured scope.",
           "type": "string",
           "const": "allow-chat-complete",
@@ -273,6 +279,24 @@
           "markdownDescription": "Enables the pick_mmproj command without any pre-configured scope."
         },
         {
+          "description": "Enables the pull_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pull-model",
+          "markdownDescription": "Enables the pull_model command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pulled_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pulled-models",
+          "markdownDescription": "Enables the pulled_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_pulled_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-pulled-model",
+          "markdownDescription": "Enables the remove_pulled_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the runtime_ensure command without any pre-configured scope.",
           "type": "string",
           "const": "allow-runtime-ensure",
@@ -319,6 +343,12 @@
           "type": "string",
           "const": "allow-vision-release-runtime",
           "markdownDescription": "Enables the vision_release_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_model_pull command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-model-pull",
+          "markdownDescription": "Denies the cancel_model_pull command without any pre-configured scope."
         },
         {
           "description": "Denies the chat_complete command without any pre-configured scope.",
@@ -415,6 +445,24 @@
           "type": "string",
           "const": "deny-pick-mmproj",
           "markdownDescription": "Denies the pick_mmproj command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pull_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pull-model",
+          "markdownDescription": "Denies the pull_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pulled_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pulled-models",
+          "markdownDescription": "Denies the pulled_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_pulled_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-pulled-model",
+          "markdownDescription": "Denies the remove_pulled_model command without any pre-configured scope."
         },
         {
           "description": "Denies the runtime_ensure command without any pre-configured scope.",

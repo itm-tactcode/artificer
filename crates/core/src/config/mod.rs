@@ -352,6 +352,33 @@ impl ModelConfig {
             vec![LayerType::Dense; n_layer as usize]
         };
 
+        // Grouped-query attention maps query heads to KV heads by integer division, so
+        // every attention layer needs a non-zero KV head count that divides the head count.
+        // Hybrid models mark non-attention layers with a zero KV head count.
+        if n_head > 0 {
+            for (i, &kv) in layer_n_head_kv.iter().enumerate() {
+                if kv == 0 && architecture.is_hybrid() {
+                    continue;
+                }
+                if kv == 0 || !n_head.is_multiple_of(kv) {
+                    return Err(CoreError::BadMetadata {
+                        key: format!("{p}.attention.head_count_kv"),
+                        msg: format!(
+                            "layer {i}: KV head count {kv} must be non-zero and divide the head count {n_head}"
+                        ),
+                    });
+                }
+            }
+            if !architecture.is_hybrid() && (n_head_kv == 0 || !n_head.is_multiple_of(n_head_kv)) {
+                return Err(CoreError::BadMetadata {
+                    key: format!("{p}.attention.head_count_kv"),
+                    msg: format!(
+                        "KV head count {n_head_kv} must be non-zero and divide the head count {n_head}"
+                    ),
+                });
+            }
+        }
+
         let rope_type = RopeType::for_arch(&arch_s);
         Ok(Self {
             architecture,

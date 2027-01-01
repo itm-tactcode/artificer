@@ -1,0 +1,29 @@
+#version 450
+// F16 matrix-vector product. One invocation per output row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint bf16; } pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) {
+        return;
+    }
+    uint xb = 0u;
+    // F16 / BF16 weights (push constant bf16 selects BF16).
+    float acc = 0.0;
+    uint base = row * pc.k;
+    for (uint i = 0u; i < pc.k; ++i) {
+        uint h = load_u16((base + i) * 2u);
+        float w = pc.bf16 != 0u ? uintBitsToFloat(h << 16u) : unpackHalf2x16(h).x;
+        acc += w * xs[xb + i];
+    }
+    outs[row] = acc;
+}

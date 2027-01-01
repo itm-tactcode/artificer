@@ -1,0 +1,39 @@
+#version 450
+// Q4_1 matrix-matrix product over `rows` input rows:
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i]. One invocation per output value.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; uint rows; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint r = gid / pc.n;
+    uint row = gid % pc.n;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint xb = r * pc.k;
+    // Q4_1: block of 32 weights = 20 bytes: f16 d, f16 m, 16 bytes of 4-bit quants.
+    // value = d * q + m.
+    uint blocks = pc.k / 32u;
+    uint row_base = row * blocks * 20u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 20u;
+        float d = load_f16(bb);
+        float m = load_f16(bb + 2u);
+        for (uint j = 0u; j < 16u; ++j) {
+            uint q = load_u8(bb + 4u + j);
+            acc += (d * float(q & 0xfu) + m) * xs[xb + b * 32u + j];
+            acc += (d * float(q >> 4u) + m) * xs[xb + b * 32u + 16u + j];
+        }
+    }
+    outs[gid] = acc;
+}

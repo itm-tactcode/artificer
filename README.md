@@ -38,13 +38,23 @@ Repository: <https://github.com/itm-tactcode/artificer>
   size is under the cap.
 - `artificer perplexity`: same method as llama.cpp `llama-perplexity` (default mode, pinned `8642541b`)
 
-## New in 0.2.1
+## New in 0.2.2
+
+0.2.2 adds model downloads to the desktop app, hardens the local model store, and extends the experimental Vulkan compute backend, which is off by default.
+
+- **Model downloads in the desktop app.** The **Pull a model** panel downloads a GGUF file from Hugging Face into the same model store that `artificer pull` uses. You can cancel a download, then load or remove pulled models. See [Downloading models](#downloading-models).
+- **Model store.** Pulls and removals are serialized. On Windows, transient errors when reading or replacing the manifest are retried. Reading the manifest is limited in size, refuses symbolic links and Windows link reparse points, and detects a manifest swapped before it is opened.
+- **Desktop model switching.** A model start that times out after a newer choice replaced it now reports that it was superseded.
+- **Windows builds.** The Windows binaries no longer embed the build runner's paths, and CI checks the Windows builds for remaining paths.
+- **Experimental Vulkan compute backend.** Builds with `--features vulkan` add more weight types, device-resident layers, and batched prefill with cooperative-matrix products where the device supports them. The release downloads do not include it. See [Experimental Vulkan compute backend](#experimental-vulkan-compute-backend).
+
+### 0.2.1
 
 0.2.1 adds opt-in model downloads, live output in `artificer run`, and an experimental Vulkan compute backend that is off by default.
 
 - **Model downloads from Hugging Face (opt-in).** `artificer pull <org>/<repo> <file.gguf>` (or `artificer pull <org>/<repo>:<file.gguf>`) downloads a GGUF file into a local model store, and `--mmproj` also downloads a companion vision projector from the same repository. Each file is checked against the repository's SHA-256 before it is moved into the store, and an interrupted download resumes where it stopped. `artificer ls` lists the pulled models with their size and digest, and `artificer rm <ref>` removes one. `artificer run` and `artificer serve` accept a pulled reference such as `<org>/<repo>:<file.gguf>` in place of a file path, and so does `--mmproj`. Downloads are the only network access, and they happen only when you run `artificer pull`. `run`, `serve` and `mcp` stay fully offline. See [Downloading models](#downloading-models).
 - **Live output in `artificer run`.** `artificer run` now writes the reply to stdout as it is generated, for text and image runs alike, instead of printing it all when generation ends. When output is piped, the bytes are the same as before, followed by the same single trailing newline. The timing summary still goes to stderr after generation. If the program reading stdout closes the pipe early (for example `artificer run ... | head`), `artificer run` stops writing and exits with code 0.
-- **Experimental Vulkan compute backend (Phase 1).** Builds with `--features vulkan` (off by default) can run on a Vulkan 1.3 compute device, written directly against Vulkan (`ash`, GLSL 450 shaders compiled to SPIR-V), without wgpu. `--backend vulkan` fails with a clear error when Vulkan is not available, and `--backend auto` falls back to the CPU. Phase 1 checks correctness and conformance, not speed. The release downloads do not include it. See [Experimental Vulkan compute backend (Phase 1)](#experimental-vulkan-compute-backend-phase-1).
+- **Experimental Vulkan compute backend.** Builds with `--features vulkan` (off by default) can run on a Vulkan 1.3 compute device, written directly against Vulkan (`ash`, GLSL 450 shaders compiled to SPIR-V), without wgpu. `--backend vulkan` fails with a clear error when Vulkan is not available, and `--backend auto` falls back to the CPU. It checks correctness and conformance, not speed. The release downloads do not include it. See [Experimental Vulkan compute backend](#experimental-vulkan-compute-backend).
 - **Release packaging.** Every release archive now includes `SECURITY.md`, the macOS desktop zip unpacks into a single top-level folder, and the macOS minimum version is 11.0 everywhere it is declared.
 
 ### 0.2.0
@@ -105,6 +115,7 @@ artificer rm <org>/<repo>:<file.gguf>
 - **Store location.** `ARTIFICER_MODELS_DIR` when set and not empty; otherwise `$XDG_CACHE_HOME/artificer/models` (or `$HOME/.cache/artificer/models`), and `%LOCALAPPDATA%\artificer\models` on Windows. Files are stored as `<store>/<org>/<repo>/<file>`, with a `manifest.json` that lists them. Names are checked so that nothing is written outside the store.
 - **Listing and removing.** `artificer ls` prints each pulled model's reference, size, the first 12 digits of its SHA-256, and its projector if it has one. `artificer rm <ref>` takes the full `<org>/<repo>:<file.gguf>` reference, or a file name or `<org>/<repo>` that matches exactly one entry, and removes the model, its partial download, and its projector when no other entry uses it.
 - **Using pulled models.** `artificer run <MODEL>`, `artificer serve <MODEL>` and `--mmproj` use an existing file path as before. When the argument is not an existing path, the store is searched for a matching reference. `artificer mcp`, `bench`, `perplexity` and `inspect` take a file path.
+- **Desktop app.** The desktop app can pull models too. Open **Pull a model** under the weights rows, enter `<org>/<repo>:<file.gguf>` (or `<org>/<repo> <file.gguf>`), optionally a projector file from the same repository and a revision, and click **Pull**. A progress line shows the bytes received, and **Cancel** stops the transfer and keeps the partial download, so pulling the same model again resumes it. The panel lists the pulled models with their size, the start of their SHA-256 and their projector; **Load** loads a pulled model the same way as a picked file, and **Remove** deletes it from the store. The desktop app uses the same store, the same `ARTIFICER_MODELS_DIR` setting and the same checks as `artificer pull`, and shares the store with the command line. It contacts the network only when you start a pull (the **Pull** button or Enter in a field); loading models, chatting, the built-in server and MCP stay offline.
 - **Offline builds.** Downloads are compiled in by the default `pull` feature. A CLI built with `--no-default-features` has no download code; `artificer pull` then explains that download support is not compiled in, while `ls`, `rm` and pulled references still work.
 
 ## Image input (vision models)
@@ -282,7 +293,7 @@ machine). On Windows the libraries are opened with `LoadLibraryExW` and never fr
   containing `..`, is ignored);
 - the NVIDIA driver (`nvcuda.dll`) is loaded from System32 only, never from the application folder or `CUDA_PATH`.
 
-### Experimental Vulkan compute backend (Phase 1)
+### Experimental Vulkan compute backend
 
 An optional, experimental Vulkan compute backend is available in builds with `--features vulkan` (off by default). It is written directly against Vulkan 1.3 compute (`ash`, GLSL 450 shaders compiled to SPIR-V ahead of time); it does not use wgpu. Default CPU builds, CUDA builds and the release downloads do not include it and do not need a Vulkan loader.
 
@@ -295,9 +306,11 @@ artificer run model.gguf --backend auto -p "Hello"
 - `--backend vulkan` fails with a clear error when this binary was built without `--features vulkan`, when the Vulkan loader is missing, or when no Vulkan 1.3 device with a compute queue is found. The loader is opened at run time, so a missing `libvulkan` is an error message, not a startup crash.
 - `--backend auto` uses Vulkan when it is compiled in and a suitable device exists, and otherwise runs on the CPU.
 - At start the backend logs the device name, Vulkan version, subgroup size and whether `VK_KHR_cooperative_matrix` is available.
-- Phase 1 runs F32 matrix-vector and matrix-matrix products, `Q8_0`, `Q4_K` and `Q6_K` matrix-vector products, RMSNorm, SiLU, gated SiLU and RoPE (NORM with optional frequency factors, and NEOX) on the device. Each operation copies its inputs to the device and its result back, so Phase 1 is for correctness and conformance, not speed. Other tensor types, attention, and MoE experts run on the CPU. Image input still needs the CPU backend.
+- The backend runs F32, F16 and BF16 matrix-vector and matrix-matrix products, and `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K` and `Q6_K` matrix-vector and batched matrix products, plus RMSNorm, SiLU, gated SiLU and RoPE (NORM with optional frequency factors, and NEOX) on the device. Other tensor types, MoE experts and hybrid layers run on the CPU. Image input still needs the CPU backend.
+- Device-resident layers: for supported dense layers, a decode step runs each layer's attention (normalization, Q/K/V products and biases, RoPE, attention scores, softmax and the value accumulation) and feed-forward block as one device submission, and the KV cache stays in device buffers between steps. The host keeps a copy of the cache, so the per-operation path can take over when a layer is not supported or the cache is cleared or truncated. Set `ARTIFICER_VULKAN_RESIDENT` to `0`, `false`, `off` or `no` (case-insensitive) to use the per-operation path instead; an unset or empty value keeps resident layers enabled. The final norm and the output projection still run as separate operations.
+- Batched prefill: a prompt of two or more tokens runs each supported layer for all prompt tokens at once, using the batched matrix products, and cooperative-matrix products for F32 and quantized weights when the device supports it. Models with sliding-window attention, MoE or other unsupported layers prefill token by token. A Stop request is checked before the batch starts and between layers, and a batch stopped between layers reports that no token of it was processed.
+- Cooperative-matrix products use 16x16x16 F16 inputs with F32 accumulation at subgroup scope. For quantized weights, the device first dequantizes the matrix to F16; this covers `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K` and `Q6_K`. The workgroup size follows the device subgroup size, so subgroup sizes other than 32 work when the device can pin the compute subgroup size; otherwise the scalar batched product is used. Set `ARTIFICER_VULKAN_COOP` to `0`, `false`, `off` or `no` (case-insensitive) to use the scalar batched products instead; an unset or empty value keeps cooperative-matrix products enabled where the device supports them.
 - Numerics: the Vulkan quantized kernels multiply the dequantized weights by the f32 activations, while the CPU quantized kernels first quantize the activations to 8 bits, so quantized results differ from the CPU at about the level of that activation quantization. F32 results match the CPU closely.
-- A later phase plans full device-resident graph execution, the remaining quant kernels, and `VK_KHR_cooperative_matrix` batched prefill.
 
 Building from source needs Rust and the committed `Cargo.lock`. The toolchain is pinned to Rust 1.100.0 via `rust-toolchain.toml` (CI uses the same version); no MSRV is declared.
 
@@ -406,7 +419,7 @@ artificer rm         <REF>                                 remove a pulled model
 
 Shared options (see `artificer <command> --help`):
 
-- `--backend cpu|cuda|vulkan|auto` (default `cpu`; overrides `ARTIFICER_BACKEND`). `vulkan` and `auto` are for the experimental Vulkan compute backend, which needs a build with `--features vulkan`; see [Experimental Vulkan compute backend (Phase 1)](#experimental-vulkan-compute-backend-phase-1)
+- `--backend cpu|cuda|vulkan|auto` (default `cpu`; overrides `ARTIFICER_BACKEND`). `vulkan` and `auto` are for the experimental Vulkan compute backend, which needs a build with `--features vulkan`; see [Experimental Vulkan compute backend](#experimental-vulkan-compute-backend)
 - `--ctx N`: default 8192, shrunk automatically to fit RAM unless `--no-auto-ctx` (not on `perplexity`, where
   `-c/--ctx` is the chunk length, default 512)
 - `--kv-f16`: half-size KV cache

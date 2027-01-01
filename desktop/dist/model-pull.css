@@ -1,0 +1,118 @@
+/* Pull a model panel, under the weights rows. Existing palette tokens only. */
+.model-pull {
+  padding: 0.3rem 0.85rem;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.model-pull button {
+  margin: 0;
+  padding: 0.15rem 0.55rem;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--cyan-soft);
+  background: transparent;
+  border: 1px solid var(--border-cyan);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.model-pull button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.model-pull-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-top: 0.4rem;
+}
+
+.model-pull-body[hidden],
+.model-pull [hidden] {
+  display: none;
+}
+
+.model-pull-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.model-pull-field {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.model-pull-label {
+  flex: 0 0 auto;
+  color: var(--cyan);
+}
+
+.model-pull-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.15rem 0.4rem;
+}
+
+.model-pull-progress,
+.model-pull-note,
+.model-pull-empty,
+.model-pull-help,
+.model-pull-heading {
+  margin: 0;
+}
+
+.model-pull-note[data-error] {
+  color: var(--warn);
+}
+
+.model-pull-heading {
+  color: var(--cyan);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.model-pull-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+
+.model-pull-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.15rem 0;
+}
+
+.model-pull-ref {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.model-pull-help {
+  opacity: 0.8;
+}

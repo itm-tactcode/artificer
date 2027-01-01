@@ -1,0 +1,52 @@
+#version 450
+// Q2_K matrix-vector product. One invocation per output row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint n; } pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) {
+        return;
+    }
+    uint xb = 0u;
+    // Q2_K: super-block of 256 weights = 84 bytes: 16 bytes of 4-bit scales and mins,
+    // 64 bytes of 2-bit quants, f16 d, f16 dmin. value = d * scale * q - dmin * min.
+    uint blocks = pc.k / 256u;
+    uint row_base = row * blocks * 84u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint bb = row_base + b * 84u;
+        float d = load_f16(bb + 80u);
+        float dmin = load_f16(bb + 82u);
+        uint is = 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint shift = 2u * s;
+                uint sc0 = load_u8(bb + is);
+                float dl0 = d * float(sc0 & 0xfu);
+                float ml0 = dmin * float(sc0 >> 4u);
+                uint sc1 = load_u8(bb + is + 1u);
+                float dl1 = d * float(sc1 & 0xfu);
+                float ml1 = dmin * float(sc1 >> 4u);
+                is += 2u;
+                uint y = b * 256u + h * 128u + s * 32u;
+                uint q = bb + 16u + h * 32u;
+                for (uint l = 0u; l < 16u; ++l) {
+                    float w0 = dl0 * float((load_u8(q + l) >> shift) & 3u) - ml0;
+                    float w1 = dl1 * float((load_u8(q + 16u + l) >> shift) & 3u) - ml1;
+                    acc += w0 * xs[xb + y + l];
+                    acc += w1 * xs[xb + y + 16u + l];
+                }
+            }
+        }
+    }
+    outs[row] = acc;
+}

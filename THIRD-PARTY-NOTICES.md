@@ -1,11 +1,11 @@
 # Third-party notices
 
-> Covers every binary in the Artificer 0.2.1 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
+> Covers every binary in the Artificer 0.2.2 release: the `artificer` command-line binary and the desktop app (`artificer-desktop`, Tauri 2) for Linux x86_64, Windows x86_64 and macOS aarch64. Generated from `Cargo.lock` by `scripts/third-party-notices/crates.sh` (the crate set: `cargo tree --offline --locked -e normal,build` for `artificer-cli` and `artificer-desktop` on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the Linux CLI with and without `--features cuda`) and `scripts/third-party-notices/gen.py` (Python stdlib, no network). License fields come from each crate's vendored `Cargo.toml` and license texts from its own files in the cargo registry source; where a crate package ships no license file or no copyright line, the license file from its repository at the version tag (or the published commit) is used, vendored in `scripts/third-party-notices/upstream/` with its URL and sha256.
 
 ## Scope and caveats
 
 - **Artificer itself** is dual-licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Its workspace crates are not listed here.
-- **387** crates.io packages: every crate compiled for a shipped binary on any of the three targets (165 for the CLI, 345 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
+- **387** crates.io packages: every crate compiled for a shipped binary on any of the three targets (165 for the CLI, 367 for the desktop app; many are shared). Normal and build dependencies are included (build scripts and proc-macros are listed even though they are not linked into the binary); dev-dependencies are excluded. The Scope column says which binary and target compile each crate. The `cuda` feature adds no crates.
 - `Cargo.lock` lists 507 crates.io packages for the whole workspace; the 120 not listed here are only used by tests, benchmarks or tools, or only on targets we do not ship (see the coverage check at the end).
 - **CUDA:** no NVIDIA binaries or code ship with Artificer: no NVIDIA headers, PTX/cubin, cuBLAS stubs or NVRTC builtins are linked, embedded or bundled. `libcuda`, `libcudart`, `libcublas` and NVRTC are opened at run time with `dlopen` from the user's own CUDA installation, which is under NVIDIA's own license (EULA); NVRTC compiles only Artificer's own kernel source at run time. NVIDIA and CUDA are trademarks of NVIDIA Corporation. Artificer is not affiliated with or endorsed by NVIDIA.
 - **ggml / llama.cpp:** some CPU quantization code is adapted from ggml / llama.cpp (MIT); see the section below. Separately, the developer-only `ARTIFICER_GGML_FFI` / `ARTIFICER_CPU_REPACK` path can `dlopen` ggml CPU libraries already on the machine; no ggml library is bundled and normal inference never loads them.
@@ -78,7 +78,7 @@ Resolved by rule, listed for review:
 | `clap_builder` | 4.6.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
 | `clap_derive` | 4.6.7 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
 | `clap_lex` | 1.1.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/clap-rs/clap |
-| `cmake` | 0.1.58 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cmake-rs |
+| `cmake` | 0.1.58 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/cmake-rs |
 | `colorchoice` | 1.0.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-cli/anstyle.git |
 | `cookie` | 0.18.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/SergioBenitez/cookie-rs |
 | `core-foundation` | 0.10.1 | CLI: macos-aarch64; desktop: macos-aarch64 | https://github.com/servo/core-foundation-rs |
@@ -109,12 +109,12 @@ Resolved by rule, listed for review:
 | `foreign-types-macros` | 0.2.4 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `foreign-types-shared` | 0.3.1 | desktop: macos-aarch64 | https://github.com/sfackler/foreign-types |
 | `form_urlencoded` | 1.2.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url |
-| `futures-channel` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-channel` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-core` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-executor` | 0.3.34 | desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
-| `futures-io` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-io` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-macro` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
-| `futures-sink` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
+| `futures-sink` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-task` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `futures-util` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/futures-rs |
 | `getrandom` | 0.3.4 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-random/getrandom |
@@ -130,10 +130,10 @@ Resolved by rule, listed for review:
 | `httpdate` | 1.0.3 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/pyfisch/httpdate |
 | `ident_case` | 1.0.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/TedDriggs/ident_case |
 | `idna` | 1.1.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
-| `ipnet` | 2.12.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/krisprice/ipnet |
+| `ipnet` | 2.12.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/krisprice/ipnet |
 | `is_terminal_polyfill` | 1.70.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/polyfill-rs/is_terminal_polyfill |
 | `itoa` | 1.0.18 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/itoa |
-| `jobserver` | 0.1.36 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/jobserver-rs |
+| `jobserver` | 0.1.36 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/jobserver-rs |
 | `json-patch` | 4.2.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/idubrov/json-patch |
 | `jsonptr` | 0.7.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/chanced/jsonptr |
 | `keyboard-types` | 0.8.3 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-windowing/keyboard-types |
@@ -147,11 +147,11 @@ Resolved by rule, listed for review:
 | `num-conv` | 0.2.2 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/num-conv |
 | `once_cell` | 1.21.4 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/matklad/once_cell |
 | `once_cell_polyfill` | 1.70.2 | CLI: windows-x86_64 | https://github.com/polyfill-rs/once_cell_polyfill |
-| `openssl-probe` | 0.2.2 | CLI: linux-x86_64 | https://github.com/rustls/openssl-probe |
+| `openssl-probe` | 0.2.2 | CLI: linux-x86_64; desktop: linux-x86_64 | https://github.com/rustls/openssl-probe |
 | `parking_lot` | 0.12.5 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | 0.9.12 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/Amanieu/parking_lot |
 | `percent-encoding` | 2.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/servo/rust-url/ |
-| `pkg-config` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64 | https://github.com/rust-lang/pkg-config-rs |
+| `pkg-config` | 0.3.34 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/pkg-config-rs |
 | `png` | 0.18.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/image-rs/image-png |
 | `powerfmt` | 0.2.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/jhpratt/powerfmt |
 | `proc-macro-crate` | 1.3.1 | desktop: linux-x86_64 | https://github.com/bkchr/proc-macro-crate |
@@ -163,14 +163,14 @@ Resolved by rule, listed for review:
 | `regex` | 1.13.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
 | `regex-automata` | 0.4.18 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
 | `regex-syntax` | 0.8.11 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rust-lang/regex |
-| `reqwest` | 0.13.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/reqwest |
+| `reqwest` | 0.13.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/reqwest |
 | `rustc_version` | 0.4.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/djc/rustc-version-rs |
-| `rustls-pki-types` | 1.16.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/pki-types |
-| `rustls-platform-verifier` | 0.7.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls-platform-verifier |
+| `rustls-pki-types` | 1.16.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/pki-types |
+| `rustls-platform-verifier` | 0.7.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls-platform-verifier |
 | `scoped-tls` | 1.0.1 | desktop: linux-x86_64 | https://github.com/alexcrichton/scoped-tls |
 | `scopeguard` | 1.2.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/bluss/scopeguard |
-| `security-framework` | 3.7.0 | CLI: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
-| `security-framework-sys` | 2.17.0 | CLI: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
+| `security-framework` | 3.7.0 | CLI: macos-aarch64; desktop: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
+| `security-framework-sys` | 2.17.0 | CLI: macos-aarch64; desktop: macos-aarch64 | https://github.com/kornelski/rust-security-framework |
 | `semver` | 1.0.28 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/semver |
 | `serde` | 1.0.229 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/serde-rs/serde |
 | `serde-untagged` | 0.1.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dtolnay/serde-untagged |
@@ -211,7 +211,7 @@ Resolved by rule, listed for review:
 | `time` | 0.3.55 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
 | `time-core` | 0.1.9 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
 | `time-macros` | 0.2.32 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/time-rs/time |
-| `tokio-rustls` | 0.26.6 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/tokio-rustls |
+| `tokio-rustls` | 0.26.6 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/tokio-rustls |
 | `toml` | 0.8.2 | desktop: linux-x86_64 | https://github.com/toml-rs/toml |
 | `toml` | 1.1.8+spec-1.1.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/toml-rs/toml |
 | `toml_datetime` | 0.6.3 | desktop: linux-x86_64 | https://github.com/toml-rs/toml |
@@ -331,10 +331,10 @@ Resolved by rule, listed for review:
 | `tracing-core` | 0.1.36 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
 | `tracing-log` | 0.2.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
 | `tracing-subscriber` | 0.3.23 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tokio-rs/tracing |
-| `try-lock` | 0.2.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/try-lock |
+| `try-lock` | 0.2.5 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/try-lock |
 | `urlpattern` | 0.6.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/denoland/rust-urlpattern |
 | `version-compare` | 0.2.1 | desktop: linux-x86_64 | https://gitlab.com/timvisee/version-compare |
-| `want` | 0.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/want |
+| `want` | 0.3.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/seanmonstar/want |
 | `wayland-backend` | 0.3.17 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
 | `wayland-client` | 0.31.15 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
 | `wayland-protocols` | 0.32.13 | desktop: linux-x86_64 | https://github.com/smithay/wayland-rs |
@@ -388,7 +388,7 @@ Resolved by rule, listed for review:
 | `uuid` | 1.29.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/uuid-rs/uuid |
 | `window-vibrancy` | 0.8.1 | desktop: macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/tauri-plugin-vibrancy |
 | `wry` | 0.57.1 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/tauri-apps/wry |
-| `zeroize` | 1.9.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
+| `zeroize` | 1.9.2 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/RustCrypto/utils |
 
 ### `Unicode-3.0` (18)
 
@@ -460,23 +460,23 @@ Resolved by rule, listed for review:
 |---|---|---|---|
 | `alloc-no-stdlib` | 3.0.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `alloc-stdlib` | 0.3.0 | desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dropbox/rust-alloc-no-stdlib |
-| `subtle` | 2.6.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dalek-cryptography/subtle |
+| `subtle` | 2.6.1 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/dalek-cryptography/subtle |
 
 ### `Apache-2.0 OR ISC OR MIT` (3)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `hyper-rustls` | 0.27.11 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/hyper-rustls |
-| `rustls` | 0.23.49 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls |
-| `rustls-native-certs` | 0.8.5 | CLI: linux-x86_64 | https://github.com/rustls/rustls-native-certs |
+| `hyper-rustls` | 0.27.11 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/hyper-rustls |
+| `rustls` | 0.23.49 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/rustls |
+| `rustls-native-certs` | 0.8.5 | CLI: linux-x86_64; desktop: linux-x86_64 | https://github.com/rustls/rustls-native-certs |
 
 ### `ISC` (3)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
 | `libloading` | 0.7.4 | desktop: linux-x86_64 | https://github.com/nagisa/rust_libloading/ |
-| `rustls-webpki` | 0.103.17 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/webpki |
-| `untrusted` | 0.9.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/briansmith/untrusted |
+| `rustls-webpki` | 0.103.17 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/rustls/webpki |
+| `untrusted` | 0.9.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/briansmith/untrusted |
 
 ### `MIT OR Apache-2.0 OR Zlib` (3)
 
@@ -510,13 +510,13 @@ Resolved by rule, listed for review:
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `aws-lc-rs` | 1.20.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
+| `aws-lc-rs` | 1.20.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
 
 ### `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` (1)
 
 | Crate | Version | Scope | Repository |
 |---|---|---|---|
-| `aws-lc-sys` | 0.48.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
+| `aws-lc-sys` | 0.48.0 | CLI: linux-x86_64, macos-aarch64, windows-x86_64; desktop: linux-x86_64, macos-aarch64, windows-x86_64 | https://github.com/aws/aws-lc-rs |
 
 ### `BSD-3-Clause AND MIT` (1)
 
@@ -574,7 +574,7 @@ Resolved by rule, listed for review:
 
 ## Optional Vulkan compute backend (builds with `--features vulkan` only)
 
-The experimental Vulkan compute backend (Phase 1) is compiled only with the optional `vulkan` Cargo feature, which is off by default and not enabled in the 0.2.1 release downloads. It adds these crates to a `--features vulkan` build:
+The experimental Vulkan compute backend is compiled only with the optional `vulkan` Cargo feature, which is off by default and not enabled in the 0.2.2 release downloads. It adds these crates to a `--features vulkan` build:
 
 | Crate | Version | License | License used | Copyright / attribution | Repository |
 |---|---|---|---|---|---|

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pulled-models"
+description = "Enables the pulled_models command without any pre-configured scope."
+commands.allow = ["pulled_models"]
+
+[[permission]]
+identifier = "deny-pulled-models"
+description = "Denies the pulled_models command without any pre-configured scope."
+commands.deny = ["pulled_models"]

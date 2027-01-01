@@ -1,0 +1,142 @@
+#version 450
+// Dequantize a quantized weight matrix to packed F16 pairs for cooperative-matrix products,
+// padding rows to kpad columns and the row count to rpad rows with zeros.
+// Input: rows x k (row-major) GGUF blocks. Output: rpad x kpad (row-major), two F16 values per
+// 32-bit word, the same layout as f32_to_f16. kpad is a multiple of 16.
+// Types: 0 Q4_0, 1 Q4_1, 2 Q5_0, 3 Q5_1, 4 Q8_0, 5 Q2_K, 6 Q3_K, 7 Q4_K, 8 Q5_K, 9 Q6_K.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1) buffer Output { uint outs[]; };
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(push_constant) uniform Params { uint k; uint rows; uint kpad; uint rpad; uint kind; } pc;
+
+uint load_u32(uint b) {
+    return load_u8(b) | (load_u8(b + 1u) << 8u) | (load_u8(b + 2u) << 16u) | (load_u8(b + 3u) << 24u);
+}
+
+void scale_min(uint scales_base, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = load_u8(scales_base + j) & 63u;
+        m = load_u8(scales_base + j + 4u) & 63u;
+    } else {
+        sc = (load_u8(scales_base + j + 4u) & 0xfu) | ((load_u8(scales_base + j - 4u) >> 6u) << 4u);
+        m = (load_u8(scales_base + j + 4u) >> 4u) | ((load_u8(scales_base + j) >> 6u) << 4u);
+    }
+}
+
+float dequant(uint row, uint c) {
+    uint e = row * pc.k + c;
+    if (pc.kind <= 4u) {
+        uint b = e / 32u;
+        uint j = e % 32u;
+        uint packed_j = j & 15u;
+        uint shift = j < 16u ? 0u : 4u;
+        if (pc.kind == 0u) {
+            uint bb = b * 18u;
+            uint q = (load_u8(bb + 2u + packed_j) >> shift) & 0xfu;
+            return float(int(q) - 8) * load_f16(bb);
+        } else if (pc.kind == 1u) {
+            uint bb = b * 20u;
+            uint q = (load_u8(bb + 4u + packed_j) >> shift) & 0xfu;
+            return load_f16(bb) * float(q) + load_f16(bb + 2u);
+        } else if (pc.kind == 2u) {
+            uint bb = b * 22u;
+            uint qh = load_u32(bb + 2u);
+            uint q = ((load_u8(bb + 6u + packed_j) >> shift) & 0xfu) | (((qh >> j) & 1u) << 4u);
+            return load_f16(bb) * float(int(q) - 16);
+        } else if (pc.kind == 3u) {
+            uint bb = b * 24u;
+            uint qh = load_u32(bb + 4u);
+            uint q = ((load_u8(bb + 8u + packed_j) >> shift) & 0xfu) | (((qh >> j) & 1u) << 4u);
+            return load_f16(bb) * float(q) + load_f16(bb + 2u);
+        }
+        uint bb = b * 34u;
+        return load_f16(bb) * float(load_i8(bb + 2u + j));
+    }
+
+    uint b = e / 256u;
+    uint j = e % 256u;
+    if (pc.kind == 5u) {
+        uint bb = b * 84u;
+        uint h = j / 128u;
+        uint s = (j % 128u) / 32u;
+        uint sc = load_u8(bb + j / 16u);
+        uint q = (load_u8(bb + 16u + h * 32u + (j % 32u)) >> (2u * s)) & 3u;
+        return load_f16(bb + 80u) * float(sc & 0xfu) * float(q)
+            - load_f16(bb + 82u) * float(sc >> 4u);
+    } else if (pc.kind == 6u) {
+        uint bb = b * 110u;
+        uint sb = bb + 96u;
+        uint is = j / 16u;
+        uint h = j / 128u;
+        uint sh = (j % 128u) / 32u;
+        uint a0 = load_u32(sb);
+        uint a1 = load_u32(sb + 4u);
+        uint tmp = load_u32(sb + 8u);
+        uint word;
+        if (is < 4u) {
+            word = (a0 & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4u);
+        } else if (is < 8u) {
+            word = (a1 & 0x0f0f0f0fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+        } else if (is < 12u) {
+            word = ((a0 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+        } else {
+            word = ((a1 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+        }
+        uint sc = (word >> ((is & 3u) * 8u)) & 0xffu;
+        uint q = (load_u8(bb + 32u + h * 32u + (j % 32u)) >> (2u * sh)) & 3u;
+        // The high-bit mask advances once per 32 weights.
+        uint m = 1u << (j / 32u);
+        bool hbit = (load_u8(bb + (j & 31u)) & m) != 0u;
+        return load_f16(bb + 108u) * (float(sc) - 32.0) * (float(q) - (hbit ? 0.0 : 4.0));
+    } else if (pc.kind == 7u || pc.kind == 8u) {
+        bool five = pc.kind == 8u;
+        uint bb = b * (five ? 176u : 144u);
+        uint g = j / 64u;
+        uint sub = j / 32u;
+        uint l = j % 32u;
+        uint sc; uint m;
+        scale_min(bb + 4u, sub, sc, m);
+        uint qs = bb + (five ? 48u : 16u) + g * 32u + l;
+        uint q = (load_u8(qs) >> ((j % 64u) < 32u ? 0u : 4u)) & 0xfu;
+        if (five) {
+            uint bit = 1u << sub;
+            if ((load_u8(bb + 16u + l) & bit) != 0u) {
+                q += 16u;
+            }
+        }
+        return load_f16(bb) * float(sc) * float(q) - load_f16(bb + 2u) * float(m);
+    }
+    uint bb = b * 210u;
+    uint h = j / 128u;
+    uint part = (j % 128u) / 32u;
+    uint l = j % 32u;
+    uint low = load_u8(bb + h * 64u + l + ((part & 1u) != 0u ? 32u : 0u));
+    uint nib = part < 2u ? (low & 0xfu) : (low >> 4u);
+    uint high = (load_u8(bb + 128u + h * 32u + l) >> (2u * part)) & 3u;
+    int q = int(nib | (high << 4u)) - 32;
+    return load_f16(bb + 208u) * float(load_i8(bb + 192u + j / 16u)) * float(q);
+}
+
+float value_at(uint i) {
+    uint r = i / pc.kpad;
+    uint c = i % pc.kpad;
+    if (r < pc.rows && c < pc.k) {
+        return dequant(r, c);
+    }
+    return 0.0;
+}
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    uint pairs = pc.rpad * pc.kpad / 2u;
+    if (pair >= pairs) {
+        return;
+    }
+    outs[pair] = packHalf2x16(vec2(value_at(pair * 2u), value_at(pair * 2u + 1u)));
+}

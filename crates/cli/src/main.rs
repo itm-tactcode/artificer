@@ -82,7 +82,7 @@ enum Commands {
         #[arg(long)]
         kv_f16: bool,
         /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
-        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// Vulkan compute backend; needs `--features vulkan`), or `auto` (Vulkan when
         /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
         #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
@@ -116,7 +116,7 @@ enum Commands {
         #[arg(long)]
         kv_f16: bool,
         /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
-        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// Vulkan compute backend; needs `--features vulkan`), or `auto` (Vulkan when
         /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
         #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
@@ -157,7 +157,7 @@ enum Commands {
         #[arg(long)]
         kv_f16: bool,
         /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
-        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// Vulkan compute backend; needs `--features vulkan`), or `auto` (Vulkan when
         /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
         #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long)]
         kv_f16: bool,
         /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
-        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// Vulkan compute backend; needs `--features vulkan`), or `auto` (Vulkan when
         /// available, otherwise CPU).
         /// Overrides `ARTIFICER_BACKEND` when set.
         #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
@@ -255,7 +255,7 @@ enum Commands {
         #[arg(long)]
         kv_f16: bool,
         /// Compute backend: `cpu` (default), `cuda` (needs `--features cuda`), `vulkan` (experimental
-        /// Vulkan compute backend, Phase 1; needs `--features vulkan`), or `auto` (Vulkan when
+        /// Vulkan compute backend; needs `--features vulkan`), or `auto` (Vulkan when
         /// available, otherwise CPU).
         #[arg(long, value_name = "cpu|cuda|vulkan|auto")]
         backend: Option<String>,
@@ -437,7 +437,7 @@ fn run() -> Result<()> {
         Commands::Rm { reference } => {
             let store = artificer_cli::model_store::store_dir()?;
             let mut out = std::io::stdout().lock();
-            artificer_cli::model_store::remove(&store, &reference, &mut out)
+            artificer_cli::model_store::remove_reporting_wait(&store, &reference, &mut out)
         }
         Commands::Perplexity {
             model,

@@ -21,12 +21,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Model downloads (`artificer pull`) are the only network code in the CLI and sit behind the
-# `pull` feature. The local model store (`ls`, `rm`, resolving pulled refs) is always built.
-sha2 = { version = "0.10", optional = true }
-reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
-    "blocking",
-    "rustls",
-] }
+# `pull` feature, which turns on downloads in the shared model crate. The local model store
+# (`ls`, `rm`, resolving pulled refs) is always built.
+artificer-models = { path = "../models", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -40,7 +37,7 @@ gguf = { workspace = true, features = ["synth"] }
 
 [features]
 default = ["pull"]
-pull = ["dep:reqwest", "dep:sha2"]
+pull = ["artificer-models/pull"]
 cuda = ["artificer-runtime/cuda", "artificer-core/cuda", "artificer-server/cuda"]
-# Experimental Vulkan compute backend (Phase 1); off by default.
+# Experimental Vulkan compute backend; off by default.
 vulkan = ["artificer-runtime/vulkan", "artificer-core/vulkan"]

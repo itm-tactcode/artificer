@@ -1,4 +1,4 @@
-//! Experimental Vulkan compute backend (Phase 1): `--backend vulkan` and `--backend auto`
+//! Experimental Vulkan compute backend: `--backend vulkan` and `--backend auto`
 //! through the real `artificer` binary, on a synthetic GGUF.
 
 use std::path::PathBuf;

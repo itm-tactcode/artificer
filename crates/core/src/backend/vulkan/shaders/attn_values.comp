@@ -1,0 +1,41 @@
+#version 450
+// Attention output: out[r][h][d] = sum_t probs[r][h][t] * V[start + t][h_kv][d].
+// One invocation per (query row, head, dimension).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Probs { float probs[]; };
+layout(set = 0, binding = 1) readonly buffer VCache { float vc[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint pos0;
+    uint start;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint stride;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint q_dim = pc.n_head * pc.head_dim;
+    uint r = gid / q_dim;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint hd = gid % q_dim;
+    uint h = hd / pc.head_dim;
+    uint d = hd % pc.head_dim;
+    uint kv_mul = pc.n_head / pc.n_head_kv;
+    uint h_kv = h / kv_mul;
+    uint kv_dim = pc.n_head_kv * pc.head_dim;
+    uint len = pc.pos0 + r - pc.start + 1u;
+    uint pbase = (r * pc.n_head + h) * pc.stride;
+    float acc = 0.0;
+    for (uint t = 0u; t < len; ++t) {
+        acc += probs[pbase + t] * vc[(pc.start + t) * kv_dim + h_kv * pc.head_dim + d];
+    }
+    outs[gid] = acc;
+}

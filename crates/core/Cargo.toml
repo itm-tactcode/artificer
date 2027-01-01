@@ -29,6 +29,6 @@ gguf = { workspace = true, features = ["synth"] }
 default = []
 # Optional CUDA backend (device GEMV/GEMM via cuBLAS dlopen). CPU path never requires CUDA.
 cuda = []
-# Experimental Vulkan compute backend (Phase 1): native Vulkan 1.3 compute via `ash`
+# Experimental Vulkan compute backend: native Vulkan 1.3 compute via `ash`
 # (loader opened at run time). Off by default; CPU and CUDA builds never link or load Vulkan.
 vulkan = ["dep:ash"]

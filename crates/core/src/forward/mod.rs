@@ -6,6 +6,8 @@ mod prefill;
 mod prefill_cpu;
 mod scratch;
 mod splice;
+#[cfg(feature = "vulkan")]
+mod vulkan_resident;
 pub(crate) mod weights;
 
 pub use prefill::{PrefillCancel, PrefillStatus};
@@ -83,6 +85,34 @@ impl LlamaModel {
                     scratch,
                     compute_logits,
                 );
+            }
+        }
+
+        // Device-resident Vulkan layers: every layer runs as one submission with the KV
+        // cache kept on the device. Unsupported models fall through to the per-operation path.
+        #[cfg(feature = "vulkan")]
+        if backend.kind() == crate::backend::BackendKind::Vulkan {
+            let cfg = &self.config;
+            let n_embd = cfg.n_embd as usize;
+            if pos < cfg.n_ctx as usize && (token as usize) < cfg.n_vocab as usize {
+                let data = self.tensor_bytes(&self.token_embd)?;
+                let mut x = vec![0.0f32; n_embd];
+                dequantize(
+                    data,
+                    self.token_embd.ty,
+                    token as usize * n_embd,
+                    n_embd,
+                    &mut x,
+                )?;
+                if cfg.scale_embeddings {
+                    scale_inplace(&mut x, (n_embd as f32).sqrt());
+                }
+                let saved = scratch.x[..n_embd].to_vec();
+                scratch.x[..n_embd].copy_from_slice(&x);
+                if vulkan_resident::decode_layers(self, pos, cache, scratch, backend)? {
+                    return self.forward_tail(scratch, compute_logits, backend);
+                }
+                scratch.x[..n_embd].copy_from_slice(&saved);
             }
         }
 
@@ -197,6 +227,17 @@ impl LlamaModel {
             }
         }
 
+        self.forward_tail(scratch, compute_logits, backend)
+    }
+
+    /// Final norm and optional LM head.
+    pub(super) fn forward_tail<'a>(
+        &self,
+        scratch: &'a mut ForwardScratch,
+        compute_logits: bool,
+        backend: &dyn crate::backend::Backend,
+    ) -> Result<Option<&'a [f32]>> {
+        let cfg = &self.config;
         // Final norm (+ optional LM head). Prefill skips the vocab matmul until the
         // last prompt token — Nemotron vocab is 131k so this dominates TTFT otherwise.
         apply_norm(

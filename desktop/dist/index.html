@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="empty-state.css">
   <link rel="stylesheet" href="runtime-watch.css">
   <link rel="stylesheet" href="images.css">
+  <link rel="stylesheet" href="model-pull.css">
 </head>
 <body>
   <!-- Resting markup is state 1 (no model) of the first-launch empty state. app-state.js
@@ -47,7 +48,7 @@
       <div class="transcript" aria-label="Transcript" data-empty>
         <div class="empty-state" data-empty-state>
           <p class="empty-state-line" data-empty-line>Choose a .gguf model file with <span class="ref-change">Change</span> to start.</p>
-          <p class="empty-state-sub" data-empty-sub>Artificer runs models on this computer. It doesn’t download any.</p>
+          <p class="empty-state-sub" data-empty-sub>Artificer runs models on this computer. It downloads a model only when you choose Pull.</p>
           <p class="empty-state-detail" role="alert" data-empty-detail hidden></p>
           <button type="button" class="empty-state-action" data-empty-retry hidden>Retry</button>
         </div>
@@ -65,5 +66,6 @@
   <script src="runtime-watch.js"></script>
   <script src="images.js"></script>
   <script src="app.js"></script>
+  <script src="model-pull.js"></script>
 </body>
 </html>

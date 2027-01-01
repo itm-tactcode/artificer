@@ -425,18 +425,389 @@ pub fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Reads `manifest.json`. A missing manifest is an empty store.
+/// Retry budget shared by manifest reads and replacements: at most eight attempts,
+/// with waits of 5, 10, 20, 40, 50, 50 and 50 ms (225 ms in total).
+struct ManifestRetry {
+    attempt: u32,
+    delay: std::time::Duration,
+}
+
+impl ManifestRetry {
+    fn new() -> Self {
+        Self {
+            attempt: 1,
+            delay: std::time::Duration::from_millis(5),
+        }
+    }
+
+    #[cfg(unix)]
+    /// Waits before another attempt after the manifest was replaced between the
+    /// metadata check and the open. This can be an ordinary replacement by a
+    /// writer, so it is retried on Unix, within the same budget.
+    fn wait_changed(&mut self) -> bool {
+        if self.attempt < 8 {
+            self.attempt += 1;
+            std::thread::sleep(self.delay);
+            self.delay = (self.delay * 2).min(std::time::Duration::from_millis(50));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits before another attempt if the error is temporary. On Windows:
+    /// - 5, ERROR_ACCESS_DENIED: can occur while the file is being replaced or deleted.
+    /// - 32, ERROR_SHARING_VIOLATION: another handle has the file open without
+    ///   allowing the requested access.
+    /// - 33, ERROR_LOCK_VIOLATION: another handle has locked part of the file.
+    ///
+    /// These usually clear once the other operation closes its handle. A missing
+    /// file is retried only if it was found earlier in the same read. Other errors,
+    /// and every error on other platforms, are not retried.
+    fn wait(&mut self, e: &std::io::Error, retry_not_found: bool) -> bool {
+        #[cfg(windows)]
+        {
+            let transient = matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                || (retry_not_found && e.kind() == std::io::ErrorKind::NotFound);
+            if self.attempt < 8 && transient {
+                self.attempt += 1;
+                std::thread::sleep(self.delay);
+                self.delay = (self.delay * 2).min(std::time::Duration::from_millis(50));
+                return true;
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (e, retry_not_found);
+            false
+        }
+    }
+}
+
+fn replace_manifest(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut retry = ManifestRetry::new();
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if retry.wait(&e, false) => continue,
+            result => return result,
+        }
+    }
+}
+
+enum ManifestReadError {
+    Io(std::io::Error),
+    Invalid(anyhow::Error),
+    /// The opened file is not the one symlink_metadata saw.
+    #[cfg(unix)]
+    Changed,
+}
+
+impl From<std::io::Error> for ManifestReadError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn manifest_link_error() -> ManifestReadError {
+    ManifestReadError::Invalid(anyhow!(
+        "model store manifest.json is a symlink or reparse point; refusing to read it"
+    ))
+}
+
+fn check_manifest_not_link(meta: &fs::Metadata) -> Result<(), ManifestReadError> {
+    // On Windows this pre-open check only catches links that the file type reports.
+    // Other reparse points are classified by tag on the opened handle.
+    if meta.file_type().is_symlink() {
+        return Err(manifest_link_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unexpected_cfgs)]
+mod unsupported_manifest_arch {
+    #[cfg(any(target_arch = "alpha", target_arch = "hppa"))]
+    compile_error!("manifest open flags and ELOOP are not defined for Linux on alpha or PA-RISC");
+}
+
+/// O_NOFOLLOW so opening manifest.json fails instead of following a symlink
+/// swapped in after the metadata check. The value depends on the target.
+/// libc is not a dependency of this crate, including without default features.
+#[cfg(unix)]
+const MANIFEST_O_NOFOLLOW: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if cfg!(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )) {
+            0x8000
+        } else {
+            0x20000
+        }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    {
+        compile_error!("MANIFEST_O_NOFOLLOW is not defined for this Unix target")
+    }
+};
+
+#[cfg(unix)]
+fn is_nofollow_symlink_error(e: &std::io::Error) -> bool {
+    let eloop = {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+                90
+            } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+                62
+            } else {
+                40
+            }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            62
+        }
+        #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+        {
+            90
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "solaris",
+            target_os = "illumos"
+        )))]
+        {
+            -1
+        }
+    };
+    e.raw_os_error() == Some(eloop)
+}
+
+#[cfg(any(windows, test))]
+fn is_rejected_manifest_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+    // AppExecLink, an application execution alias, does not have the name-surrogate bit.
+    tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 || tag == IO_REPARSE_TAG_APPEXECLINK
+}
+
+/// Rejects a Windows name-surrogate reparse point, such as a symlink or junction,
+/// and an AppExecLink. Other reparse points, including OneDrive placeholders and
+/// deduplicated files, are not links and are allowed. The tag comes from
+/// GetFileInformationByHandleEx(FileAttributeTagInfo) on the handle opened with
+/// FILE_FLAG_OPEN_REPARSE_POINT.
+#[cfg(windows)]
+fn check_manifest_reparse_tag(file: &fs::File) -> Result<(), ManifestReadError> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(());
+    }
+
+    #[repr(C)]
+    struct FileAttributeTagInfo {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut info = FileAttributeTagInfo {
+        file_attributes: 0,
+        reparse_tag: 0,
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO,
+            (&mut info as *mut FileAttributeTagInfo).cast(),
+            std::mem::size_of::<FileAttributeTagInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if is_rejected_manifest_reparse_tag(info.reparse_tag) {
+        return Err(manifest_link_error());
+    }
+    Ok(())
+}
+
+fn read_manifest_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, ManifestReadError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ManifestReadError::Invalid(anyhow!(
+            "model store manifest is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+type BeforeManifestOpen = Box<dyn FnMut(&Path)>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static BEFORE_MANIFEST_OPEN: std::cell::RefCell<Option<BeforeManifestOpen>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One attempt to read manifest.json at path, without the store path check.
+fn read_manifest_attempt(
+    path: &Path,
+    seen: &mut bool,
+) -> Result<Option<Vec<u8>>, ManifestReadError> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if !*seen && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    *seen = true;
+    check_manifest_not_link(&before)?;
+
+    #[cfg(all(test, unix))]
+    BEFORE_MANIFEST_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
+
+    let options = &mut fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(MANIFEST_O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if is_nofollow_symlink_error(&e) => return Err(manifest_link_error()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    check_manifest_not_link(&meta)?;
+    #[cfg(windows)]
+    check_manifest_reparse_tag(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != meta.dev() || before.ino() != meta.ino() {
+            return Err(ManifestReadError::Changed);
+        }
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestReadError::Invalid(anyhow!(
+            "model store manifest is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    read_manifest_bytes(&file).map(Some)
+}
+
+/// Reads manifest.json. A missing manifest is an empty store.
 pub fn read_manifest(store: &Path) -> Result<Manifest> {
     let path = safe_join(store, Path::new(MANIFEST_FILE))?;
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Manifest::default()),
-        Err(e) => return Err(e).context("reading the model store manifest"),
+    let mut retry = ManifestRetry::new();
+    let mut seen = false;
+    let bytes = loop {
+        match read_manifest_attempt(&path, &mut seen) {
+            Ok(Some(bytes)) => break bytes,
+            Ok(None) => return Ok(Manifest::default()),
+            Err(ManifestReadError::Io(e)) => {
+                if !retry.wait(&e, seen) {
+                    return Err(e).context("reading the model store manifest");
+                }
+            }
+            Err(ManifestReadError::Invalid(e)) => return Err(e),
+            #[cfg(unix)]
+            Err(ManifestReadError::Changed) => {
+                if !retry.wait_changed() {
+                    bail!("model store manifest.json changed while it was being opened");
+                }
+            }
+        }
     };
-    if meta.len() > MAX_MANIFEST_BYTES {
-        bail!("model store manifest is larger than {MAX_MANIFEST_BYTES} bytes");
-    }
-    let bytes = fs::read(&path).context("reading the model store manifest")?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).context("model store manifest.json is not valid")?;
     // Every stored relative path must still be safe.
@@ -461,20 +832,105 @@ fn check_relative(rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes `manifest.json` atomically: temporary file, `sync_all`, rename.
+/// Name of the lock file that serializes manifest read-modify-write operations.
+pub const LOCK_FILE: &str = ".lock";
+
+/// Exclusive lock on the model store, held while the manifest is read, changed and
+/// written back, so a pull recording a model and a removal cannot overwrite each
+/// other's change. The lock is released when this value is dropped, and by the
+/// operating system if the process exits while holding it.
+#[derive(Debug)]
+pub struct StoreLock {
+    file: fs::File,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Takes the exclusive store lock, waiting until any other holder (in this process or
+/// another, such as the command line and the desktop app at the same time) releases it.
+/// Uses the standard library file lock: `flock` on Linux and macOS, `LockFileEx` on
+/// Windows.
+pub fn lock_store(store: &Path) -> Result<StoreLock> {
+    fs::create_dir_all(store).context("creating the model store directory")?;
+    acquire_store_lock(store, false)
+}
+
+fn acquire_store_lock(store: &Path, report_wait: bool) -> Result<StoreLock> {
+    let path = safe_join(store, Path::new(LOCK_FILE))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .context("opening the model store lock")?;
+    if report_wait {
+        match file.try_lock() {
+            Ok(()) => return Ok(StoreLock { file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                eprintln!("waiting for a pull in progress…");
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).context("locking the model store");
+            }
+        }
+    }
+    file.lock().context("locking the model store")?;
+    Ok(StoreLock { file })
+}
+
+/// Writes `manifest.json` atomically: a temporary file with a name no other writer
+/// uses, `sync_all`, then a rename over `manifest.json`. Callers that read, change and
+/// write the manifest hold the store lock across all three steps.
 pub fn write_manifest(store: &Path, manifest: &Manifest) -> Result<()> {
     fs::create_dir_all(store).context("creating the model store directory")?;
     let path = safe_join(store, Path::new(MANIFEST_FILE))?;
-    let tmp = safe_join(store, Path::new("manifest.json.tmp"))?;
     let mut bytes = serde_json::to_vec_pretty(manifest)?;
     bytes.push(b'\n');
-    {
-        let mut f = fs::File::create(&tmp).context("writing the model store manifest")?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+    let (tmp, mut f) = create_manifest_temp(store)?;
+    let written = f
+        .write_all(&bytes)
+        .and_then(|()| f.sync_all())
+        .context("writing the model store manifest");
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    replace_file(&tmp, &path).context("updating the model store manifest")?;
+    // `rename` replaces an existing destination on Unix, and on Windows it uses
+    // `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`, so readers see the old or the new
+    // manifest, never a missing one.
+    if let Err(e) = replace_manifest(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).context("updating the model store manifest");
+    }
     Ok(())
+}
+
+/// Creates a new temporary manifest file with a unique name,
+/// `manifest.json.<pid>.<counter>.tmp`, failing rather than opening an existing file.
+fn create_manifest_temp(store: &Path) -> Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("manifest.json.{}.{n}.tmp", std::process::id());
+        let tmp = safe_join(store, Path::new(&name))?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("writing the model store manifest"),
+        }
+    }
+    bail!("could not create a temporary file for the model store manifest")
 }
 
 /// Renames `from` over `to`, replacing `to` if it exists (Windows rename does not replace).
@@ -649,9 +1105,31 @@ pub fn resolve_arg(arg: PathBuf) -> Result<PathBuf> {
 /// `artificer rm <ref>`. Removes the model file, its partial download if any, its
 /// companion projector when no other entry uses it, and the manifest entry.
 pub fn remove(store: &Path, query: &str, out: &mut dyn Write) -> Result<()> {
+    remove_inner(store, query, out, false)
+}
+
+/// Like remove, but prints a line to stderr if another operation holds the store
+/// lock, before waiting for it.
+pub fn remove_reporting_wait(store: &Path, query: &str, out: &mut dyn Write) -> Result<()> {
+    remove_inner(store, query, out, true)
+}
+
+fn remove_inner(store: &Path, query: &str, out: &mut dyn Write, report_wait: bool) -> Result<()> {
     if query.contains('\\') || query.contains("..") || query.chars().any(char::is_control) {
         bail!("invalid model reference {query:?}");
     }
+    // Hold the store lock from reading the manifest until it is written back, so a pull
+    // that records another model at the same time cannot write back an older manifest.
+    // Removing from a store that does not exist reports the usual error and creates
+    // nothing.
+    if let Err(e) = fs::symlink_metadata(store) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let manifest = read_manifest(store)?;
+            find_entry(&manifest, query)?;
+            bail!("no pulled model matches {query:?}");
+        }
+    }
+    let _lock = acquire_store_lock(store, report_wait)?;
     let mut manifest = read_manifest(store)?;
     let entry = find_entry(&manifest, query)?.clone();
     let idx = manifest
@@ -798,5 +1276,257 @@ mod tests {
         for file in ["console.gguf", "com10.gguf", "null.gguf", "m.gguf"] {
             assert!(validate_file(file).is_ok(), "file {file:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod remove_store_tests {
+    use super::*;
+
+    #[test]
+    fn removing_from_a_missing_store_creates_nothing() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = std::env::temp_dir().join(format!(
+            "artificer-missing-remove-{}-{nonce}",
+            std::process::id()
+        ));
+        assert!(!store.exists());
+        for reporting in [false, true] {
+            let err = if reporting {
+                remove_reporting_wait(&store, "org/repo:m.gguf", &mut Vec::new()).unwrap_err()
+            } else {
+                remove(&store, "org/repo:m.gguf", &mut Vec::new()).unwrap_err()
+            };
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{:#}",
+                    find_entry(&Manifest::default(), "org/repo:m.gguf").unwrap_err()
+                )
+            );
+            assert!(!store.exists());
+        }
+
+        fs::create_dir_all(&store).unwrap();
+        let held = lock_store(&store).unwrap();
+        let s = store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let r = remove_reporting_wait(&s, "org/repo:m.gguf", &mut Vec::new());
+            tx.send(r.is_err()).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        drop(held);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        t.join().unwrap();
+        fs::remove_dir_all(&store).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod manifest_read_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn with_store(name: &str, f: impl FnOnce(&Path)) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = std::env::temp_dir().join(format!(
+            "artificer-manifest-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&store).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&store)));
+        let _ = fs::remove_dir_all(&store);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn invalid_json_manifest_is_an_error() {
+        with_store("invalid", |store| {
+            fs::write(store.join(MANIFEST_FILE), b"{not valid json").unwrap();
+            let err = read_manifest(store).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("model store manifest.json is not valid"),
+                "{err:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_manifest_is_rejected() {
+        with_store("oversized", |store| {
+            let file = fs::File::create(store.join(MANIFEST_FILE)).unwrap();
+            file.set_len(MAX_MANIFEST_BYTES + 1).unwrap();
+            let err = read_manifest(store).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("model store manifest is larger than"),
+                "{err:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn manifest_of_exactly_max_bytes_is_accepted() {
+        with_store("exact-max", |store| {
+            let mut data = br#"{"version":1,"models":[]}"#.to_vec();
+            data.resize(MAX_MANIFEST_BYTES as usize, b' ');
+            fs::write(store.join(MANIFEST_FILE), &data).unwrap();
+            let manifest = read_manifest(store).unwrap();
+            assert!(manifest.models.is_empty());
+        });
+    }
+
+    #[test]
+    fn bounded_read_rejects_more_than_max_bytes() {
+        let reader = std::io::repeat(b' ').take(MAX_MANIFEST_BYTES + 1);
+        match read_manifest_bytes(reader) {
+            Err(ManifestReadError::Invalid(err)) => {
+                assert!(
+                    format!("{err:#}").contains("model store manifest is larger than"),
+                    "{err:#}"
+                );
+            }
+            Err(_) => panic!("expected the size limit error"),
+            Ok(bytes) => panic!("expected rejection, read {} bytes", bytes.len()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_is_rejected() {
+        with_store("symlink", |store| {
+            let target = store.join("target.json");
+            fs::write(&target, br#"{"version":1,"models":[]}"#).unwrap();
+            let path = store.join(MANIFEST_FILE);
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            // safe_join rejects a symlink that is already in place, so call the
+            // open path directly to reach the no-follow check.
+            let mut seen = false;
+            match read_manifest_attempt(&path, &mut seen) {
+                Err(ManifestReadError::Invalid(err)) => {
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains("model store manifest.json is a symlink or reparse point"),
+                        "{msg}"
+                    );
+                    assert!(!msg.contains("crosses a symlink"), "{msg}");
+                }
+                Err(_) => panic!("expected the symlink rejection"),
+                Ok(_) => panic!("expected the symlinked manifest to be rejected"),
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    struct ClearBeforeOpen;
+
+    #[cfg(unix)]
+    impl Drop for ClearBeforeOpen {
+        fn drop(&mut self) {
+            BEFORE_MANIFEST_OPEN.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn before_open(hook: impl FnMut(&Path) + 'static) -> ClearBeforeOpen {
+        BEFORE_MANIFEST_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        ClearBeforeOpen
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_swapped_for_symlink_before_open_is_rejected() {
+        with_store("swap-symlink", |store| {
+            let path = store.join(MANIFEST_FILE);
+            fs::write(&path, br#"{"version":1,"models":[]}"#).unwrap();
+            // Point the symlink at the same file, so only the no-follow open
+            // detects it and the device and inode comparison does not.
+            let alias = store.join("alias.json");
+            fs::hard_link(&path, &alias).unwrap();
+            let _clear = before_open(move |path| {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(&alias, path).unwrap();
+            });
+            let err = read_manifest(store).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "model store manifest.json is a symlink or reparse point; refusing to read it"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    fn replace_with_manifest(path: &Path, version: u32) {
+        // Create the new file before replacing the old one, so it gets another inode.
+        let tmp = path.with_file_name("replacement.json");
+        fs::write(&tmp, format!(r#"{{"version":{version},"models":[]}}"#)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            fs::symlink_metadata(path).unwrap().ino(),
+            fs::symlink_metadata(&tmp).unwrap().ino()
+        );
+        fs::rename(&tmp, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_replaced_once_before_open_reads_the_new_file() {
+        with_store("swap-once", |store| {
+            fs::write(store.join(MANIFEST_FILE), br#"{"version":1,"models":[]}"#).unwrap();
+            let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = opens.clone();
+            let _clear = before_open(move |path| {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    replace_with_manifest(path, 2);
+                }
+            });
+            let manifest = read_manifest(store).unwrap();
+            assert_eq!(manifest.version, 2);
+            assert_eq!(opens.get(), 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_replaced_before_every_open_is_rejected() {
+        with_store("swap-always", |store| {
+            fs::write(store.join(MANIFEST_FILE), br#"{"version":1,"models":[]}"#).unwrap();
+            let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = opens.clone();
+            let _clear = before_open(move |path| {
+                count.set(count.get() + 1);
+                assert!(
+                    count.get() <= 8,
+                    "manifest read exceeded its attempt budget"
+                );
+                replace_with_manifest(path, 2);
+            });
+            let err = read_manifest(store).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "model store manifest.json changed while it was being opened"
+            );
+            assert_eq!(opens.get(), 8);
+        });
+    }
+
+    #[test]
+    fn manifest_reparse_tags_reject_links_and_execution_aliases() {
+        assert!(is_rejected_manifest_reparse_tag(0xA000_000C)); // symlink
+        assert!(is_rejected_manifest_reparse_tag(0xA000_0003)); // junction
+        assert!(is_rejected_manifest_reparse_tag(0x8000_001B)); // AppExecLink
+        assert!(!is_rejected_manifest_reparse_tag(0x8000_0013)); // deduplicated file
+        assert!(!is_rejected_manifest_reparse_tag(0x9000_001A)); // cloud placeholder
     }
 }

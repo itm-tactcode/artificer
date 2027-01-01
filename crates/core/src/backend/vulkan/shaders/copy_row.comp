@@ -1,0 +1,19 @@
+#version 450
+// Copy one row of `width` floats between buffers, with element offsets given in the push
+// constants. Used to store key and value rows into the device-resident KV cache and to move
+// rows between activation buffers.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Params { uint width; uint src_off; uint dst_off; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.width) {
+        return;
+    }
+    dst[pc.dst_off + i] = src[pc.src_off + i];
+}

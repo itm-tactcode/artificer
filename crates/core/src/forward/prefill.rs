@@ -85,7 +85,7 @@ impl LlamaModel {
         ssm: Option<&mut SsmCache>,
         scratch: &mut ForwardScratch,
         backend: &dyn Backend,
-        cancel: PrefillCancel<'_>,
+        mut cancel: PrefillCancel<'_>,
     ) -> Result<PrefillStatus> {
         if tokens.is_empty() {
             return Err(CoreError::Other("prefill: empty token list".into()));
@@ -107,6 +107,36 @@ impl LlamaModel {
             };
             if tokens.len() >= PREFILL_MIN_BATCH && batched_prefill_supported(self, cache) {
                 return prefill_batched(self, cb, tokens, pos0, cache, ssm, scratch, cancel);
+            }
+        }
+
+        #[cfg(feature = "vulkan")]
+        if backend.kind() == crate::backend::BackendKind::Vulkan {
+            // A Stop requested before the batch starts cancels with nothing processed.
+            let stopped = match cancel.as_mut() {
+                Some(c) => c(),
+                None => false,
+            };
+            if stopped {
+                return Ok(PrefillStatus::Cancelled { processed: 0 });
+            }
+            match super::vulkan_resident::prefill_batched(
+                self,
+                tokens,
+                pos0,
+                cache,
+                scratch,
+                backend,
+                &mut cancel,
+            )? {
+                Some(true) => {
+                    self.forward_tail(scratch, true, backend)?;
+                    return Ok(PrefillStatus::Complete);
+                }
+                Some(false) => {}
+                // Cancelled between layers: the batch is one chunk, so no token of it
+                // counts as processed. Rows already written past the cached length are ignored.
+                None => return Ok(PrefillStatus::Cancelled { processed: 0 }),
             }
         }
 

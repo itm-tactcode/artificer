@@ -1,4 +1,4 @@
-//! Experimental Vulkan compute backend (Phase 1): backend selection and fallback, and
+//! Experimental Vulkan compute backend: backend selection and fallback, and
 //! per-op numerical parity against the CPU reference (F32 matvec and matmul, Q8_0 / Q4_K /
 //! Q6_K matvec, RMSNorm, SiLU, gated SiLU, RoPE in both modes), plus a synthetic-GGUF
 //! forward-pass parity check.
@@ -117,6 +117,17 @@ fn dequant(data: &[u8], ty: TensorType, elem_offset: usize, n: usize) -> Vec<f32
             for (i, o_out) in out.iter_mut().enumerate() {
                 let o = (elem_offset + i) * 4;
                 *o_out = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+            }
+        }
+        TensorType::Q4_0 => {
+            for b in 0..n / 32 {
+                let base = (elem_offset / 32 + b) * 18;
+                let d = f16(u16_at(data, base));
+                for j in 0..16 {
+                    let q = data[base + 2 + j];
+                    out[b * 32 + j] = ((q & 0xF) as i32 - 8) as f32 * d;
+                    out[b * 32 + 16 + j] = ((q >> 4) as i32 - 8) as f32 * d;
+                }
             }
         }
         TensorType::Q8_0 => {
@@ -340,14 +351,13 @@ mod gpu {
         let (k, n) = (256, 8);
         let w = random_tensor_bytes(TensorType::Q4_0, k * n, &mut rng, 0.5, -0.25).unwrap();
         let x = floats(&mut rng, k, 2.0);
-        let mut want = vec![0.0f32; n];
         let mut got = vec![0.0f32; n];
-        CpuBackend
-            .matmul_vec(&w, TensorType::Q4_0, k, n, &x, &mut want)
-            .unwrap();
         vk.matmul_vec(&w, TensorType::Q4_0, k, n, &x, &mut got)
             .unwrap();
-        assert_eq!(got, want, "Q4_0 should run on the CPU reference path");
+        // Q4_0 now runs on the device; compare with the dequantized reference, as for the
+        // other quantized types.
+        let want = reference_matvec(&w, TensorType::Q4_0, k, n, &x);
+        assert_close("Q4_0 matvec k=256 n=8", &got, &want, 1e-4, 1e-4);
     }
 
     #[test]

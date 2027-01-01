@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod client_bridge;
+mod model_pull;
 mod server;
 mod settings;
 mod vision;
@@ -90,6 +91,53 @@ fn chat_stream_images(
         options.unwrap_or_default(),
         limits.unwrap_or_default(),
     )
+}
+
+/// Pulled models in the local model store. Reads the local manifest only; no network.
+#[tauri::command(async)]
+fn pulled_models() -> Result<Vec<model_pull::PulledModel>, String> {
+    model_pull::list_in(&model_pull::store_dir()?)
+}
+
+/// Removes one pulled model (and its projector when no other entry uses it).
+#[tauri::command(async)]
+fn remove_pulled_model(reference: String) -> Result<Vec<model_pull::PulledModel>, String> {
+    model_pull::remove_in(&model_pull::store_dir()?, &reference)
+}
+
+/// Pulls a GGUF, and optionally a projector from the same repository, from Hugging Face.
+/// This is the only desktop command that uses the network, and the window calls it only
+/// when the user clicks Pull. Progress goes to `on_progress`.
+#[tauri::command(async)]
+fn pull_model(
+    on_progress: tauri::ipc::Channel<model_pull::PullProgress>,
+    model: String,
+    file: Option<String>,
+    mmproj: Option<String>,
+    revision: Option<String>,
+) -> Result<model_pull::PullDone, String> {
+    let req = model_pull::request_from_fields(
+        &model,
+        file.as_deref(),
+        mmproj.as_deref(),
+        revision.as_deref(),
+    )?;
+    let store = model_pull::store_dir()?;
+    let opts = artificer_models::pull::PullOptions::production();
+    pulls().pull(&store, &req, opts, move |p| {
+        let _ = on_progress.send(p);
+    })
+}
+
+/// Asks the running pull to stop. The partial download is kept so the next pull resumes it.
+#[tauri::command]
+fn cancel_model_pull() -> bool {
+    pulls().cancel()
+}
+
+fn pulls() -> &'static model_pull::Pulls {
+    static PULLS: std::sync::OnceLock<model_pull::Pulls> = std::sync::OnceLock::new();
+    PULLS.get_or_init(model_pull::Pulls::default)
 }
 
 /// 0.2.0 vision: native picker for PNG or JPEG images. Each is its file name plus a data URL
@@ -353,7 +401,11 @@ fn main() {
             pick_images,
             pick_mmproj,
             clear_mmproj,
-            vision_release_runtime
+            vision_release_runtime,
+            pulled_models,
+            remove_pulled_model,
+            pull_model,
+            cancel_model_pull
         ])
         .build(tauri::generate_context!())
         .expect("error while building Artificer")

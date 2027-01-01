@@ -30,6 +30,8 @@
 # Release path remap (same targets as the local Linux build), applied in a step from the
 # runner's real paths so prefixes match exactly (Linux/macOS: scripts/ci-remap.sh; Windows:
 # scripts/ci-remap.ps1, including the backslash form). Both append to the job's RUSTFLAGS:
+# The Windows jobs also run scripts/ci-remap-c.ps1, which trims the same paths (plus their 8.3
+# short forms) from the C compiler's __FILE__ strings, and check the built .exe for runner paths.
 #   $CARGO_HOME/registry/src  -> /cargo/registry/src
 #   $RUSTUP_HOME              -> /rustup
 #   ${{ github.workspace }}   -> /artificer
@@ -54,6 +56,20 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  windows-path-check-tests:
+    name: Windows runner-path check tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the path check tests
+        shell: pwsh
+        run: |
+          ./scripts/tests/ci-check-windows-paths.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   linux:
     name: Linux x86_64 (CPU)
     runs-on: ubuntu-latest
@@ -112,13 +128,19 @@ jobs:
         shell: pwsh
         env:
           REMAP_WORKSPACE: ${{ github.workspace }}
-        run: ./scripts/ci-remap.ps1
+        run: |
+          ./scripts/ci-remap.ps1
+          ./scripts/ci-remap-c.ps1
       - name: Build (release)
         shell: bash
         run: cargo build --release --locked -p artificer-cli
       - name: Test (release, default workspace members)
         shell: bash
         run: cargo test --release --locked
+      - name: Check binary (no runner paths)
+        shell: pwsh
+        # Before the upload, and before the compile-only cuda build below overwrites the exe.
+        run: ./scripts/ci-check-windows-paths.ps1 target/release/artificer.exe
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: artificer-windows-x86_64-v3-cpu
@@ -347,8 +369,15 @@ jobs:
         shell: bash
         # No setup-node: GitHub-hosted runners ship Node, and the tests use only node:test/node:assert.
         # Files listed by the shell glob, so this works on every Node with --test (18+), not just 21+ globbing.
+        env:
+          DBUS_SESSION_BUS_ADDRESS: /dev/null
         run: |
           node --version
+          if [ -f /usr/bin/google-chrome ]; then
+            printf '%s\n' '#!/usr/bin/env bash' 'exec /usr/bin/google-chrome --password-store=basic --use-mock-keychain --mute-audio --disable-component-update "$@"' > /tmp/chrome-ci.sh
+            chmod +x /tmp/chrome-ci.sh
+            export CHROME_BIN=/tmp/chrome-ci.sh
+          fi
           node --test desktop/tests/*.test.cjs
       - name: Pack tar.gz
         working-directory: /tmp/artificer
@@ -406,7 +435,9 @@ jobs:
         shell: pwsh
         env:
           REMAP_WORKSPACE: C:\artificer
-        run: ./scripts/ci-remap.ps1
+        run: |
+          ./scripts/ci-remap.ps1
+          ./scripts/ci-remap-c.ps1
       - name: Build desktop app (release)
         working-directory: C:\artificer
         shell: bash
@@ -426,6 +457,10 @@ jobs:
         run: |
           node --version
           node --test desktop/tests/*.test.cjs
+      - name: Check binary (no runner paths)
+        working-directory: C:\artificer
+        shell: pwsh
+        run: ./scripts/ci-check-windows-paths.ps1 target/release/artificer-desktop.exe
       - name: Stage zip contents
         working-directory: C:\artificer
         shell: bash
@@ -454,10 +489,24 @@ jobs:
           $ErrorActionPreference = "Stop"
           Compress-Archive -Path "target/windows-desktop/$env:ZIP_NAME" -DestinationPath "target/windows-desktop/$env:ZIP_NAME.zip" -Force
           Get-ChildItem -Recurse target/windows-desktop | Select-Object FullName, Length | Format-Table -AutoSize
+      - name: Check zip contents (no runner paths)
+        working-directory: C:\artificer
+        shell: pwsh
+        # Scans every file extracted from the zip that is uploaded, not only the .exe checked above.
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = "target/windows-desktop/$env:ZIP_NAME.zip"
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { Write-Error "$zip not found"; exit 1 }
+          $extract = Join-Path ([System.IO.Path]::GetTempPath()) "artificer-desktop-zip-check"
+          if (Test-Path -LiteralPath $extract) { Remove-Item -Recurse -Force -LiteralPath $extract }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          ./scripts/ci-check-windows-paths.ps1 $extract
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: artificer-windows-x86_64-desktop
-          path: C:/artificer/target/windows-desktop/artificer-*-windows-x86_64-desktop.zip
+          # The same ZIP_NAME that the zip check above scans.
+          path: C:/artificer/target/windows-desktop/${{ env.ZIP_NAME }}.zip
           if-no-files-found: error
           retention-days: 7
 

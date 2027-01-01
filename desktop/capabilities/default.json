@@ -27,6 +27,10 @@
     "allow-pick-images",
     "allow-pick-mmproj",
     "allow-clear-mmproj",
-    "allow-vision-release-runtime"
+    "allow-vision-release-runtime",
+    "allow-pulled-models",
+    "allow-remove-pulled-model",
+    "allow-pull-model",
+    "allow-cancel-model-pull"
   ]
 }

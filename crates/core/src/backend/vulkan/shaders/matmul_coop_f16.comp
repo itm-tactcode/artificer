@@ -1,0 +1,39 @@
+#version 450
+// Cooperative-matrix batched product for F16 inputs with F32 accumulation.
+// out[r * n + j] = sum_i W[j * k + i] * x[r * k + i].
+// x is stored as rows x k (row-major), W as n rows of k (row-major), both converted to F16
+// and padded to multiples of 16. One subgroup per 16 x 16 output tile.
+// Requires VK_KHR_cooperative_matrix with a subgroup-scoped 16x16x16 F16/F16/F32 configuration
+// and a workgroup of exactly one subgroup (the workgroup size is specialized to the subgroup size).
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x_id = 0) in;
+layout(local_size_y = 1) in;
+layout(local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { float16_t ws[]; };
+layout(set = 0, binding = 1) readonly buffer Input { float16_t xs[]; };
+layout(set = 0, binding = 2) buffer Output { float outs[]; };
+
+layout(push_constant) uniform Params { uint kpad; uint npad; uint rpad; } pc;
+
+void main() {
+    uint j0 = gl_WorkGroupID.x * 16u;
+    uint r0 = gl_WorkGroupID.y * 16u;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint kk = 0u; kk < pc.kpad; kk += 16u) {
+        coopMatLoad(ma, xs, r0 * pc.kpad + kk, pc.kpad, gl_CooperativeMatrixLayoutRowMajor);
+        // W row j holds elements j * kpad + kk..; loading column-major with stride kpad
+        // gives B[kk', j'] = W[j0 + j', kk + kk'].
+        coopMatLoad(mb, ws, j0 * pc.kpad + kk, pc.kpad, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(ma, mb, acc);
+    }
+    // Output is stored in a padded layout of rpad x npad; the host copies out the rows x n part.
+    coopMatStore(acc, outs, r0 * pc.npad + j0, pc.npad, gl_CooperativeMatrixLayoutRowMajor);
+}
